@@ -21,6 +21,11 @@ import proc_sample
 
 ROOT = Path(__file__).resolve().parents[2]
 BUNDLES = ROOT / "fixtures" / "v019-benchmark" / "bundles"
+# Native extension binaries copied into the replay agent dir. An A/B run whose
+# binary comes from another source tree (the stable baseline worktree) passes
+# that tree's release directory with --extension-dir so the statusline and
+# cumulative-fixture libraries come from the same build as the replay binary.
+DEFAULT_EXTENSION_DIR = ROOT / "target" / "release"
 FRAME_FIELDS = (
     "layout_ns",
     "paint_ns",
@@ -142,7 +147,9 @@ class ProcessMonitor:
         return {"samples": self.samples, "clockTicksPerSecond": ticks, "threads": threads}
 
 
-def prepare_agent(bundle: dict[str, object], sandbox: Path) -> tuple[Path, Path]:
+def prepare_agent(
+    bundle: dict[str, object], sandbox: Path, extension_dir: Path
+) -> tuple[Path, Path, dict[str, str]]:
     # The logical cwd is deliberately independent of the evidence output path.
     # Reset this dedicated per-scenario sandbox between processes so both the
     # initial state and rendered footer path are identical across A/B roots.
@@ -175,22 +182,25 @@ def prepare_agent(bundle: dict[str, object], sandbox: Path) -> tuple[Path, Path]
     (agent / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
 
     extension_kind = bundle.get("extensions", "none")
+    extension_binaries: dict[str, str] = {}
     if extension_kind == "default":
         extension = agent / "extensions" / "rpi-statusline"
         extension.mkdir(parents=True, exist_ok=True)
         manifest = ROOT / "crates" / "rpi-ext-statusline" / "rpi-extension.json"
-        library = ROOT / "target" / "release" / "librpi_ext_statusline.so"
+        library = extension_dir / "librpi_ext_statusline.so"
         if not library.is_file():
             raise FileNotFoundError(f"build the release statusline extension first: {library}")
         (extension / "rpi-extension.json").write_bytes(manifest.read_bytes())
         (extension / "librpi_ext_statusline.so").write_bytes(library.read_bytes())
+        extension_binaries[library.name] = sha256(library.read_bytes())
     elif extension_kind == "cumulative":
         extension = agent / "extensions" / "rpi-v19-cumulative"
         extension.mkdir(parents=True, exist_ok=True)
-        library = ROOT / "target" / "release" / "librpi_test_native_plugin.so"
+        library = extension_dir / "librpi_test_native_plugin.so"
         if not library.is_file():
             raise FileNotFoundError(f"build the release native fixture first: {library}")
         (extension / "librpi_test_native_plugin.so").write_bytes(library.read_bytes())
+        extension_binaries[library.name] = sha256(library.read_bytes())
         (extension / "rpi-extension.json").write_text(
             json.dumps(
                 {
@@ -205,7 +215,7 @@ def prepare_agent(bundle: dict[str, object], sandbox: Path) -> tuple[Path, Path]
         )
     elif extension_kind != "none":
         raise ValueError(f"unknown extension scenario {extension_kind}")
-    return agent, cwd
+    return agent, cwd, extension_binaries
 
 
 def validate_frames(path: Path) -> list[dict[str, object]]:
@@ -267,9 +277,10 @@ def run_one(
     sandbox: Path,
     arena: str | None,
     render_mode: str = "fixed",
+    extension_dir: Path = DEFAULT_EXTENSION_DIR,
 ) -> dict[str, object]:
     run_dir.mkdir(parents=True)
-    agent, cwd = prepare_agent(bundle, sandbox)
+    agent, cwd, extension_binaries = prepare_agent(bundle, sandbox, extension_dir)
     frame_path = run_dir / "frames.jsonl"
     driver_summary = run_dir / "driver-summary.json"
     terminal_output = run_dir / "terminal.bytes"
@@ -395,6 +406,8 @@ def run_one(
             "terminalSimulator": "rpi-tui VirtualTerminal (in-process; terminal_io_ns)",
             "processMonitor": process_monitor,
             "frameHashes": [frame["output_hash"] for frame in frames],
+            "extensionBinaries": extension_binaries,
+            "extensionDir": str(extension_dir),
         }
     )
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -476,6 +489,13 @@ def main() -> int:
     )
     parser.add_argument("--input-sha256", help="negative-test override")
     parser.add_argument(
+        "--extension-dir",
+        type=Path,
+        default=DEFAULT_EXTENSION_DIR,
+        help="release directory holding librpi_ext_statusline.so and "
+        "librpi_test_native_plugin.so from the same build as --binary",
+    )
+    parser.add_argument(
         "--render-mode",
         choices=("fixed", "throttled"),
         default="fixed",
@@ -516,6 +536,7 @@ def main() -> int:
                 args.sandbox_root.resolve() / str(bundle["scenario"]),
                 args.arena,
                 args.render_mode,
+                args.extension_dir.resolve(),
             )
         )
     report = aggregate(str(bundle["scenario"]), expected_hash, runs)

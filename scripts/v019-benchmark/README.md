@@ -1,6 +1,6 @@
 # V19-00 replay and Linux memory harness
 
-This directory provides the shared measurement harness for v0.1.9. It drives the real interactive `UiCommand` tree and regular/fullscreen renderers with recorded inputs; it does not call a provider, read real credentials, or require a physical terminal. It is a development/test tool, not a distributed CLI command or a packaging path.
+This directory provides the shared measurement harness for v0.1.9 and v0.1.10 (V110-00 extends it in place; no parallel framework). It drives the real interactive `UiCommand` tree and regular/fullscreen renderers with recorded inputs; it does not call a provider, read real credentials, or require a physical terminal. It is a development/test tool, not a distributed CLI command or a packaging path.
 
 ## Build
 
@@ -22,14 +22,18 @@ python3 scripts/v019-benchmark/generate_inputs.py
 python3 scripts/v019-benchmark/generate_inputs.py --check
 ```
 
-`fixtures/v019-benchmark/bundles/manifest.json` records each bundle's byte length, SHA-256 and suite. There are 17 formal CPU scenarios, one smoke scenario and seven memory scenarios. They cover:
+`fixtures/v019-benchmark/bundles/manifest.json` records each bundle's byte length, SHA-256 and suite; the V110-00 bundles additionally carry a `generator` block (kind, delta count, cadence, language and the token-stream geometry). There are 26 formal CPU scenarios (17 from V19-00 plus 9 from V110-00), one smoke scenario and seven memory scenarios. They cover:
 
 - new, approximately 1 MiB Markdown, and code-heavy retained histories;
 - plain text, code, CJK, Mermaid and long tool-call arguments;
 - regular/fullscreen, follow/scroll-back, 80×24, 200×60 and mid-stream resize;
 - Mermaid streaming/off, existing statusline auto behavior and `liveTokens` off;
 - no extensions, the real default statusline extension, and a real cumulative `message_update` native test extension;
-- custom, Kimi/Tiktoken and GLM/HF model families.
+- custom, Kimi/Tiktoken and GLM/HF model families;
+- 100 tps cadence (10 ms) streams: `code-fullscreen-new-100tps` (240 token-sized code deltas, no history), `code-fullscreen-1mib-100tps` (the same stream over 1 MiB of history), `text-fullscreen-new-100tps` (1200 token-sized text deltas, about 4 KiB of prose) and `long-arguments-fullscreen-100tps` (the 16 ms long-arguments content at 10 ms cadence);
+- one 240-line active block per language at 16 ms cadence: `code-fullscreen-lang-{rust,typescript,python,bash,json}-240`.
+
+Token-sized deltas follow requirements §1.1: 3–4 characters per delta, one line completing every 5–7 deltas, the opening fence as the first delta and the closing fence as the last. Lines pad themselves with visible trailing comments, never with whitespace runs — a delta that only appends spaces to the open line leaves the rendered screen unchanged and the v0.1.9 renderer then skips most of the active-block work, which would bias the slope sample with cheap frames.
 
 The v0.1.8 baseline has no `estimate` mode; no such baseline is synthesized. V19-07 adds candidate-only estimate measurements using these same inputs.
 
@@ -42,6 +46,8 @@ python3 scripts/v019-benchmark/run_replay.py \
   --output-dir /tmp/rpi-v19-main-baseline \
   --repeat 3
 ```
+
+`--extension-dir` names the release directory that holds `librpi_ext_statusline.so` and `librpi_test_native_plugin.so` of the same build as `--binary` (default: this checkout's `target/release`). Pass it whenever the replay binary comes from another source tree, for example the v0.1.9 stable worktree of V110-00; the run summary and the suite report record the SHA-256 of every extension binary that was copied.
 
 Every repeat is a fresh process. The logical cwd is `<sandbox-root>/<scenario>` (default `/tmp/rpi-v19-replay-sandbox/<scenario>`), not a child of the evidence output directory. The footer renders that logical cwd, so `finalScreenSha256` and `terminalOutputSha256` depend on the sandbox path: only compare hashes produced under the same `--sandbox-root` (the default for the formal suites); a run under another root is compared against an oracle run under that same root. The runner resets that dedicated sandbox before each process, so separate baseline/candidate output roots still render identical paths. Use `--sandbox-root` only for another dedicated, non-shared location; do not run the same scenario concurrently. The runner:
 
@@ -84,6 +90,47 @@ python3 scripts/v019-benchmark/run_suite.py --suite backpressure \
 The backpressure suite runs the CPU scenarios with `--render-mode throttled`: the replay leaves `RPI_V19_DISABLE_ADAPTIVE_BACKPRESSURE` unset, drives `tick` after every event instead of `render_now`, waits for the frame a `keyboard_input` event owes (measuring input-to-visible latency on the real schedule) and drains the final frame before reading the terminal. Frame boundaries then depend on measured frame costs, so the runner only requires identical final screens across repeats and reports the per-run frame sequences.
 
 Each frame event carries the schedule state at frame start: `backpressureTier` (60/30/20), `requestedGenerations`/`renderedGenerations` (latest-wins), `supersededRequests` (requests folded into a pending frame), `latencyPromotions` (input frames that bypassed the backoff), `tierChanges` and `lastFrameCostNs`. The run summary exposes them as `backpressure` (`tierFrames` counts frames per tier); the suite report lists them per run under `backpressurePerRun`. Compare the report with the fixed-cadence report of the same binary: the throttled run keeps the same final screens while trading intermediate frames for lower CPU.
+
+## V110-00 slope and count judgments
+
+`run_suite.py` judges a finished fixed-cadence CPU suite, either right after the run or on an existing report (`--suite-report`, no run). The judgment derives the active code block line count of every frame from the bundle itself — frame 1 is the initial render, frame *n+1* renders event *n*, the trailing regular-mode frame is the harness shutdown re-render — so the v0.1.9 binary, which has no probe field for it, is judged on the same footing as a candidate:
+
+```bash
+python3 scripts/v019-benchmark/run_suite.py --suite cpu --binary <bin> --output-dir <dir> \
+  --repeat 3 --source-commit <commit> --overlay-sha256 <sha> --slope --count-invariants \
+  --expect-slope 60 80 [--baseline-suite <v0.1.9 suite-report.json>] [--long-arguments-final]
+python3 scripts/v019-benchmark/run_suite.py --suite-report <dir>/suite-report.json \
+  --slope --count-invariants --baseline-suite <v0.1.9 suite-report.json>
+```
+
+- **Slope gate (R1.3.2)**: per-frame `layout_ns` of `code-fullscreen-new-100tps` regressed on the derived active-block lines, every frame kept, first frame and shutdown frame excluded; PASS when each run's slope is ≤ 2 µs/line and the last-20/first-20 layout p95 ratio is ≤ 2. The table prints the slope with its standard error and r² for every scenario. `--expect-slope MIN MAX` is the v0.1.9 self-check on the Rust main scenario `code-fullscreen-1mib-main` (about 60–80 µs/line) and also prints the gated scenario.
+- **Count invariants (R1.2)**: on append-path frames (same block, same info string, lines not shrinking) `parse_line_calls` and `rewrapped_lines` must be ≤ new complete lines + 1, `highlight_fallbacks` must be 0, and `materialized_line_bytes` must be ≤ active-block line bytes × 2 + 4096. The first frame of a new block or an info-string change is listed as a non-append frame, never folded into the counts. A probe `active_block_lines` that disagrees with the derivation is counted and fails the judgment.
+- **Field status**: every probe key is reported as `value`, `null` or `missing`; `null`/`missing` print as 「字段缺失（v0.1.9 基线 / 该任务未落地）」 and are never scored as zero. `sync_traversals` and `sse_buffer_copies` are reserved columns (V110-07/V110-08 define their thresholds).
+- **R1.3 relative table** (`--baseline-suite`): candidate/baseline ratios of the process CPU median and pooled pure-compute p95 per scenario against the R1.3 limits (30% main and 100 tps code, 25% TypeScript/Python, 60% long-arguments — transitional ≤ 100% until V110-07, 100%/90% Mermaid, 80% scroll/resize, 10% default regression bound) and the fixed-cadence input→visible p95 ratio ≤ 1.10. Inputs must match hash-for-hash.
+- **Fail closed**: a non-release profile, an input hash that differs from `manifest.json`, a stale per-scenario report, a binary whose recorded SHA-256 no longer matches, or a frame/event count mismatch refuses the judgment with a non-zero exit. The throttled backpressure suite has no 1:1 frame/event mapping and is not judged.
+
+v0.1.9 facts measured with these judgments: the main scenario regresses at about 69 µs/line (r² ≈ 0.88). The token-sized 100 tps stream is noisier per frame because most frames change the open line rather than add a complete line (about 40 µs/line, r² ≈ 0.2, slope standard error about 2 µs/line at 240 deltas), and its first 20 streaming frames contain the one-time syntect initialization (about 20 ms over two frames), so the last/first p95 ratio is below 1 on v0.1.9; the slope and the CPU/p95 ratios are the discriminating conditions for that scenario.
+
+## V110-00 memory report and code-page pairs
+
+`memory_report.py` turns a memory suite report into one Markdown table and one JSON document with every scenario × sampling point × process: VIRT/RES/SHR (`top`), VmSize/VmRSS/VmHWM/RssAnon/RssFile/RssShmem (`status`), PSS/private/shared (`smaps_rollup`) and the mapping summary grouped by path + permissions with read-only executable mappings first. Parent and child processes stay separate rows.
+
+```bash
+python3 scripts/v019-benchmark/memory_report.py --suite-report <memory>/suite-report.json --output <memory>/memory-report.md
+```
+
+`codepage_pairs.py` is the ADR-0049 closeout judgment as a command: `run` places the binary at one measurement path on the same filesystem as the baseline, replays a memory bundle N times, replaces it by rename and replays N times again; `judge` compares every baseline capture with every candidate capture at a sample label (10×10 pairs by default) with `proc_sample.compare`/`check_budget` and reports the mean, the canonical run-1 pair, the spread and every pair over the 2 MiB budget. PASS needs the mean and the canonical pair within budget for both RssFile and SHR.
+
+```bash
+python3 scripts/v019-benchmark/codepage_pairs.py run --baseline-binary <a> --candidate-binary <b> \
+  --baseline-extension-dir <a-lib> --candidate-extension-dir <b-lib> \
+  --measure-dir <ext4-dir> --bundle fixtures/v019-benchmark/bundles/memory-empty-default.json \
+  --output-dir <pairs> --repeat 10
+python3 scripts/v019-benchmark/codepage_pairs.py judge --baseline-dir <pairs>/baseline \
+  --candidate-dir <pairs>/candidate --label startup --output <pairs>/pairs.json
+```
+
+`codepage-attribution-template.json` is the v0.1.10 attribution object for `proc_sample.py compare --attribution`: the two validated `source` slots plus one informational row per V110 task. The rpi binary is a single file mapping, so per-source numbers come from each task's own same-path A/B, never from `/proc/maps`; every row is filled with an evidence path as its task lands, and V110-10 sums them against the shared budget.
 
 ## Stable v0.1.8 source identity and instrumentation
 
@@ -158,7 +205,7 @@ After the release build:
 bash scripts/v019-benchmark/test.sh
 ```
 
-The self-test runs input verification, `/proc` parser/budget unit tests, two deterministic smoke replays, incorrect-hash and missing-log negative tests, a debug-profile rejection, a real `/proc` capture and a zero-delta budget check. Logs default to `/tmp/rpi-v19-harness-self-test`.
+The self-test runs input verification, the `/proc` parser/budget and V110-00 judgment/generator unit tests, two deterministic smoke replays, incorrect-hash and missing-log negative tests, a debug-profile rejection, a real `/proc` capture, a zero-delta budget check, the slope/count judgment end to end with a tampered-hash negative, and a 2×2 same-measurement-path pair run. It needs the release statusline extension of the same build next to the binary. Logs default to `/tmp/rpi-v19-harness-self-test`.
 
 ## Full-workspace gate environment
 

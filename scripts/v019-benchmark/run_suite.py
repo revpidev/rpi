@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run every V19-00 formal replay scenario sequentially and index the evidence."""
+"""Run every V19-00 formal replay scenario sequentially and index the evidence.
+
+V110-00 adds the slope and R1.2 count judgments (`--slope`,
+`----count-invariants`) and the R1.3 relative table (`--baseline-suite`) on
+top of a finished run; pass `--suite-report` to judge an existing suite
+report without running anything.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +18,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import judge
 
 ROOT = Path(__file__).resolve().parents[2]
 BUNDLES = ROOT / "fixtures" / "v019-benchmark" / "bundles"
@@ -27,8 +35,8 @@ def command_output(command: list[str]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument(
         "--suite", choices=("cpu", "memory", "backpressure"), default="cpu"
@@ -36,10 +44,48 @@ def main() -> int:
     parser.add_argument("--arena")
     parser.add_argument("--only", help="comma-separated scenario names for development")
     parser.add_argument("--include-smoke", action="store_true")
-    parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--overlay-sha256", required=True)
+    parser.add_argument("--source-commit")
+    parser.add_argument("--overlay-sha256")
     parser.add_argument("--cargo-lock", type=Path)
+    parser.add_argument(
+        "--extension-dir",
+        type=Path,
+        default=run_replay_extension_dir(),
+        help="release directory of the native extension binaries that "
+        "belong to --binary (default: this checkout's target/release)",
+    )
+    parser.add_argument("--slope", action="store_true", help="judge the R1.3.2 slope gate")
+    parser.add_argument(
+        "--count-invariants", action="store_true", help="judge the R1.2 count invariants"
+    )
+    parser.add_argument("--baseline-suite", type=Path, help="R1.3 relative table vs this suite")
+    parser.add_argument(
+        "--long-arguments-final",
+        action="store_true",
+        help="apply the R1.3.4 long-arguments target instead of the transitional bound",
+    )
+    parser.add_argument(
+        "--suite-report",
+        type=Path,
+        help="judge this existing suite report instead of running the suite",
+    )
+    parser.add_argument(
+        "--expect-slope",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        help="self-check: the gated slope must lie within [MIN, MAX] µs/line",
+    )
     args = parser.parse_args()
+
+    if args.suite_report is not None:
+        return judge_only(args)
+    if args.binary is None or args.output_dir is None:
+        parser.error("--binary and --output-dir are required unless --suite-report is given")
+    if args.source_commit is None or args.overlay_sha256 is None:
+        parser.error("--source-commit and --overlay-sha256 are required for a run")
+    if args.suite != "cpu" and (args.slope or args.count_invariants):
+        parser.error("--slope/--count-invariants judge the fixed-cadence cpu suite")
 
     subprocess.run(
         [sys.executable, str(ROOT / "scripts/v019-benchmark/generate_inputs.py"), "--check"],
@@ -89,6 +135,7 @@ def main() -> int:
             command.extend(["--render-mode", "throttled"])
         if args.arena is not None:
             command.extend(["--arena", args.arena])
+        command.extend(["--extension-dir", str(args.extension_dir.resolve())])
         with log.open("w") as log_file:
             subprocess.run(
                 command,
@@ -160,6 +207,8 @@ def main() -> int:
         "overlaySha256": args.overlay_sha256,
         "binary": str(binary),
         "binarySha256": hash_file(binary),
+        "extensionDir": str(args.extension_dir.resolve()),
+        "extensionBinaries": extension_identity(reports),
         "cargoLock": str((args.cargo_lock or ROOT / "Cargo.lock").resolve()),
         "cargoLockSha256": hash_file(args.cargo_lock or ROOT / "Cargo.lock"),
         "buildProfile": "release",
@@ -191,7 +240,94 @@ def main() -> int:
     suite_path = output / "suite-report.json"
     suite_path.write_text(json.dumps(suite, indent=2) + "\n")
     print(f"ok: {len(reports)} scenarios x {args.repeat} runs; report: {suite_path}")
+    if args.slope or args.count_invariants or args.baseline_suite:
+        return judge_only(args, suite_path)
     return 0
+
+
+def run_replay_extension_dir() -> Path:
+    # Kept as a function so the default resolves after run_replay is importable.
+    import run_replay
+
+    return run_replay.DEFAULT_EXTENSION_DIR
+
+
+def extension_identity(reports: list[dict[str, object]]) -> dict[str, str]:
+    """SHA-256 of every native extension binary the suite copied (first run)."""
+    identity: dict[str, str] = {}
+    for entry in reports:
+        for summary_path in json.loads(Path(entry["report"]).read_text())["runSummaries"]:
+            for name, digest in json.loads(Path(summary_path).read_text()).get(
+                "extensionBinaries", {}
+            ).items():
+                if identity.setdefault(name, digest) != digest:
+                    raise ValueError(f"extension binary {name} changed during the suite")
+    return identity
+
+
+def _fmt_slope(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+def judge_only(args: argparse.Namespace, suite_path: Path | None = None) -> int:
+    suite_path = suite_path or args.suite_report
+    try:
+        judgment = judge.judge_suite(suite_path)
+        if args.slope and not judgment["slopeGate"]["applicable"]:
+            # Fail closed rather than reporting a vacuous pass: the gated
+            # scenario must be part of the judged suite.
+            raise judge.JudgeError(
+                f"slope gate scenario {judge.SLOPE_SCENARIO} is not in the suite"
+            )
+        result = {
+            "slope": judgment["slopeGate"]["pass"] if args.slope else True,
+            "counts": judgment["countsPass"] if args.count_invariants else True,
+        }
+        output = [judge.render_judgment(judgment)]
+        payload = {"judgment": judgment}
+        if args.baseline_suite:
+            comparison = judge.compare_suites(
+                args.baseline_suite,
+                suite_path,
+                long_arguments_final=args.long_arguments_final,
+            )
+            result["r13"] = comparison["pass"]
+            output += ["", judge.render_comparison(comparison)]
+            payload["comparison"] = comparison
+        if args.expect_slope:
+            # The v0.1.9 self-check is the Rust main scenario only; the gated
+            # 100 tps scenario is printed for information because its per-frame
+            # estimate is noisy by nature (see README).
+            checked = [row for row in judgment["rows"] if row["selfCheck"]]
+            if not checked:
+                raise judge.JudgeError(
+                    f"--expect-slope requires {judge.SELF_CHECK_SCENARIO} in the suite"
+                )
+            low, high = args.expect_slope
+            slope = checked[0]["slopeMicrosecondsPerLine"]
+            result["expectSlope"] = slope is not None and low <= slope <= high
+            output.append(
+                f"self-check: {checked[0]['scenario']} slope {_fmt_slope(slope)} µs/line "
+                f"within [{low}, {high}]: {'PASS' if result['expectSlope'] else 'FAIL'}"
+            )
+            for row in judgment["rows"]:
+                if row["slopeGate"]:
+                    output.append(
+                        f"info: gated {row['scenario']} slope {_fmt_slope(row['slopeMicrosecondsPerLine'])} "
+                        f"µs/line (±{_fmt_slope(row['slopeStandardErrorMicroseconds'])}, "
+                        f"r² {row['r2']:.3f})"
+                    )
+        output_path = suite_path.parent / "judgment.json"
+        if args.output_dir is not None:
+            output_path = args.output_dir / "judgment.json"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        output.append(f"judgment: {output_path}")
+    except (judge.JudgeError, KeyError, OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"judgment error: {error}", file=sys.stderr)
+        return 2
+    print("\n".join(output))
+    return 0 if all(result.values()) else 1
 
 
 if __name__ == "__main__":

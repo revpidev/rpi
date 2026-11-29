@@ -91,4 +91,49 @@ python3 scripts/v019-benchmark/proc_sample.py compare \
   --output "$OUT/proc/delta.json"
 python3 scripts/v019-benchmark/proc_sample.py check-budget --report "$OUT/proc/delta.json"
 
+# V110-00: count judgment end to end (smoke scenario, one run; the slope gate
+# needs code-fullscreen-new-100tps and is exercised by the unit tests and the
+# formal suites) and two fail-closed negatives: a tampered input hash must be
+# refused, and --slope without the gated scenario must not pass vacuously.
+python3 scripts/v019-benchmark/run_suite.py --suite cpu --binary "$BINARY" \
+  --output-dir "$OUT/judge" --repeat 1 --include-smoke --only smoke-text-regular \
+  --source-commit harness-self-test --overlay-sha256 harness-self-test \
+  --count-invariants >"$OUT/judge.log"
+test -s "$OUT/judge/judgment.json"
+if python3 scripts/v019-benchmark/run_suite.py --suite-report "$OUT/judge/suite-report.json" \
+  --slope >"$OUT/judge-no-gate.log" 2>&1; then
+  echo "error: --slope passed without the gated scenario" >&2
+  exit 1
+fi
+grep -q 'not in the suite' "$OUT/judge-no-gate.log"
+python3 - "$OUT/judge/suite-report.json" "$OUT/judge-tampered.json" <<'PY'
+import json, sys
+suite = json.load(open(sys.argv[1]))
+suite["reports"][0]["inputSha256"] = "0" * 64
+json.dump(suite, open(sys.argv[2], "w"))
+PY
+if python3 scripts/v019-benchmark/run_suite.py --suite-report "$OUT/judge-tampered.json" \
+  --slope >"$OUT/judge-negative.log" 2>&1; then
+  echo "error: a tampered input hash was judged" >&2
+  exit 1
+fi
+grep -q 'input hash' "$OUT/judge-negative.log"
+
+# V110-00: same-measurement-path pair procedure with the same binary on both
+# sides (replacement by rename, NxN = 2x2 here) must report a zero code-page
+# delta and pass the budget.
+PAIRS="$OUT/codepage-pairs"
+mkdir -p "$PAIRS/measure"
+python3 scripts/v019-benchmark/codepage_pairs.py run \
+  --baseline-binary "$BINARY" --candidate-binary "$BINARY" \
+  --baseline-extension-dir "$(dirname "$BINARY")" \
+  --candidate-extension-dir "$(dirname "$BINARY")" \
+  --measure-dir "$PAIRS/measure" \
+  --bundle fixtures/v019-benchmark/bundles/memory-empty-default.json \
+  --output-dir "$PAIRS" --repeat 2 >"$OUT/codepage-pairs.log"
+python3 scripts/v019-benchmark/codepage_pairs.py judge \
+  --baseline-dir "$PAIRS/baseline" --candidate-dir "$PAIRS/candidate" \
+  --label startup --output "$PAIRS/pairs.json" | tee -a "$OUT/codepage-pairs.log"
+test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pairCount"])' "$PAIRS/pairs.json")" = 4
+
 printf 'ok: V19-00 replay and /proc harness self-test passed; logs: %s\n' "$OUT"

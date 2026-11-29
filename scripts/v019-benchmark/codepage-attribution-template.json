@@ -1,0 +1,28 @@
+{
+  "schema": "rpi-v110-codepage-attribution-template-v1",
+  "note": "Template for `proc_sample.py compare --attribution` in v0.1.10. The two `source` strings and the two lists are validated by proc_sample.py (comparison fails closed when a positive existing or new non-code Shared_Clean delta has no matching path+permissions+reason entry). `v110Sources` is informational bookkeeping for the shared 2 MiB budget: each task fills its own row from its own same-path A/B (codepage_pairs.py) and cross-references the evidence path. The rpi binary is one file mapping, so per-source numbers come from separate A/B builds, never from /proc/maps.",
+  "jsonschemaCodegen": {
+    "source": "jsonschema 0.61.2 meta codegen linked into the rpi binary (V19-01); v0.1.10 size evaluation owned by V110-01 (R1.5.3)",
+    "rssFileKib": null,
+    "sharedKib": null,
+    "evidence": null
+  },
+  "otherV019ReadOnlyCode": {
+    "source": "all other new r-x code-page deltas of the candidate binary and native extensions (v0.1.9 baseline code plus the v0.1.10 sources below)",
+    "rssFileKib": null,
+    "sharedKib": null,
+    "evidence": null
+  },
+  "v110Sources": [
+    {"task": "V110-01", "area": "rpi-ai/catalog/MCP/codemode upstream port + jsonschema codegen evaluation", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-02", "area": "coding-agent/session/extensions/TUI/durable upstream port (telemetry removal, notices, Program Resume, Markdown fixes)", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-03", "area": "subagent stop/interrupt fix (rpi-ext-subagents)", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-04", "area": "pi-subagents v0.90.0 / rpiv-mono v2.16.0 rebase (native extensions)", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-05", "area": "incremental streaming highlighter", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-06", "area": "active-block line cache and line-set assembly", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-07", "area": "tool-argument preview wrapping, comrak reparse evaluation, transcript scroll reuse", "rssFileKib": null, "sharedKib": null, "evidence": null},
+    {"task": "V110-08", "area": "SSE/line-reader cursorization, probe counters", "rssFileKib": null, "sharedKib": null, "evidence": null}
+  ],
+  "existingMappings": [],
+  "newNonCodeMappings": []
+}
