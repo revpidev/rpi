@@ -16,6 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT = ROOT / "fixtures" / "v019-benchmark" / "bundles"
 SCHEMA = "rpi-v19-replay-v1"
 CADENCE_MS = 16
+# V110-00 100 tps cadence bundles (requirements §1.1): one delta every 10 ms,
+# each delta about 3-4 token-equivalent characters, one line of code/text
+# completing every 5-7 deltas. Lines are built so that the fence-to-fence
+# delta budget is hit exactly; the realized parameters are recorded in the
+# manifest (`generator` block) rather than inferred from the hashes.
+TPS_CADENCE_MS = 10
+TPS_DELTA_CHARS = (3, 4)
+TPS_DELTAS_PER_LINE = (5, 6, 7)
 
 
 def sha256(data: bytes) -> str:
@@ -45,6 +53,160 @@ def markdown_history(target_bytes: int, code_heavy: bool = False) -> str:
     return encoded.decode("ascii")
 
 
+CODE_LINE_TEMPLATES = {
+    # One plausible line per language for the 240-line language scenarios.
+    "rust": "pub fn stream_{i}(value: usize) -> usize {{ value * {n} }}",
+    "typescript": "export function stream_{i}(value: number): number {{ return value * {n}; }}",
+    "bash": 'stream_{i}() {{ echo "value $(( {i} + 1 ))"; }}',
+}
+
+
+def code_line(lang: str, index: int) -> str:
+    """One source line of `lang` for the one-line-per-delta `code` kind."""
+    if lang == "python":
+        if index % 2 == 0:
+            return f"def stream_{index // 2}(value: int) -> int:"
+        return f"    return value * {index // 2 + 1}"
+    if lang == "json":
+        # One object of a JSON array; the caller drops the trailing comma of
+        # the last object.
+        return (
+            f'  {{"index": {index}, "name": "stream-{index}", "value": {index + 1}, '
+            f'"tags": ["a", "b"]}},'
+        )
+    template = CODE_LINE_TEMPLATES.get(lang, CODE_LINE_TEMPLATES["rust"])
+    return template.format(i=index, n=index + 1)
+
+
+# Rust statement templates for the token-sized stream, shortest first. A
+# line pads itself with a visible trailing comment (`// xxx`), never with
+# whitespace runs: a delta that only extends the open line with spaces does
+# not change the rendered screen, and the v0.1.9 renderer then skips most of
+# the active-block work, which would bias the slope sample with cheap frames.
+TPS_LINE_TEMPLATES = (
+    "let a{i:02d}={j:02d};",
+    "let s{i:02d}=\"{j:02d}\";",
+    "let v{i:02d} = x{i:02d} + {j:02d};",
+    "const K{i:02d}: u32 = {j:02d};",
+    "if v{i:02d} > {j:02d} {{ v{i:02d} = {j:02d}; }}",
+    "fn f{i:02d}(v: u32) -> u32 {{v}}",
+)
+TPS_COMMENT_PAD = " //"
+
+
+def tps_rust_line(index: int, length: int) -> str:
+    """A Rust line of exactly `length` characters: the longest-fitting
+    template for that length (cycling by line index) plus a trailing comment
+    that absorbs the remaining characters, so a line splits into 3-4
+    character deltas and every delta changes the rendered text."""
+    values = {"i": index, "j": (index * 7) % 100}
+    fitting = [
+        template
+        for template in TPS_LINE_TEMPLATES
+        if len(template.format(**values)) + len(TPS_COMMENT_PAD) <= length
+    ]
+    if not fitting:
+        raise ValueError(f"no Rust template fits a {length}-character line")
+    base = fitting[index % len(fitting)].format(**values)
+    pad = length - len(base) - len(TPS_COMMENT_PAD)
+    return base + TPS_COMMENT_PAD + "x" * pad
+
+
+def split_sizes(total: int, parts: int) -> list[int]:
+    """Split `total` characters into `parts` pieces of 3 or 4 characters."""
+    if not 3 * parts <= total <= 4 * parts:
+        raise ValueError(f"cannot split {total} characters into {parts} deltas of 3-4")
+    fours = total - 3 * parts
+    return [4] * fours + [3] * (parts - fours)
+
+
+def tps_line_schedule(deltas: int) -> list[int]:
+    """Deltas per line, each within TPS_DELTAS_PER_LINE, summing to `deltas`.
+
+    The line count is the one closest to six deltas per line that can carry
+    the budget; the surplus over the 5-delta minimum is handed out one delta
+    per line and per pass, so lines end up at 5, 6 or 7 deltas.
+    """
+    low, _, high = TPS_DELTAS_PER_LINE
+    lines = max(1, deltas // 6)
+    while lines * low > deltas:
+        lines -= 1
+    while lines * high < deltas:
+        lines += 1
+    schedule = [low] * lines
+    surplus = deltas - low * lines
+    index = 0
+    while surplus > 0:
+        if schedule[index % lines] < high:
+            schedule[index % lines] += 1
+            surplus -= 1
+        index += 1
+    assert sum(schedule) == deltas
+    return schedule
+
+
+def tps_deltas(lines: list[str], schedule: list[int]) -> list[str]:
+    """Split each line plus its newline into the scheduled 3-4 character deltas."""
+    deltas = []
+    for line, parts in zip(lines, schedule, strict=True):
+        text = line + "\n"
+        position = 0
+        for size in split_sizes(len(text), parts):
+            deltas.append(text[position : position + size])
+            position += size
+    return deltas
+
+
+def tps_code_deltas(deltas: int, lang: str) -> tuple[list[str], dict[str, object]]:
+    """Token-sized code deltas: the opening fence is one delta, the closing
+    fence is the last delta, and complete lines fill the budget in between."""
+    schedule = tps_line_schedule(deltas - 2)
+    lines = []
+    for index, parts in enumerate(schedule):
+        # 3n+1 .. 4n characters including the newline, so every piece is 3-4.
+        length = 3 * parts + (index % parts)
+        lines.append(tps_rust_line(index, length))
+    body = tps_deltas(lines, schedule)
+    pieces = [f"```{lang}\n", *body, "```\n"]
+    assert len(pieces) == deltas
+    return pieces, {
+        "kind": "code_tokens",
+        "lang": lang,
+        "deltas": deltas,
+        "deltaChars": list(TPS_DELTA_CHARS),
+        "deltasPerLine": list(TPS_DELTAS_PER_LINE),
+        "lines": len(lines),
+        "openingFenceDelta": True,
+    }
+
+
+def tps_text_deltas(deltas: int) -> tuple[list[str], dict[str, object]]:
+    """Token-sized plain-text deltas cut from a deterministic prose stream."""
+    schedule = tps_line_schedule(deltas)
+    stream = ""
+    index = 0
+    needed = sum(3 * parts + (index % parts) for index, parts in enumerate(schedule))
+    while len(stream) < needed:
+        stream += f"Plain streaming sentence {index} keeps the final text and wraps at the terminal width. "
+        index += 1
+    lines = []
+    position = 0
+    for index, parts in enumerate(schedule):
+        length = 3 * parts + (index % parts)
+        lines.append(stream[position : position + length])
+        position += length
+    pieces = tps_deltas(lines, schedule)
+    assert len(pieces) == deltas
+    return pieces, {
+        "kind": "text_tokens",
+        "deltas": deltas,
+        "deltaChars": list(TPS_DELTA_CHARS),
+        "deltasPerLine": list(TPS_DELTAS_PER_LINE),
+        "lines": len(lines),
+        "textChars": position,
+    }
+
+
 def stream_events(
     kind: str,
     deltas: int,
@@ -52,12 +214,20 @@ def stream_events(
     keyboard: bool = True,
     scroll_back: bool = False,
     resize: bool = False,
-) -> list[dict[str, object]]:
+    cadence_ms: int = CADENCE_MS,
+    lang: str = "rust",
+) -> tuple[list[dict[str, object]], dict[str, object] | None]:
+    generator: dict[str, object] | None = None
+    token_pieces: list[str] | None = None
+    if kind == "code_tokens":
+        token_pieces, generator = tps_code_deltas(deltas, lang)
+    elif kind == "text_tokens":
+        token_pieces, generator = tps_text_deltas(deltas)
     events: list[dict[str, object]] = [
         {"atMs": 0, "kind": "agent_start"},
-        {"atMs": CADENCE_MS, "kind": "message_start"},
+        {"atMs": cadence_ms, "kind": "message_start"},
     ]
-    at_ms = CADENCE_MS * 2
+    at_ms = cadence_ms * 2
     raw_tool = ""
     if kind == "tool":
         payload = "x" * (deltas * 257)
@@ -73,14 +243,22 @@ def stream_events(
                 "text": f"Plain streaming sentence {index}. The renderer keeps the final text.\n",
             }
         elif kind == "code":
-            event = {
-                "kind": "text_delta",
-                "text": (
-                    "```rust\n" if index == 0 else ""
-                )
-                + f"pub fn stream_{index}(value: usize) -> usize {{ value * {index + 1} }}\n"
-                + ("```\n" if index == deltas - 1 else ""),
-            }
+            if lang == "json":
+                # An array: the fence and `[` open it, `]` and the fence close it.
+                text = "```json\n[\n" if index == 0 else ""
+                line = code_line("json", index)
+                if index == deltas - 1:
+                    text += line[:-1] + "\n]\n```\n"
+                else:
+                    text += line + "\n"
+            else:
+                text = ("```" + lang + "\n" if index == 0 else "") + code_line(lang, index) + "\n"
+                if index == deltas - 1:
+                    text += "```\n"
+            event = {"kind": "text_delta", "text": text}
+        elif kind in ("code_tokens", "text_tokens"):
+            assert token_pieces is not None
+            event = {"kind": "text_delta", "text": token_pieces[index]}
         elif kind == "cjk":
             event = {
                 "kind": "text_delta",
@@ -108,44 +286,44 @@ def stream_events(
             raise ValueError(kind)
         event["atMs"] = at_ms
         events.append(event)
-        at_ms += CADENCE_MS
+        at_ms += cadence_ms
 
         if keyboard and index == deltas // 2:
             events.append({"atMs": at_ms, "kind": "keyboard_input", "text": "x"})
-            at_ms += CADENCE_MS
+            at_ms += cadence_ms
         if scroll_back and index == (deltas * 2) // 3:
             events.append({"atMs": at_ms, "kind": "scroll_back", "count": 3})
-            at_ms += CADENCE_MS
+            at_ms += cadence_ms
         if resize and index == deltas // 2:
             events.append(
                 {"atMs": at_ms, "kind": "resize", "columns": 200, "rows": 60}
             )
-            at_ms += CADENCE_MS
+            at_ms += cadence_ms
 
     if kind == "tool":
         events.extend(
             [
                 {"atMs": at_ms, "kind": "message_end"},
                 {
-                    "atMs": at_ms + CADENCE_MS,
+                    "atMs": at_ms + cadence_ms,
                     "kind": "tool_execution_start",
                     "id": "replay-write",
                     "name": "write",
                     "arguments": {},
                 },
                 {
-                    "atMs": at_ms + CADENCE_MS * 2,
+                    "atMs": at_ms + cadence_ms * 2,
                     "kind": "tool_execution_end",
                     "id": "replay-write",
                     "result": {"content": [{"type": "text", "text": "ok"}]},
                 },
             ]
         )
-        at_ms += CADENCE_MS * 2
+        at_ms += cadence_ms * 2
     else:
         events.append({"atMs": at_ms, "kind": "message_end"})
-    events.append({"atMs": at_ms + CADENCE_MS, "kind": "agent_settled"})
-    return events
+    events.append({"atMs": at_ms + cadence_ms, "kind": "agent_settled"})
+    return events, generator
 
 
 def png_image(seed: int, size: int = 64) -> str:
@@ -256,28 +434,48 @@ def bundle(
     model: str = "m1",
     scroll_back: bool = False,
     resize: bool = False,
+    cadence_ms: int = CADENCE_MS,
+    lang: str = "rust",
+    record_generator: bool = False,
 ) -> dict[str, object]:
-    return {
+    events, generator = stream_events(
+        kind,
+        deltas,
+        scroll_back=scroll_back,
+        resize=resize,
+        cadence_ms=cadence_ms,
+        lang=lang,
+    )
+    result: dict[str, object] = {
         "schema": SCHEMA,
         "scenario": scenario,
         "config": {
             "mode": mode,
             "columns": columns,
             "rows": rows,
-            "cadenceMs": CADENCE_MS,
+            "cadenceMs": cadence_ms,
             "provider": provider,
             "model": model,
         },
         "settings": settings or {},
         "extensions": extensions,
         "history": [history] if history else [],
-        "events": stream_events(
-            kind,
-            deltas,
-            scroll_back=scroll_back,
-            resize=resize,
-        ),
+        "events": events,
     }
+    if generator is not None or record_generator:
+        # Generation parameters of the V110-00 scenarios (requirements §1.1):
+        # copied into the manifest so the delta geometry is recorded with the
+        # hashes instead of being inferred from them.
+        result["generator"] = {
+            "kind": kind,
+            "deltas": deltas,
+            "cadenceMs": cadence_ms,
+            **({"lang": lang} if kind in ("code", "code_tokens") else {}),
+            **({"deltaChars": 257} if kind == "tool" else {}),
+            **({"linesPerDelta": 1} if kind == "code" else {}),
+            **(generator or {}),
+        }
+    return result
 
 
 def scenarios() -> list[dict[str, object]]:
@@ -348,6 +546,46 @@ def scenarios() -> list[dict[str, object]]:
             provider="zai",
             model="glm-5.3",
         ),
+        # V110-00 (requirements §1.1): 100 tps cadence and language scenarios.
+        bundle(
+            "code-fullscreen-new-100tps",
+            "code_tokens",
+            deltas=240,
+            cadence_ms=TPS_CADENCE_MS,
+            record_generator=True,
+        ),
+        bundle(
+            "code-fullscreen-1mib-100tps",
+            "code_tokens",
+            history=history_1mib,
+            deltas=240,
+            cadence_ms=TPS_CADENCE_MS,
+            record_generator=True,
+        ),
+        bundle(
+            "text-fullscreen-new-100tps",
+            "text_tokens",
+            deltas=1200,
+            cadence_ms=TPS_CADENCE_MS,
+            record_generator=True,
+        ),
+        bundle(
+            "long-arguments-fullscreen-100tps",
+            "tool",
+            deltas=160,
+            cadence_ms=TPS_CADENCE_MS,
+            record_generator=True,
+        ),
+        *(
+            bundle(
+                f"code-fullscreen-lang-{lang}-240",
+                "code",
+                deltas=240,
+                lang=lang,
+                record_generator=True,
+            )
+            for lang in ("rust", "typescript", "python", "bash", "json")
+        ),
         memory_bundle("memory-empty-default"),
         memory_bundle("memory-empty-no-extensions", extensions="none"),
         memory_bundle("memory-long-default", history=history_1mib),
@@ -388,6 +626,11 @@ def main() -> int:
     suite_by_name = {
         f"{item['scenario']}.json": item.get("suite", "cpu") for item in scenarios()
     }
+    generators = {
+        f"{item['scenario']}.json": item["generator"]
+        for item in scenarios()
+        if "generator" in item
+    }
     manifest = {
         "schema": "rpi-v19-benchmark-inputs-v1",
         "bundles": {
@@ -395,6 +638,7 @@ def main() -> int:
                 "sha256": sha256(data),
                 "bytes": len(data),
                 "suite": suite_by_name[name],
+                **({"generator": generators[name]} if name in generators else {}),
             }
             for name, data in sorted(expected.items())
         },

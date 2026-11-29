@@ -5,6 +5,28 @@
       "sha256": "354aa16923899d3a6b859c91c9daa41cc762404ac5bd7d16bdd3815a94f4a725",
       "suite": "cpu"
     },
+    "code-fullscreen-1mib-100tps.json": {
+      "bytes": 1101150,
+      "generator": {
+        "cadenceMs": 10,
+        "deltaChars": [
+          3,
+          4
+        ],
+        "deltas": 240,
+        "deltasPerLine": [
+          5,
+          6,
+          7
+        ],
+        "kind": "code_tokens",
+        "lang": "rust",
+        "lines": 39,
+        "openingFenceDelta": true
+      },
+      "sha256": "58304077882395c838e1dbb4aafebfe5a601c7e92c7c69679a7874b2cbd98a1f",
+      "suite": "cpu"
+    },
     "code-fullscreen-1mib-main.json": {
       "bytes": 1113807,
       "sha256": "305feef5aaed1c4a92e854bcdc449787042a795239d7dfa1ae566e8d85509488",
@@ -13,6 +35,88 @@
     "code-fullscreen-history-scroll.json": {
       "bytes": 294620,
       "sha256": "ece9cdd4724bd18703d5fb533480e3f090e976d0ca2a5e08b7e6896864ddf302",
+      "suite": "cpu"
+    },
+    "code-fullscreen-lang-bash-240.json": {
+      "bytes": 22558,
+      "generator": {
+        "cadenceMs": 16,
+        "deltas": 240,
+        "kind": "code",
+        "lang": "bash",
+        "linesPerDelta": 1
+      },
+      "sha256": "edeee20d51688bf7451eb2ae49991af1e7a1ecfdb63ed99efce5ec468e6639b2",
+      "suite": "cpu"
+    },
+    "code-fullscreen-lang-json-240.json": {
+      "bytes": 32055,
+      "generator": {
+        "cadenceMs": 16,
+        "deltas": 240,
+        "kind": "code",
+        "lang": "json",
+        "linesPerDelta": 1
+      },
+      "sha256": "068411b28695e15f07d77415d135bc125677cbd929102f75fb434f83defc31cd",
+      "suite": "cpu"
+    },
+    "code-fullscreen-lang-python-240.json": {
+      "bytes": 18006,
+      "generator": {
+        "cadenceMs": 16,
+        "deltas": 240,
+        "kind": "code",
+        "lang": "python",
+        "linesPerDelta": 1
+      },
+      "sha256": "3275707c78f2f2be11724a0a3bbb3b60a7e2c8b6309be342d786dd8b47121f94",
+      "suite": "cpu"
+    },
+    "code-fullscreen-lang-rust-240.json": {
+      "bytes": 24720,
+      "generator": {
+        "cadenceMs": 16,
+        "deltas": 240,
+        "kind": "code",
+        "lang": "rust",
+        "linesPerDelta": 1
+      },
+      "sha256": "f629bf481b621fb9abccdf3d0c4226a38fbb2037effe7b204d2fff749d545cb9",
+      "suite": "cpu"
+    },
+    "code-fullscreen-lang-typescript-240.json": {
+      "bytes": 28818,
+      "generator": {
+        "cadenceMs": 16,
+        "deltas": 240,
+        "kind": "code",
+        "lang": "typescript",
+        "linesPerDelta": 1
+      },
+      "sha256": "6021a5c3eeea75e60cbeca09f292d518df750d52d8696d9f74c634c30960ee07",
+      "suite": "cpu"
+    },
+    "code-fullscreen-new-100tps.json": {
+      "bytes": 11970,
+      "generator": {
+        "cadenceMs": 10,
+        "deltaChars": [
+          3,
+          4
+        ],
+        "deltas": 240,
+        "deltasPerLine": [
+          5,
+          6,
+          7
+        ],
+        "kind": "code_tokens",
+        "lang": "rust",
+        "lines": 39,
+        "openingFenceDelta": true
+      },
+      "sha256": "1b3a3a891f60c6d947134925a3890045ff640b44d434f1e76f7931f4ce9117f8",
       "suite": "cpu"
     },
     "code-fullscreen-resize.json": {
@@ -28,6 +132,17 @@
     "code-regular-1mib-80.json": {
       "bytes": 1105639,
       "sha256": "522e3eda198d97a4c5136fd04512ce5bec5d0fbf6b143980ed24f168dbe85bdd",
+      "suite": "cpu"
+    },
+    "long-arguments-fullscreen-100tps.json": {
+      "bytes": 55166,
+      "generator": {
+        "cadenceMs": 10,
+        "deltaChars": 257,
+        "deltas": 160,
+        "kind": "tool"
+      },
+      "sha256": "07563c37d21a8fcf48298b87ce4fa44afe9dd94a0f5c40907cab3c4c294bb1fb",
       "suite": "cpu"
     },
     "long-arguments-fullscreen.json": {
@@ -103,6 +218,27 @@
     "text-fullscreen-kimi.json": {
       "bytes": 9071,
       "sha256": "a1cffe5dbe67ed871ea8f5ac2e5b6cc1a51c7fdac9af5ded596feeb12d13aed3",
+      "suite": "cpu"
+    },
+    "text-fullscreen-new-100tps.json": {
+      "bytes": 57950,
+      "generator": {
+        "cadenceMs": 10,
+        "deltaChars": [
+          3,
+          4
+        ],
+        "deltas": 1200,
+        "deltasPerLine": [
+          5,
+          6,
+          7
+        ],
+        "kind": "text_tokens",
+        "lines": 200,
+        "textChars": 4096
+      },
+      "sha256": "842ba5ebbf420d6f7af14233eb743bacaaed23b99a5f953a180caee3f0830eee",
       "suite": "cpu"
     },
     "text-fullscreen-new-200.json": {
