@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 /// Cooperative-exit budget for the main path (R5.3.2: the real child's
-/// cooperative exit returns within 1 s; the立项 measurement was 0.5 s). The
+/// cooperative exit returns within 1 s; the pre-task measurement was 0.5 s). The
 /// plugin's own hard-settle deadline is 3 s; the measured value is printed.
 const SIGTERM_EXIT_BUDGET: Duration = Duration::from_millis(1500);
 

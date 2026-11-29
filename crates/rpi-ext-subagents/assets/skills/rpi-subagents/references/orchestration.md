@@ -67,7 +67,7 @@ during long tools is normal; intervene on clear signals.
   and stops nothing.
 - `interrupt` (requires `id`) — pause an active run now: the current child
   turn is aborted (SIGTERM, SIGKILL after 3 s) and the run settles as `paused`
-  (`interrupted: true`), so follow with `resume` with clearer instructions, or
+  (`interrupted: true`), so follow with `resume` with clearer instructions;
   `stop` is refused on a paused run — start a new run instead.
 - `steer` — deliver a message to a live run's steer inbox, optionally scoped with
   `targetIndex`/`childId`; terminal runs and single-child runs with a pending
