@@ -3004,7 +3004,6 @@ mod tests {
                 provider: model.provider.clone(),
                 model: model.id.clone(),
                 response_model: None,
-                response_id: None,
                 provider_thinking_level: None,
                 thinking_level: None,
                 diagnostics: None,
@@ -3016,6 +3015,8 @@ mod tests {
                 end_turn: None,
                 raw_stop_reason: None,
                 duration_ms: None,
+
+                response_id: None,
             };
             stream.push(StreamEvent::Start {
                 partial: crate::types::SharedAssistantMessage::new(partial.clone()),
@@ -3222,6 +3223,66 @@ mod tests {
         let refreshed = provider.get_all_models_shared();
         assert!(!Arc::ptr_eq(&first, &refreshed));
         assert!(Arc::ptr_eq(&refreshed, &provider.get_all_models_shared()));
+    }
+
+    /// #12311: `createProvider` merges the dynamic catalog once per publish
+    /// instead of on every `getModels()`/`getAllModels()` call, so `getModel()`
+    /// does not grow quadratically with catalog size. The 10k-entry fixture
+    /// is the size from the upstream report.
+    #[tokio::test]
+    async fn ten_thousand_model_catalog_merges_once_per_publish() {
+        const COUNT: usize = 10_000;
+        let baseline: Vec<Model> = (0..COUNT)
+            .map(|index| model_with_id("big", &format!("base-{index}")))
+            .collect();
+        let dynamic: Vec<Model> = (0..COUNT)
+            .map(|index| model_with_id("big", &format!("dyn-{index}")))
+            .collect();
+        let provider = create_provider(CreateProviderOptions {
+            id: "big".to_owned(),
+            auth: ProviderAuth {
+                api_key: Some(Arc::new(StaticKeyAuth)),
+                oauth: None,
+            },
+            models: baseline,
+            api: ProviderApi::Single(Arc::new(EchoStreams)),
+            fetch_models: Some(Arc::new(move |_ctx| {
+                let dynamic = dynamic.clone();
+                Box::pin(async move { Ok(dynamic) })
+            })),
+            ..Default::default()
+        });
+        let models = Models::new(None);
+        models.set_provider(provider.clone());
+        let result = models
+            .refresh(Some(ModelsRefreshOptions {
+                force: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        // The merged catalog is built once and reused across reads.
+        let first = provider.get_models_shared();
+        assert_eq!(first.len(), COUNT * 2);
+        assert!(Arc::ptr_eq(&first, &provider.get_models_shared()));
+        assert!(Arc::ptr_eq(
+            &provider.get_all_models_shared(),
+            &provider.get_all_models_shared()
+        ));
+
+        // Reads stay pointer-cached; a quadratic re-merge would rebuild the
+        // 20k-entry catalog on every call.
+        let started = std::time::Instant::now();
+        for index in 0..1_000 {
+            let id = format!("dyn-{index}");
+            assert!(models.get_model("big", &id).is_some());
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "1000 get_model calls over a 20k catalog took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -6609,7 +6670,6 @@ mod tests {
                 provider: model.provider.clone(),
                 model: model.id.clone(),
                 response_model: None,
-                response_id: None,
                 provider_thinking_level: None,
                 thinking_level: None,
                 diagnostics: None,
@@ -6621,6 +6681,8 @@ mod tests {
                 end_turn: None,
                 raw_stop_reason: None,
                 duration_ms: None,
+
+                response_id: None,
             };
             partial.stop_reason = StopReason::Stop;
             stream.push(StreamEvent::Done {

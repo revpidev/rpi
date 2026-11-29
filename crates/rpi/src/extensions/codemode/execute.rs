@@ -180,6 +180,49 @@ fn describe_option(value: Option<&Value>) -> String {
     }
 }
 
+type CodemodeImagesOptions = (Option<String>, Option<String>);
+
+const IMAGES_OPTION_KEYS: [&str; 2] = ["aspectRatio", "size"];
+
+/// Validate optional generation options from a script; unknown keys throw, so
+/// typos and request fields such as `apiKey` never pass silently (v1.7.0).
+fn check_images_options(value: Option<&Value>) -> Result<CodemodeImagesOptions, String> {
+    let docs = crate::extensions::codemode::description::codemode_docs_path();
+    let fail = |problem: &str| {
+        format!(
+            "models.generateImages() {problem}. Expected options: {{ aspectRatio?, size? }}. See \"Generate images\" in {docs}."
+        )
+    };
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok((None, None));
+    };
+    let Some(object) = value.as_object() else {
+        return Err(fail(&format!(
+            "expects an options object as its third argument, got {}",
+            describe_value(value)
+        )));
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !IMAGES_OPTION_KEYS.contains(&key.as_str()))
+    {
+        return Err(fail(&format!("does not accept options.{key}")));
+    }
+    let non_empty = |key: &str| -> Result<Option<String>, String> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if !text.trim().is_empty() => {
+                Ok(Some(text.trim().to_owned()))
+            }
+            Some(other) => Err(fail(&format!(
+                "options.{key} must be a non-empty string, got {}",
+                describe_value(other)
+            ))),
+        }
+    };
+    Ok((non_empty("aspectRatio")?, non_empty("size")?))
+}
+
 const CLASSIFIER_CONTEXT_SHAPE: &str = "{ state: { ... }, images?: [{ type: \"image\", data: <base64>, mimeType }], questions: { <id>: { type: \"choice\", instructions, criteria: { <label>: <meaning> } } | { type: \"score\", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: \"bool\", instructions, criteria: { true: <meaning>, false: <meaning> } } } }";
 
 /// Check a script's classifier context (execute.ts:176-237).
@@ -923,10 +966,13 @@ fn create_discovery_globals(
 /// Checked `models.*` context.
 enum CheckedContext {
     Classifier(rpi_ai::types::ClassifierContext),
-    Images(rpi_ai::types::ImagesContext),
+    Images {
+        context: rpi_ai::types::ImagesContext,
+        options: CodemodeImagesOptions,
+    },
 }
 
-type CheckFn = Arc<dyn Fn(Option<&Value>) -> Result<CheckedContext, String> + Send + Sync>;
+type CheckFn = Arc<dyn Fn(&[Value]) -> Result<CheckedContext, String> + Send + Sync>;
 type RunFn =
     Arc<dyn Fn(rpi_ai::types::AnyModel, CheckedContext) -> BoxFuture<'static, Value> + Send + Sync>;
 type RunModelCallFn = Arc<
@@ -1022,7 +1068,7 @@ fn create_model_globals(
                         }
                     });
                 };
-                let checked = check(args.get(1))?;
+                let checked = check(&args)?;
 
                 let index = {
                     let mut calls = calls.lock().unwrap_or_else(|error| error.into_inner());
@@ -1177,8 +1223,8 @@ fn create_model_globals(
                     "models.classify",
                     "classifier",
                     array,
-                    Arc::new(|context| {
-                        check_classifier_context(context).map(CheckedContext::Classifier)
+                    Arc::new(|args| {
+                        check_classifier_context(args.get(1)).map(CheckedContext::Classifier)
                     }),
                     Arc::new(move |model, checked| {
                         let models = models.clone();
@@ -1220,19 +1266,33 @@ fn create_model_globals(
                     "models.generateImages",
                     "image",
                     array,
-                    Arc::new(|context| check_images_context(context).map(CheckedContext::Images)),
+                    Arc::new(|args| {
+                        Ok(CheckedContext::Images {
+                            context: check_images_context(args.get(1))?,
+                            options: check_images_options(args.get(2))?,
+                        })
+                    }),
                     Arc::new(move |model, checked| {
                         let models = models.clone();
                         let add_generated_images = add_generated_images.clone();
-                        let CheckedContext::Images(context) = checked else {
+                        let CheckedContext::Images { context, options } = checked else {
                             return Box::pin(async { Value::Null });
                         };
                         Box::pin(async move {
                             let rpi_ai::types::AnyModel::Image(image) = model else {
                                 return Value::Null;
                             };
-                            let result: AssistantImages =
-                                models.generate_images(&image, &context, None).await;
+                            let images_options =
+                                (options.0.is_some() || options.1.is_some()).then(|| {
+                                    rpi_ai::types::ImagesOptions {
+                                        aspect_ratio: options.0,
+                                        size: options.1,
+                                        ..Default::default()
+                                    }
+                                });
+                            let result: AssistantImages = models
+                                .generate_images(&image, &context, images_options.as_ref())
+                                .await;
                             let images = result
                                 .output
                                 .iter()

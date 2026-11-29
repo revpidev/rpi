@@ -187,6 +187,9 @@ fn get_github_copilot_base_url(token: Option<&str>, enterprise_domain: Option<&s
 /// `accountModels`).
 struct AccountModel {
     id: String,
+    /// `capabilities.type`: `"decisions"` marks a decision model, which is
+    /// never picker-enabled (v1.6.1, #12395).
+    model_type: Option<String>,
     picker_enabled: bool,
     policy_state: Option<String>,
 }
@@ -202,6 +205,7 @@ struct AccountModel {
 #[derive(Debug)]
 struct CopilotModelCatalog {
     available_model_ids: Vec<String>,
+    classifier_model_ids: Vec<String>,
     policy_model_ids: Vec<String>,
 }
 
@@ -233,6 +237,11 @@ fn parse_github_copilot_model_catalog(
         };
         account_models.push(AccountModel {
             id: id.to_owned(),
+            model_type: item
+                .get("capabilities")
+                .and_then(|capabilities| capabilities.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             picker_enabled: item.get("model_picker_enabled").and_then(Value::as_bool) == Some(true),
             policy_state: item
                 .get("policy")
@@ -241,6 +250,16 @@ fn parse_github_copilot_model_catalog(
                 .map(str::to_owned),
         });
     }
+    // Decision models are never picker-enabled; the catalog lists only those
+    // the account can call.
+    let classifier_model_ids: Vec<String> = account_models
+        .iter()
+        .filter(|model| {
+            model.model_type.as_deref() == Some("decisions")
+                && model.policy_state.as_deref() != Some("disabled")
+        })
+        .map(|model| model.id.clone())
+        .collect();
     let picker_ids: Vec<String> = account_models
         .iter()
         .filter(|model| model.picker_enabled && model.policy_state.as_deref() != Some("disabled"))
@@ -267,6 +286,7 @@ fn parse_github_copilot_model_catalog(
         .collect();
     Ok(CopilotModelCatalog {
         available_model_ids,
+        classifier_model_ids,
         policy_model_ids,
     })
 }
@@ -745,6 +765,10 @@ impl GitHubCopilotOAuth {
             "availableModelIds".to_owned(),
             json!(catalog.available_model_ids),
         );
+        credential.extra.insert(
+            "availableClassifierModelIds".to_owned(),
+            json!(catalog.classifier_model_ids),
+        );
         Ok(credential)
     }
 
@@ -824,6 +848,10 @@ impl GitHubCopilotOAuth {
         credential
             .extra
             .insert("availableModelIds".to_owned(), json!(available));
+        credential.extra.insert(
+            "availableClassifierModelIds".to_owned(),
+            json!(models.classifier_model_ids),
+        );
         Ok(credential)
     }
 }

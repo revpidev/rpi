@@ -140,6 +140,8 @@ fn decisions_model(base_url: &str) -> ClassifierModel {
                     cache_write: 0.0,
                 },
             }]),
+
+            image_output: None,
         },
         context_window: 922_000,
         headers: None,

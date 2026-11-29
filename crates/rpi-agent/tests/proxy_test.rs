@@ -112,6 +112,8 @@ fn test_usage() -> Usage {
             total: 0.03,
             total_from_provider: None,
         },
+
+        image_output: None,
     }
 }
 

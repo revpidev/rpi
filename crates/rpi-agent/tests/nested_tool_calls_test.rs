@@ -44,6 +44,8 @@ fn usage(input: u64, cost: f64) -> Usage {
             total: cost,
             total_from_provider: None,
         },
+
+        image_output: None,
     }
 }
 

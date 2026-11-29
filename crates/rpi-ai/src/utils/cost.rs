@@ -31,8 +31,18 @@ pub fn calculate_cost_for(cost: &crate::types::ModelCost, usage: &mut Usage) -> 
     // Anthropic charges 2x base input for 1h cache writes.
     let long_write = usage.cache_write1h.unwrap_or(0);
     let short_write = usage.cache_write - long_write;
+    // Image models price image tokens at `image_output` and the rest of output
+    // at `output`. Without the provider's split, all output counts as image
+    // tokens: the image price never undercharges (v1.7.0).
+    let image_rate = cost.image_output;
+    let image_tokens = match image_rate {
+        None => 0,
+        Some(_) => usage.output.min(usage.image_output.unwrap_or(usage.output)),
+    };
     usage.cost.input = (rates.input / 1_000_000.0) * usage.input as f64;
-    usage.cost.output = (rates.output / 1_000_000.0) * usage.output as f64;
+    usage.cost.output = (rates.output * (usage.output - image_tokens) as f64
+        + image_rate.unwrap_or(0.0) * image_tokens as f64)
+        / 1_000_000.0;
     usage.cost.cache_read = (rates.cache_read / 1_000_000.0) * usage.cache_read as f64;
     usage.cost.cache_write = (rates.cache_write * short_write as f64
         + rates.input * 2.0 * long_write as f64)

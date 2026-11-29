@@ -30,7 +30,10 @@ fn overflow_patterns() -> &'static [Regex] {
             // #10208 (`3dd803d7e`): the z.ai CN endpoint reports
             // `Prompt exceeds max length` (code 1261).
             r"(?i)prompt exceeds max length",
-            r"(?i)request_too_large",
+            // Anthropic request byte-size error code; must not match a
+            // longer identifier such as `plugin_request_too_large` (v1.6.1,
+            // #12343).
+            r"(?i)(?:^|[^a-z0-9_])request_too_large(?:$|[^a-z0-9_])",
             r"(?i)input is too long for requested model",
             r"(?i)exceeds the context window",
             r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",

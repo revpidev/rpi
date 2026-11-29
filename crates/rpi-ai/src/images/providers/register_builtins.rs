@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::api::openrouter_images::openrouter_images_api;
+use crate::api::pi_image::pi_image_api;
 use crate::images::images_api_registry::{
     ImagesApiProvider, ImagesFunction, register_images_api_provider,
 };
@@ -21,25 +22,34 @@ use crate::types::{AssistantImages, ImagesApiKind, ImagesContext, ImagesModel, I
 
 /// `registerBuiltInImagesApiProviders()`.
 pub fn register_builtin_images_api_providers() {
-    let api = openrouter_images_api();
-    register_images_api_provider(
-        ImagesApiProvider {
-            api: ImagesApiKind::OPENROUTER_IMAGES.to_owned(),
-            generate_images: Arc::new(
-                move |model: &ImagesModel,
-                      context: &ImagesContext,
-                      options: Option<&ImagesOptions>|
-                      -> Pin<Box<dyn Future<Output = AssistantImages> + Send + 'static>> {
-                    let api = Arc::clone(&api);
-                    let model = model.clone();
-                    let context = context.clone();
-                    let options = options.cloned();
-                    Box::pin(async move {
-                        api.generate_images(&model, &context, options.as_ref()).await
-                    })
-                },
-            ) as ImagesFunction,
-        },
-        None,
-    );
+    for (api_kind, api) in [
+        (ImagesApiKind::OPENROUTER_IMAGES, openrouter_images_api()),
+        // v1.7.0: the pi-image protocol used by the Radius gateway.
+        (ImagesApiKind::PI_IMAGE, pi_image_api()),
+    ] {
+        register_images_api_provider(
+            ImagesApiProvider {
+                api: api_kind.to_owned(),
+                generate_images:
+                    Arc::new(
+                        move |model: &ImagesModel,
+                              context: &ImagesContext,
+                              options: Option<&ImagesOptions>|
+                              -> Pin<
+                            Box<dyn Future<Output = AssistantImages> + Send + 'static>,
+                        > {
+                            let api = Arc::clone(&api);
+                            let model = model.clone();
+                            let context = context.clone();
+                            let options = options.cloned();
+                            Box::pin(async move {
+                                api.generate_images(&model, &context, options.as_ref())
+                                    .await
+                            })
+                        },
+                    ) as ImagesFunction,
+            },
+            None,
+        );
+    }
 }

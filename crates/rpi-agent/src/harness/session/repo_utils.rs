@@ -637,6 +637,8 @@ pub(crate) mod test_support {
                 total: cost_total,
                 total_from_provider: None,
             },
+
+            image_output: None,
         }
     }
 }

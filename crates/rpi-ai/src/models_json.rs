@@ -199,6 +199,8 @@ pub struct ModelsJsonModelOverrideCost {
     pub output: Option<f64>,
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
+    /// v1.7.0: image output rate for image models (`ModelCostSchema`).
+    pub image_output: Option<f64>,
     pub tiers: Option<Vec<ModelCostTier>>,
 }
 

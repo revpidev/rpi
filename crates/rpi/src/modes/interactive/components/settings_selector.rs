@@ -2986,6 +2986,8 @@ mod tests {
             cost: ModelCost {
                 rates: ModelCostRates::default(),
                 tiers: None,
+
+                image_output: None,
             },
             prompt_cache: None,
             context_window: 200_000,

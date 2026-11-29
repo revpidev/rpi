@@ -12,14 +12,15 @@ pub fn qwen_token_plan_individual_cn_provider() -> Arc<dyn Provider> {
     create_provider(CreateProviderOptions {
         id: "qwen-token-plan-individual-cn".to_owned(),
         name: Some("Qwen Token Plan Individual CN".to_owned()),
-        base_url: Some(
-            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".to_owned(),
-        ),
+        base_url: Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1".to_owned()),
         headers: None,
         auth: ProviderAuth {
             api_key: Some(Arc::new(env_api_key_auth(
                 "Qwen Token Plan Individual CN API key",
-                &["QWEN_TOKEN_PLAN_CN_API_KEY"],
+                &[
+                    "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+                    "QWEN_TOKEN_PLAN_CN_API_KEY",
+                ],
             ))),
             oauth: None,
         },

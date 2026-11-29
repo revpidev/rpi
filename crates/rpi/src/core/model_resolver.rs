@@ -24,11 +24,11 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// Cloudflare providers `kimi-k2.7-code` → `glm-5.3`.
 pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-    ("ant-ling", "Ring-2.6-1T"),
+    ("ant-ling", "Ling-3.1-flash"),
     ("anthropic", "claude-opus-5-5"),
-    ("openai", "gpt-6.1-sol"),
-    ("azure", "gpt-6.1-sol"),
-    ("openai-codex", "gpt-6.1-sol"),
+    ("openai", "gpt-6.2-sol"),
+    ("azure", "gpt-6.2-sol"),
+    ("openai-codex", "gpt-6.2-sol"),
     // `balanced` since 9767ba275 (select Radius models after catalog
     // discovery); post-login selection falls back to catalog order when the
     // account catalog lacks it (complete_provider_authentication).

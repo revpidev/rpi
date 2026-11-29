@@ -348,7 +348,8 @@ pub fn build_params(
             supports_tool_search,
             ..ConvertResponsesMessagesOptions::default()
         },
-    )?;
+    )?
+    .messages;
 
     let mut params = json!({
         "model": deployment_name,
@@ -598,6 +599,11 @@ async fn run(
         ProviderRetryOptions {
             max_retries: options.stream.max_retries,
             max_retry_delay_ms: options.stream.max_retry_delay_ms,
+            // v1.6.1 (#12376): failed attempts reach `onResponse` too.
+            on_error_response: crate::utils::on_error_response::stream_error_callback(
+                options.stream.on_response.as_ref(),
+                model,
+            ),
             ..Default::default()
         },
         options.stream.signal.as_ref(),

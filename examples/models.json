@@ -15,9 +15,9 @@
           "name": "Claude Fable 5",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
             "xhigh": "xhigh",
-            "max": "max"
+            "max": "max",
+            "off": null
           },
           "input": [
             "text",
@@ -65,9 +65,9 @@
           "name": "Claude Fable 5.1",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
             "xhigh": "xhigh",
-            "max": "max"
+            "max": "max",
+            "off": null
           },
           "input": [
             "text",
@@ -94,9 +94,9 @@
           "name": "Claude Fable 5.2",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
             "xhigh": "xhigh",
-            "max": "max"
+            "max": "max",
+            "off": null
           },
           "input": [
             "text",
@@ -364,13 +364,13 @@
           "name": "Claude Opus 5.5",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
             "minimal": null,
             "low": "low",
             "medium": "medium",
             "high": "high",
             "xhigh": "xhigh",
-            "max": "max"
+            "max": "max",
+            "off": null
           },
           "input": [
             "text",
@@ -488,13 +488,13 @@
           "name": "Claude Sonnet 5.5",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
             "minimal": null,
             "low": "low",
             "medium": "medium",
             "high": "high",
             "xhigh": "xhigh",
-            "max": "max"
+            "max": "max",
+            "off": null
           },
           "input": [
             "text",
@@ -690,30 +690,6 @@
           },
           "contextWindow": 400000,
           "maxTokens": 128000,
-          "compat": {
-            "supportsStrictMode": true,
-            "supportsOpenAIGrammarTools": true
-          }
-        },
-        {
-          "id": "gpt-5-chat-latest",
-          "name": "GPT-5 Chat Latest",
-          "reasoning": false,
-          "thinkingLevelMap": {
-            "off": null
-          },
-          "input": [
-            "text",
-            "image"
-          ],
-          "cost": {
-            "input": 1.25,
-            "output": 10,
-            "cacheRead": 0.125,
-            "cacheWrite": 0
-          },
-          "contextWindow": 128000,
-          "maxTokens": 16384,
           "compat": {
             "supportsStrictMode": true,
             "supportsOpenAIGrammarTools": true
@@ -1679,12 +1655,16 @@
               }
             ]
           },
-          "contextWindow": 1050000,
+          "contextWindow": 272000,
           "maxTokens": 128000,
           "compat": {
             "supportsStrictMode": true,
             "supportsOpenAIGrammarTools": true,
-            "supportsExplicitPromptCacheMode": true
+            "supportsAdditionalTools": true,
+            "supportsToolSearch": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsExplicitPromptCacheMode": true,
+            "supportsMidConvoEffort": true
           }
         },
         {
@@ -1759,12 +1739,16 @@
               }
             ]
           },
-          "contextWindow": 1050000,
+          "contextWindow": 272000,
           "maxTokens": 128000,
           "compat": {
             "supportsStrictMode": true,
             "supportsOpenAIGrammarTools": true,
-            "supportsExplicitPromptCacheMode": true
+            "supportsAdditionalTools": true,
+            "supportsToolSearch": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsExplicitPromptCacheMode": true,
+            "supportsMidConvoEffort": true
           }
         },
         {
@@ -1967,7 +1951,6 @@
           "maxTokens": 384000,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "maxTokensField": "max_tokens",
             "requiresReasoningContentOnAssistantMessages": true,
             "thinkingFormat": "deepseek",
@@ -1998,7 +1981,6 @@
           "maxTokens": 384000,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "maxTokensField": "max_tokens",
             "requiresReasoningContentOnAssistantMessages": true,
             "thinkingFormat": "deepseek",
@@ -2193,7 +2175,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2218,7 +2199,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2243,7 +2223,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2274,7 +2253,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2305,7 +2283,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2328,7 +2305,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65535,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2351,7 +2327,6 @@
           "contextWindow": 300000,
           "maxTokens": 5120,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2373,7 +2348,6 @@
           "contextWindow": 128000,
           "maxTokens": 5120,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2396,7 +2370,6 @@
           "contextWindow": 1000000,
           "maxTokens": 32000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2419,7 +2392,6 @@
           "contextWindow": 300000,
           "maxTokens": 5120,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2936,7 +2908,6 @@
           "contextWindow": 2000000,
           "maxTokens": 30000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2967,7 +2938,6 @@
           "contextWindow": 1024000,
           "maxTokens": 921600,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -2998,7 +2968,6 @@
           "contextWindow": 1024000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3021,7 +2990,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3062,7 +3030,6 @@
           "contextWindow": 262144,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3103,7 +3070,6 @@
           "contextWindow": 262144,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3125,7 +3091,6 @@
           "contextWindow": 256000,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3148,7 +3113,6 @@
           "contextWindow": 192000,
           "maxTokens": 64000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3170,7 +3134,6 @@
           "contextWindow": 128000,
           "maxTokens": 4000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3192,7 +3155,6 @@
           "contextWindow": 128000,
           "maxTokens": 4000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3214,7 +3176,6 @@
           "contextWindow": 128000,
           "maxTokens": 4000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3236,7 +3197,6 @@
           "contextWindow": 128000,
           "maxTokens": 16000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3258,7 +3218,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3280,7 +3239,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3305,7 +3263,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3327,7 +3284,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3349,7 +3305,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3371,7 +3326,6 @@
           "contextWindow": 163840,
           "maxTokens": 147456,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3402,7 +3356,6 @@
           "contextWindow": 1048576,
           "maxTokens": 393216,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3434,7 +3387,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3466,7 +3418,6 @@
           "contextWindow": 1048576,
           "maxTokens": 384000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3499,7 +3450,6 @@
           "contextWindow": 1048576,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3531,7 +3481,6 @@
           "contextWindow": 1048576,
           "maxTokens": 393216,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3563,7 +3512,6 @@
           "contextWindow": 1048576,
           "maxTokens": 393216,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3596,7 +3544,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3629,7 +3576,6 @@
           "contextWindow": 1048576,
           "maxTokens": 393216,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3662,7 +3608,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3695,7 +3640,6 @@
           "contextWindow": 1048576,
           "maxTokens": 384000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -3719,7 +3663,6 @@
           "contextWindow": 262144,
           "maxTokens": 256000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3751,7 +3694,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3774,7 +3716,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65535,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3797,7 +3738,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65535,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3832,7 +3772,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3867,7 +3806,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3899,7 +3837,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3931,7 +3868,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3957,7 +3893,6 @@
           "contextWindow": 65536,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -3989,7 +3924,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4021,7 +3955,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4053,7 +3986,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4094,7 +4026,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4135,7 +4066,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4176,7 +4106,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4208,7 +4137,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4240,7 +4168,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4272,7 +4199,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4304,7 +4230,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4336,7 +4261,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4368,7 +4292,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4400,7 +4323,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4432,7 +4354,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4464,7 +4385,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4496,7 +4416,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4528,7 +4447,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4560,7 +4478,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4592,7 +4509,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4624,7 +4540,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4656,7 +4571,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4688,7 +4602,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4720,7 +4633,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4752,7 +4664,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4784,7 +4695,6 @@
           "contextWindow": 65536,
           "maxTokens": 58982,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4807,7 +4717,6 @@
           "contextWindow": 131072,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4830,7 +4739,6 @@
           "contextWindow": 131072,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4853,7 +4761,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4876,7 +4783,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4899,7 +4805,6 @@
           "contextWindow": 262144,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4922,7 +4827,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4953,7 +4857,6 @@
           "contextWindow": 131072,
           "maxTokens": 117964,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4975,7 +4878,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -4998,7 +4900,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5020,7 +4921,6 @@
           "contextWindow": 262144,
           "maxTokens": 250000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5042,7 +4942,6 @@
           "contextWindow": 1048576,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5065,7 +4964,6 @@
           "contextWindow": 1048576,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5088,7 +4986,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5110,7 +5007,6 @@
           "contextWindow": 261795,
           "maxTokens": 235615,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5135,7 +5031,6 @@
           "contextWindow": 128000,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5160,7 +5055,6 @@
           "contextWindow": 262144,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5185,7 +5079,6 @@
           "contextWindow": 262144,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5207,7 +5100,6 @@
           "contextWindow": 131072,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5229,7 +5121,6 @@
           "contextWindow": 131072,
           "maxTokens": 117964,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5251,7 +5142,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5274,7 +5164,6 @@
           "contextWindow": 524288,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5297,7 +5186,6 @@
           "contextWindow": 327680,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5329,7 +5217,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5361,7 +5248,6 @@
           "contextWindow": 131072,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5393,7 +5279,6 @@
           "contextWindow": 131072,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5425,7 +5310,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5457,7 +5341,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5489,7 +5372,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5521,7 +5403,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5553,7 +5434,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5585,7 +5465,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5617,7 +5496,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5642,7 +5520,6 @@
           "contextWindow": 65536,
           "maxTokens": 58982,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5667,7 +5544,6 @@
           "contextWindow": 196608,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5690,7 +5566,6 @@
           "contextWindow": 524288,
           "maxTokens": 512000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5722,7 +5597,6 @@
           "contextWindow": 1048576,
           "maxTokens": 524288,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5745,7 +5619,6 @@
           "contextWindow": 524288,
           "maxTokens": 512000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5767,7 +5640,6 @@
           "contextWindow": 256000,
           "maxTokens": 204800,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5789,7 +5661,6 @@
           "contextWindow": 256000,
           "maxTokens": 204800,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5811,7 +5682,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5834,7 +5704,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5857,7 +5726,6 @@
           "contextWindow": 131072,
           "maxTokens": 104857,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5880,7 +5748,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5903,7 +5770,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5925,7 +5791,6 @@
           "contextWindow": 128000,
           "maxTokens": 102400,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5947,7 +5812,6 @@
           "contextWindow": 131072,
           "maxTokens": 104857,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5970,7 +5834,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -5993,7 +5856,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6025,7 +5887,6 @@
           "contextWindow": 1048576,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6057,7 +5918,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6089,7 +5949,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6111,7 +5970,6 @@
           "contextWindow": 131072,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6133,7 +5991,6 @@
           "contextWindow": 32768,
           "maxTokens": 26214,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6165,7 +6022,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6197,7 +6053,6 @@
           "contextWindow": 262144,
           "maxTokens": 209715,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6220,7 +6075,6 @@
           "contextWindow": 128000,
           "maxTokens": 102400,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6243,7 +6097,6 @@
           "contextWindow": 128000,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6265,7 +6118,6 @@
           "contextWindow": 65536,
           "maxTokens": 52428,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6287,29 +6139,6 @@
           "contextWindow": 32768,
           "maxTokens": 26214,
           "compat": {
-            "supportsDeveloperRole": false,
-            "thinkingFormat": "openrouter",
-            "supportsStrictMode": true,
-            "sendSessionAffinityHeaders": true
-          }
-        },
-        {
-          "id": "moonshotai/kimi-k2",
-          "name": "MoonshotAI: Kimi K2 0711",
-          "reasoning": false,
-          "input": [
-            "text"
-          ],
-          "cost": {
-            "input": 0.57,
-            "output": 2.3,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "contextWindow": 131072,
-          "maxTokens": 98304,
-          "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6331,7 +6160,6 @@
           "contextWindow": 262144,
           "maxTokens": 98304,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6354,7 +6182,6 @@
           "contextWindow": 262144,
           "maxTokens": 4096,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6377,7 +6204,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -6404,7 +6230,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6436,7 +6261,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6460,15 +6284,14 @@
             "image"
           ],
           "cost": {
-            "input": 0.2403,
-            "output": 8.4023,
-            "cacheRead": 0.2,
+            "input": 0.253,
+            "output": 8.8,
+            "cacheRead": 0.18,
             "cacheWrite": 0
           },
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6500,7 +6323,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6532,7 +6354,6 @@
           "contextWindow": 1048576,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6554,7 +6375,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6586,7 +6406,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6618,7 +6437,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6640,7 +6458,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6663,7 +6480,6 @@
           "contextWindow": 256000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6694,7 +6510,6 @@
           "contextWindow": 262144,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6718,14 +6533,13 @@
           ],
           "cost": {
             "input": 0.5,
-            "output": 2.2,
+            "output": 2.15,
             "cacheRead": 0.1,
             "cacheWrite": 0
           },
           "contextWindow": 262144,
-          "maxTokens": 16384,
+          "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6756,7 +6570,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6778,7 +6591,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6800,7 +6612,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6823,7 +6634,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -6846,7 +6656,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -9632,7 +9441,8 @@
           "compat": {
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
-            "sendSessionAffinityHeaders": true
+            "sendSessionAffinityHeaders": true,
+            "supportsMidConvoSystemMessages": true
           }
         },
         {
@@ -9792,7 +9602,8 @@
           "compat": {
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
-            "sendSessionAffinityHeaders": true
+            "sendSessionAffinityHeaders": true,
+            "supportsMidConvoSystemMessages": true
           }
         },
         {
@@ -10056,13 +9867,13 @@
             "text"
           ],
           "cost": {
-            "input": 0.03,
-            "output": 0.13,
-            "cacheRead": 0.03,
+            "input": 0.075,
+            "output": 0.3,
+            "cacheRead": 0.0375,
             "cacheWrite": 0
           },
           "contextWindow": 131072,
-          "maxTokens": 117964,
+          "maxTokens": 65536,
           "compat": {
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
@@ -10264,7 +10075,6 @@
           "contextWindow": 2000000,
           "maxTokens": 4096,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10287,7 +10097,6 @@
           "contextWindow": 2000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10310,7 +10119,6 @@
           "contextWindow": 2000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10333,7 +10141,6 @@
           "contextWindow": 200000,
           "maxTokens": 4096,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10355,7 +10162,6 @@
           "contextWindow": 1000000,
           "maxTokens": 30000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10377,7 +10183,6 @@
           "contextWindow": 2000000,
           "maxTokens": 4096,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10409,7 +10214,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10441,7 +10245,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10473,7 +10276,6 @@
           "contextWindow": 36864,
           "maxTokens": 8192,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10505,7 +10307,6 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10528,7 +10329,6 @@
           "contextWindow": 262144,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10550,7 +10350,6 @@
           "contextWindow": 32768,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10581,7 +10380,6 @@
           "contextWindow": 1000000,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10603,7 +10401,6 @@
           "contextWindow": 40960,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10625,7 +10422,6 @@
           "contextWindow": 131072,
           "maxTokens": 117964,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10647,7 +10443,6 @@
           "contextWindow": 40960,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10669,7 +10464,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10691,7 +10485,6 @@
           "contextWindow": 40960,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10713,7 +10506,6 @@
           "contextWindow": 262144,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10735,7 +10527,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10773,7 +10564,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10795,7 +10585,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10817,7 +10606,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10840,7 +10628,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10863,7 +10650,6 @@
           "contextWindow": 262144,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10886,7 +10672,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10909,7 +10694,6 @@
           "contextWindow": 262144,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10932,7 +10716,6 @@
           "contextWindow": 262144,
           "maxTokens": 81920,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10955,7 +10738,6 @@
           "contextWindow": 262144,
           "maxTokens": 81920,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10978,7 +10760,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -10993,15 +10774,14 @@
             "image"
           ],
           "cost": {
-            "input": 0.077,
-            "output": 0.114,
-            "cacheRead": 0.07,
+            "input": 0.085,
+            "output": 0.125,
+            "cacheRead": 0.0765,
             "cacheWrite": 0
           },
           "contextWindow": 262144,
           "maxTokens": 40960,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11024,7 +10804,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11056,7 +10835,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11088,7 +10866,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11111,7 +10888,6 @@
           "contextWindow": 262144,
           "maxTokens": 81920,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11134,7 +10910,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11166,7 +10941,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11198,7 +10972,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11237,7 +11010,6 @@
           "contextWindow": 1000000,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11259,7 +11031,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11291,7 +11062,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11314,7 +11084,6 @@
           "contextWindow": 262144,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11345,7 +11114,6 @@
           "contextWindow": 1000000,
           "maxTokens": 900000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11377,7 +11145,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11409,7 +11176,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11432,7 +11198,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11464,7 +11229,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11496,7 +11260,6 @@
           "contextWindow": 262144,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11528,7 +11291,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11551,7 +11313,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11583,7 +11344,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11615,7 +11375,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11640,7 +11399,6 @@
           "contextWindow": 262144,
           "maxTokens": 235929,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11671,7 +11429,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11694,7 +11451,6 @@
           "contextWindow": 16384,
           "maxTokens": 14745,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11716,7 +11472,6 @@
           "contextWindow": 256000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11738,7 +11493,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11770,7 +11524,6 @@
           "contextWindow": 1000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11811,7 +11564,6 @@
           "contextWindow": 1000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11852,7 +11604,6 @@
           "contextWindow": 1000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11884,7 +11635,6 @@
           "contextWindow": 262144,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11916,7 +11666,6 @@
           "contextWindow": 256000,
           "maxTokens": 230400,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11948,7 +11697,6 @@
           "contextWindow": 1000000,
           "maxTokens": 64000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -11979,7 +11727,6 @@
           "contextWindow": 262144,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12011,7 +11758,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12034,7 +11780,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12065,7 +11810,6 @@
           "contextWindow": 1048576,
           "maxTokens": 64000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12097,7 +11841,6 @@
           "contextWindow": 524288,
           "maxTokens": 471859,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12129,7 +11872,6 @@
           "contextWindow": 1048576,
           "maxTokens": 65536,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12161,7 +11903,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12193,7 +11934,6 @@
           "contextWindow": 524288,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12225,7 +11965,6 @@
           "contextWindow": 524288,
           "maxTokens": 262144,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12248,7 +11987,6 @@
           "contextWindow": 1000000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12279,7 +12017,6 @@
           "contextWindow": 524288,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12310,7 +12047,6 @@
           "contextWindow": 524288,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12341,7 +12077,6 @@
           "contextWindow": 524288,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12372,7 +12107,6 @@
           "contextWindow": 524288,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12404,7 +12138,6 @@
           "contextWindow": 2000000,
           "maxTokens": 1800000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12445,7 +12178,6 @@
           "contextWindow": 1000000,
           "maxTokens": 900000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12486,7 +12218,6 @@
           "contextWindow": 1000000,
           "maxTokens": 900000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12527,7 +12258,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12568,7 +12298,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12609,7 +12338,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12650,7 +12378,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12691,7 +12418,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12714,7 +12440,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12737,7 +12462,6 @@
           "contextWindow": 1048576,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12760,7 +12484,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12783,7 +12506,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12805,7 +12527,6 @@
           "contextWindow": 131072,
           "maxTokens": 98304,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12827,7 +12548,6 @@
           "contextWindow": 131072,
           "maxTokens": 98304,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12850,7 +12570,6 @@
           "contextWindow": 65536,
           "maxTokens": 16384,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12872,7 +12591,6 @@
           "contextWindow": 202752,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12895,7 +12613,6 @@
           "contextWindow": 131072,
           "maxTokens": 32768,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12917,7 +12634,6 @@
           "contextWindow": 204800,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12939,7 +12655,6 @@
           "contextWindow": 131072,
           "maxTokens": 117964,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12961,7 +12676,6 @@
           "contextWindow": 202752,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -12983,7 +12697,6 @@
           "contextWindow": 202752,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13005,7 +12718,6 @@
           "contextWindow": 202752,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13028,15 +12740,14 @@
             "text"
           ],
           "cost": {
-            "input": 0.62,
-            "output": 2.42,
-            "cacheRead": 0.14,
+            "input": 0.007,
+            "output": 6.8,
+            "cacheRead": 0.006,
             "cacheWrite": 0
           },
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13067,7 +12778,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13098,7 +12808,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13130,7 +12839,6 @@
           "contextWindow": 1048575,
           "maxTokens": 943717,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13162,7 +12870,6 @@
           "contextWindow": 1048575,
           "maxTokens": 943717,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13194,7 +12901,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13226,7 +12932,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13257,7 +12962,6 @@
           "contextWindow": 1000000,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13288,7 +12992,6 @@
           "contextWindow": 1048575,
           "maxTokens": 943717,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13311,7 +13014,6 @@
           "contextWindow": 202752,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13343,7 +13045,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13374,7 +13075,6 @@
           "contextWindow": 1048576,
           "maxTokens": 393216,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13405,7 +13105,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true,
@@ -13438,7 +13137,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13470,7 +13168,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13502,7 +13199,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13543,7 +13239,6 @@
           "contextWindow": 1050000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13584,7 +13279,6 @@
           "contextWindow": 1050000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13616,7 +13310,6 @@
           "contextWindow": 400000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13657,7 +13350,6 @@
           "contextWindow": 1050000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13698,7 +13390,6 @@
           "contextWindow": 1050000,
           "maxTokens": 128000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13739,7 +13430,6 @@
           "contextWindow": 500000,
           "maxTokens": 450000,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13771,7 +13461,6 @@
           "contextWindow": 1048576,
           "maxTokens": 131072,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13802,7 +13491,6 @@
           "contextWindow": 1048576,
           "maxTokens": 943718,
           "compat": {
-            "supportsDeveloperRole": false,
             "thinkingFormat": "openrouter",
             "supportsStrictMode": true,
             "sendSessionAffinityHeaders": true
@@ -13816,44 +13504,6 @@
       "api": "openai-completions",
       "apiKey": "GROQ_API_KEY",
       "models": [
-        {
-          "id": "llama-3.1-8b-instant",
-          "name": "Llama 3.1 8B",
-          "reasoning": false,
-          "input": [
-            "text"
-          ],
-          "cost": {
-            "input": 0.05,
-            "output": 0.08,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "contextWindow": 131072,
-          "maxTokens": 131072,
-          "compat": {
-            "supportsStrictMode": true
-          }
-        },
-        {
-          "id": "llama-3.3-70b-versatile",
-          "name": "Llama 3.3 70B",
-          "reasoning": false,
-          "input": [
-            "text"
-          ],
-          "cost": {
-            "input": 0.59,
-            "output": 0.79,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "contextWindow": 131072,
-          "maxTokens": 32768,
-          "compat": {
-            "supportsStrictMode": true
-          }
-        },
         {
           "id": "openai/gpt-oss-120b",
           "name": "GPT OSS 120B",
@@ -13939,35 +13589,6 @@
           }
         },
         {
-          "id": "qwen/qwen3.6-27b",
-          "name": "Qwen3.6 27B",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "off": "none",
-            "minimal": null,
-            "low": null,
-            "medium": null,
-            "high": "default",
-            "xhigh": null,
-            "max": null
-          },
-          "input": [
-            "text",
-            "image"
-          ],
-          "cost": {
-            "input": 0.6,
-            "output": 3,
-            "cacheRead": 0.3,
-            "cacheWrite": 0
-          },
-          "contextWindow": 131072,
-          "maxTokens": 16384,
-          "compat": {
-            "supportsStrictMode": true
-          }
-        },
-        {
           "id": "qwen/qwen3.8-27b",
           "name": "Qwen3.8 27B",
           "reasoning": true,
@@ -14029,8 +13650,7 @@
           "contextWindow": 131072,
           "maxTokens": 40960,
           "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false
+            "supportsStore": false
           }
         },
         {
@@ -14059,8 +13679,7 @@
           "contextWindow": 131072,
           "maxTokens": 40960,
           "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false
+            "supportsStore": false
           }
         }
       ]
@@ -14089,7 +13708,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14118,7 +13736,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14147,7 +13764,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14182,7 +13798,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14219,7 +13834,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14256,7 +13870,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14292,7 +13905,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14321,7 +13933,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14350,7 +13961,6 @@
           "maxTokens": 262144,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14385,7 +13995,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14422,7 +14031,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14459,7 +14067,6 @@
           "maxTokens": 1048576,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "supportsStrictMode": false,
@@ -14568,7 +14175,7 @@
     },
     "qwen-token-plan-cn": {
       "name": "Qwen Token Plan CN",
-      "baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "baseUrl": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
       "api": "openai-completions",
       "apiKey": "QWEN_TOKEN_PLAN_CN_API_KEY",
       "models": [
@@ -14590,7 +14197,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -14602,7 +14208,7 @@
           "thinkingLevelMap": {
             "off": null,
             "minimal": null,
-            "low": null,
+            "low": "low",
             "medium": null,
             "high": "high",
             "xhigh": null,
@@ -14622,7 +14228,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14654,7 +14259,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14666,7 +14270,7 @@
           "thinkingLevelMap": {
             "off": null,
             "minimal": null,
-            "low": null,
+            "low": "low",
             "medium": null,
             "high": "high",
             "xhigh": null,
@@ -14686,7 +14290,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14719,7 +14322,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14752,7 +14354,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14783,7 +14384,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14814,7 +14414,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14846,7 +14445,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14878,7 +14476,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -14902,7 +14499,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -14926,7 +14522,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -14950,7 +14545,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -14974,7 +14568,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -14998,7 +14591,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -15021,7 +14613,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -15045,7 +14636,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": false
           }
@@ -15078,7 +14668,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -15111,7 +14700,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -15144,40 +14732,6 @@
           "compat": {
             "supportsStrictMode": true,
             "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
-            "supportsStore": false,
-            "supportsReasoningEffort": true
-          }
-        },
-        {
-          "id": "qwen4-max-preview",
-          "name": "Qwen4 Max Preview",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "off": null,
-            "minimal": null,
-            "low": "low",
-            "medium": "medium",
-            "high": null,
-            "xhigh": "xhigh",
-            "max": null
-          },
-          "input": [
-            "text",
-            "image"
-          ],
-          "cost": {
-            "input": 0,
-            "output": 0,
-            "cacheRead": 0,
-            "cacheWrite": 0
-          },
-          "contextWindow": 1000000,
-          "maxTokens": 393216,
-          "compat": {
-            "supportsStrictMode": true,
-            "thinkingFormat": "qwen",
-            "supportsDeveloperRole": false,
             "supportsStore": false,
             "supportsReasoningEffort": true
           }
@@ -15207,7 +14761,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15232,7 +14785,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15266,7 +14818,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15300,7 +14851,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15334,7 +14884,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15369,7 +14918,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15403,7 +14951,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",
@@ -15438,7 +14985,6 @@
           "maxTokens": 131072,
           "compat": {
             "supportsStore": false,
-            "supportsDeveloperRole": false,
             "supportsReasoningEffort": true,
             "maxTokensField": "max_tokens",
             "thinkingFormat": "zai",

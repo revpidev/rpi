@@ -401,11 +401,12 @@ impl ImagesModels {
                 provider: model.provider.clone(),
                 model: model.id.clone(),
                 output: Vec::new(),
-                response_id: None,
                 usage: None,
                 stop_reason: ImagesStopReason::Error,
                 error_message: Some(error.message),
                 timestamp: now_ms(),
+
+                response_id: None,
             },
         }
     }
@@ -515,6 +516,8 @@ mod tests {
                     cache_write: 0.0,
                 },
                 tiers: None,
+
+                image_output: None,
             },
             headers: None,
         }

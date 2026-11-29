@@ -18,8 +18,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use rpi_ai::api::google_generative_ai::{GoogleGenerativeAi, stream_simple};
 use rpi_ai::api::google_shared::{
-    convert_messages, convert_tools, is_thinking_part, map_stop_reason, map_stop_reason_string,
-    requires_tool_call_id, resolve_google_function_calling_mode, retain_thought_signature,
+    convert_messages, convert_tools, is_thinking_part, map_stop_reason, requires_tool_call_id,
+    resolve_google_function_calling_mode, retain_thought_signature,
     supports_google_strict_tool_sampling,
 };
 use rpi_ai::models::ProviderStreams;
@@ -675,9 +675,34 @@ async fn test_google_stream_without_finish_reason_is_error() {
     let StreamEvent::Error { error, .. } = events.last().expect("error") else {
         panic!("expected error event");
     };
+    // v1.6.1 (#12330): genuinely incomplete streams report the chunk count.
     assert_eq!(
         error.error_message.as_deref(),
-        Some("Google stream ended without a finish reason")
+        Some("Google stream ended without a finish reason after receiving 1 chunk")
+    );
+}
+
+#[tokio::test]
+async fn test_google_prompt_block_reports_reason_and_safety_ratings() {
+    let sse = concat!(
+        "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",",
+        "\"blockReasonMessage\":\"blocked by policy\",",
+        "\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"probability\":\"HIGH\"}]}}\n",
+        "\n",
+    );
+    let (base_url, _captured) = serve(vec![(200, sse)]).await;
+    let m = model(&base_url);
+    let events =
+        collect(GoogleGenerativeAi.stream(&m, &context(vec![user_text("hi")]), Some(options())))
+            .await;
+    let StreamEvent::Error { error, .. } = events.last().expect("error") else {
+        panic!("expected error event");
+    };
+    assert_eq!(
+        error.error_message.as_deref(),
+        Some(
+            "Google prompt blocked: SAFETY. blocked by policy. Safety rating: HARM_CATEGORY_HARASSMENT (HIGH)"
+        )
     );
 }
 
@@ -1121,10 +1146,28 @@ fn test_strict_tools_use_validated_mode_on_gemini_3() {
     }))
     .expect("constrainedSampling");
 
-    assert!(supports_google_strict_tool_sampling(
-        "gemini-3.1-pro-preview"
-    ));
-    assert!(!supports_google_strict_tool_sampling("gemini-2.5-pro"));
+    assert!(supports_google_strict_tool_sampling(&model_with_id(
+        "gemini-3.1-pro-preview",
+        "https://generativelanguage.googleapis.com",
+        json!({})
+    )));
+    assert!(!supports_google_strict_tool_sampling(&model_with_id(
+        "gemini-2.5-pro",
+        "https://generativelanguage.googleapis.com",
+        json!({})
+    )));
+    // v1.6.1 (#12321): compat.supportsStrictMode overrides the ID detection,
+    // and prefixed Gemini 3+ IDs are detected.
+    assert!(supports_google_strict_tool_sampling(&model_with_id(
+        "vendor-gemini-4-argon",
+        "https://generativelanguage.googleapis.com",
+        json!({})
+    )));
+    assert!(supports_google_strict_tool_sampling(&model_with_id(
+        "custom-served-gemini",
+        "https://generativelanguage.googleapis.com",
+        json!({"compat": {"supportsStrictMode": true}})
+    )));
     assert_eq!(
         resolve_google_function_calling_mode(&[tool.clone()], None, true).expect("mode"),
         Some("VALIDATED")
@@ -1544,9 +1587,6 @@ fn test_map_stop_reason() {
         map_stop_reason("SOME_FUTURE_REASON"),
         Err("Unhandled stop reason: SOME_FUTURE_REASON".to_owned())
     );
-    assert_eq!(map_stop_reason_string("STOP"), StopReason::Stop);
-    assert_eq!(map_stop_reason_string("MAX_TOKENS"), StopReason::Length);
-    assert_eq!(map_stop_reason_string("SAFETY"), StopReason::Error);
 }
 
 #[test]

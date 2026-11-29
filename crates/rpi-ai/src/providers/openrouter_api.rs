@@ -101,10 +101,15 @@ pub fn open_router_cost(pricing: Option<&OpenRouterPricing>) -> ModelCost {
         })
         .collect();
     if tiers.is_empty() {
-        ModelCost { rates, tiers: None }
+        ModelCost {
+            rates,
+            image_output: None,
+            tiers: None,
+        }
     } else {
         ModelCost {
             rates,
+            image_output: None,
             tiers: Some(tiers),
         }
     }

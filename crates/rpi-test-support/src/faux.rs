@@ -294,6 +294,8 @@ impl FauxProvider {
                 cost: ModelCost {
                     rates: d.cost.unwrap_or_default(),
                     tiers: None,
+
+                    image_output: None,
                 },
                 prompt_cache: None,
                 context_window: d.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
@@ -484,6 +486,8 @@ impl FauxProvider {
             reasoning: None,
             total_tokens: input + output_tokens + cache_read + cache_write,
             cost: UsageCost::default(),
+
+            image_output: None,
         }
     }
 }

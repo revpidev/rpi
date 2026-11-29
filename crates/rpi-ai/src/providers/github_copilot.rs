@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::api::anthropic_messages::AnthropicMessages;
 use crate::api::openai_completions::OpenAiCompletions;
+use crate::api::openai_decisions::openai_decisions_api;
 use crate::api::openai_responses::OpenAiResponses;
 use crate::api::typesafe_system_one::typesafe_system_one_api;
 use crate::auth::oauth::github_copilot_oauth;
@@ -53,23 +54,35 @@ pub fn github_copilot_provider() -> Arc<dyn Provider> {
             shared_all_models: Some(crate::generated::get_builtin_all_models_shared(
                 "github-copilot",
             )),
-            classifiers: HashMap::from([(
-                "typesafe-system-one".to_owned(),
-                Arc::new(CopilotSystemOne {
-                    inner: typesafe_system_one_api(),
-                }) as Arc<dyn ProviderClassifier>,
-            )]),
+            classifiers: HashMap::from([
+                (
+                    "openai-decisions".to_owned(),
+                    Arc::new(CopilotV1 {
+                        inner: openai_decisions_api(),
+                    }) as Arc<dyn ProviderClassifier>,
+                ),
+                (
+                    "typesafe-system-one".to_owned(),
+                    Arc::new(CopilotV1 {
+                        inner: typesafe_system_one_api(),
+                    }) as Arc<dyn ProviderClassifier>,
+                ),
+            ]),
             api: ProviderApi::Map(api_map()),
             ..Default::default()
         }),
     })
 }
 
-struct CopilotSystemOne {
+/// Copilot serves its classifier APIs under `/v1` (`/v1/systemone`,
+/// `/v1/decisions`), while its chat APIs have no version prefix. The login
+/// replaces the catalog base URL with the account's endpoint, so the prefix is
+/// added per request.
+struct CopilotV1 {
     inner: Arc<dyn ProviderClassifier>,
 }
 
-impl ProviderClassifier for CopilotSystemOne {
+impl ProviderClassifier for CopilotV1 {
     fn classify(
         &self,
         model: &ClassifierModel,
@@ -101,24 +114,54 @@ fn api_map() -> HashMap<String, Arc<dyn ProviderStreams>> {
     ])
 }
 
+/// The model IDs the OAuth login recorded from the account's `/models`
+/// catalog under `key`, or `None` when the credential has no such list (API
+/// key auth, or a login from before the list was recorded).
+fn account_model_ids<'a>(
+    credential: Option<&'a Credential>,
+    key: &str,
+) -> Option<HashSet<&'a str>> {
+    let Credential::OAuth(credential) = credential? else {
+        return None;
+    };
+    let ids = credential.extra.get(key)?.as_array()?;
+    if !ids.iter().all(Value::is_string) {
+        return None;
+    }
+    Some(ids.iter().filter_map(Value::as_str).collect())
+}
+
 /// `filterModels` (github-copilot.ts:19-27): only OAuth credentials carry an
 /// `availableModelIds` list; anything else (or a malformed list) leaves the
 /// catalog untouched.
 fn filter_models(models: Vec<Model>, credential: Option<&Credential>) -> Vec<Model> {
-    let Some(Credential::OAuth(credential)) = credential else {
+    let Some(available) = account_model_ids(credential, "availableModelIds") else {
         return models;
     };
-    let available = credential.extra.get("availableModelIds");
-    let Some(ids) = available.and_then(|ids| ids.as_array()) else {
-        return models;
-    };
-    if !ids.iter().all(Value::is_string) {
-        return models;
-    }
-    let available: HashSet<&str> = ids.iter().filter_map(|id| id.as_str()).collect();
     models
         .into_iter()
         .filter(|model| available.contains(model.id.as_str()))
+        .collect()
+}
+
+/// `filterAllModels` (v1.6.1, #12395): decision models are absent from the
+/// account's picker catalog, so the login records them separately.
+fn filter_all_models(
+    models: Vec<crate::types::AnyModel>,
+    credential: Option<&Credential>,
+) -> Vec<crate::types::AnyModel> {
+    let chat = account_model_ids(credential, "availableModelIds");
+    let classifiers = account_model_ids(credential, "availableClassifierModelIds");
+    models
+        .into_iter()
+        .filter(|model| match model {
+            crate::types::AnyModel::Classifier(model) => classifiers
+                .as_ref()
+                .is_none_or(|available| available.contains(model.id.as_str())),
+            other => chat
+                .as_ref()
+                .is_none_or(|available| available.contains(other.id())),
+        })
         .collect()
 }
 
@@ -181,6 +224,14 @@ impl Provider for GithubCopilotProvider {
 
     fn filter_models(&self, models: Vec<Model>, credential: Option<&Credential>) -> Vec<Model> {
         filter_models(models, credential)
+    }
+
+    fn filter_all_models(
+        &self,
+        models: Vec<crate::types::AnyModel>,
+        credential: Option<&Credential>,
+    ) -> Vec<crate::types::AnyModel> {
+        filter_all_models(models, credential)
     }
 
     fn stream(

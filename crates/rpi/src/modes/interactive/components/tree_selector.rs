@@ -2633,6 +2633,8 @@ mod tests {
                     reasoning: None,
                     total_tokens: 2,
                     cost: Default::default(),
+
+                    image_output: None,
                 },
                 stop_reason,
                 error_message: error_message.map(str::to_owned),

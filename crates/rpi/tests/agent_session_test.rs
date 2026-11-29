@@ -1153,6 +1153,8 @@ async fn abort_during_retry_backoff_prevents_post_run_compaction_9340() {
                 reasoning: None,
                 total_tokens: 100,
                 cost: rpi_ai::types::UsageCost::default(),
+
+                image_output: None,
             },
             ..faux_assistant_message("y".repeat(200), FauxAssistantOptions::default())
         };

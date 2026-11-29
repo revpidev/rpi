@@ -982,6 +982,8 @@ mod tests {
                 total: 1.0,
                 total_from_provider: None,
             },
+
+            image_output: None,
         };
         let compaction_id = session
             .append_compaction(
@@ -1031,6 +1033,8 @@ mod tests {
                 total: 1.0,
                 total_from_provider: None,
             },
+
+            image_output: None,
         };
         let summary_id = session
             .move_to(

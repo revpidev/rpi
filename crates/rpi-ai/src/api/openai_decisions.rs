@@ -260,6 +260,8 @@ pub async fn classify(
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
         timestamp: now_millis(),
+
+        response_id: None,
     };
     let result = classify_inner(model, context, options, &mut output).await;
     if let Err(message) = result {

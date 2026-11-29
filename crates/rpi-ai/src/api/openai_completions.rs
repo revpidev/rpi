@@ -67,6 +67,10 @@ use crate::utils::headers::{
     provider_headers_to_header_map,
 };
 use crate::utils::json_parse::StreamingArgsPreview;
+use crate::utils::openrouter_finish_reason::{
+    apply_open_router_native_finish_reason, flag_open_router_empty_stop,
+    read_open_router_native_finish_reason,
+};
 use crate::utils::provider_retry::{
     ProviderErrorInfo, ProviderRetryOptions, retry_provider_request,
 };
@@ -271,8 +275,10 @@ pub fn detect_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
         || is_zai;
 
     let is_grok = provider == "xai" || base_url.contains("api.x.ai");
-    let is_openrouter_developer_role_model =
-        is_openrouter && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+    // The developer role is OpenAI's. Other hosts' chat templates often reject
+    // it (#10741), and every host accepts system, so only OpenAI's own API gets
+    // developer by default (v1.7.0).
+    let is_openai = provider == "openai" || base_url.contains("api.openai.com");
     let cache_control_format = if provider == "openrouter" && model.id.starts_with("anthropic/") {
         Some(CacheControlFormat::Anthropic)
     } else {
@@ -281,8 +287,7 @@ pub fn detect_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
 
     ResolvedOpenAICompletionsCompat {
         supports_store: !is_non_standard,
-        supports_developer_role: is_openrouter_developer_role_model
-            || (!is_non_standard && !is_openrouter),
+        supports_developer_role: is_openai,
         supports_reasoning_effort: !is_grok
             && !is_zai
             && !is_moonshot
@@ -301,14 +306,15 @@ pub fn detect_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
         requires_assistant_after_tool_result: false,
         requires_thinking_as_text: false,
         requires_reasoning_content_on_assistant_messages: is_deepseek,
-        thinking_format: if is_deepseek {
+        // v1.7.0: ant-ling uses the DeepSeek toggle; the old "ant-ling"
+        // thinkingFormat value stays accepted as a deprecated alias (mapped
+        // in `get_compat`).
+        thinking_format: if is_deepseek || is_ant_ling {
             ThinkingFormat::Deepseek
         } else if is_zai {
             ThinkingFormat::Zai
         } else if is_together {
             ThinkingFormat::Together
-        } else if is_ant_ling {
-            ThinkingFormat::AntLing
         } else if is_openrouter {
             ThinkingFormat::Openrouter
         } else {
@@ -386,7 +392,10 @@ pub fn get_compat(model: &Model) -> ResolvedOpenAICompletionsCompat {
         requires_reasoning_content_on_assistant_messages: compat
             .requires_reasoning_content_on_assistant_messages
             .unwrap_or(detected.requires_reasoning_content_on_assistant_messages),
-        thinking_format: compat.thinking_format.unwrap_or(detected.thinking_format),
+        thinking_format: match compat.thinking_format {
+            Some(ThinkingFormat::AntLing) => ThinkingFormat::Deepseek,
+            other => other.unwrap_or(detected.thinking_format),
+        },
         open_router_routing: compat.open_router_routing.clone().unwrap_or_default(),
         vercel_gateway_routing: compat
             .vercel_gateway_routing
@@ -735,10 +744,10 @@ pub fn convert_messages(
                     })
                     .collect();
 
-                // b7bb00b93 (#7994): replay reasoning details verbatim and
-                // in order — the signed thinking-signature array wins; the
-                // pre-b7bb00b93 storage (encrypted details on tool-call
-                // `thought_signature`s) is the fallback for old sessions.
+                // b7bb00b93 (#7994) + v1.7.0 (#12418): replay reasoning
+                // data verbatim and in order — `reasoning_details` first, then
+                // the pre-b7bb00b93 tool-call storage, then Copilot's
+                // `reasoning_opaque`, then the plain reasoning field.
                 let all_thinking_blocks: Vec<&ThinkingContent> = assistant
                     .content
                     .iter()
@@ -755,18 +764,8 @@ pub fn convert_messages(
                         _ => None,
                     })
                     .collect();
-                let signed_reasoning_details = all_thinking_blocks.iter().find_map(|block| {
-                    parse_openai_reasoning_details(block.thinking_signature.as_deref())
-                });
-                let legacy_reasoning_details: Vec<Value> = tool_call_blocks
-                    .iter()
-                    .filter_map(|call| {
-                        parse_legacy_encrypted_reasoning_detail(call.thought_signature.as_deref())
-                    })
-                    .collect();
-                let preserved_reasoning_details = signed_reasoning_details.or_else(|| {
-                    (!legacy_reasoning_details.is_empty()).then_some(legacy_reasoning_details)
-                });
+                let reasoning_replay =
+                    resolve_reasoning_replay(&all_thinking_blocks, &tool_call_blocks);
 
                 if !thinking_blocks.is_empty() {
                     if compat.requires_thinking_as_text {
@@ -789,25 +788,30 @@ pub fn convert_messages(
                             assistant_msg.insert("content".to_owned(), json!(assistant_text));
                         }
 
-                        // Use the signature from the first thinking block if
-                        // available (for llama.cpp server + gpt-oss) — but
-                        // never when the signature holds preserved reasoning
-                        // details (:1310).
-                        if preserved_reasoning_details.is_none() {
-                            let mut signature = thinking_blocks[0].thinking_signature.clone();
-                            if model.provider == "opencode-go"
-                                && signature.as_deref() == Some("reasoning")
+                        // Use the reasoning field of the first thinking block
+                        // with text (for llama.cpp server + gpt-oss) — but
+                        // never when the signature holds reasoning details.
+                        if !matches!(reasoning_replay, Some(ReasoningReplay::Details(_))) {
+                            let field = match &reasoning_replay {
+                                Some(ReasoningReplay::Field(field)) => Some(field.clone()),
+                                Some(ReasoningReplay::Opaque { field, .. }) => field.clone(),
+                                _ => None,
+                            };
+                            let field = if model.provider == "opencode-go"
+                                && field.as_deref() == Some("reasoning")
                             {
-                                signature = Some("reasoning_content".to_owned());
-                            }
-                            if let Some(signature) = signature.filter(|s| !s.is_empty()) {
+                                Some("reasoning_content".to_owned())
+                            } else {
+                                field
+                            };
+                            if let Some(field) = field.filter(|field| !field.is_empty()) {
                                 // Raw thinking text (not sanitized), joined with "\n".
                                 let joined = thinking_blocks
                                     .iter()
                                     .map(|block| block.thinking.as_str())
                                     .collect::<Vec<_>>()
                                     .join("\n");
-                                assistant_msg.insert(signature, json!(joined));
+                                assistant_msg.insert(field, json!(joined));
                             }
                         }
                     }
@@ -854,13 +858,15 @@ pub fn convert_messages(
                     }
                     assistant_msg.insert("tool_calls".to_owned(), Value::Array(converted));
                 }
-                // `assistantMsg.reasoning_details = preservedReasoningDetails`
-                // (:1353-1354) — verbatim, in order.
-                if let Some(reasoning_details) = preserved_reasoning_details {
-                    assistant_msg.insert(
-                        "reasoning_details".to_owned(),
-                        Value::Array(reasoning_details),
-                    );
+                // Replay the structured state verbatim, in order.
+                match reasoning_replay {
+                    Some(ReasoningReplay::Details(details)) => {
+                        assistant_msg.insert("reasoning_details".to_owned(), Value::Array(details));
+                    }
+                    Some(ReasoningReplay::Opaque { opaque, .. }) => {
+                        assistant_msg.insert("reasoning_opaque".to_owned(), json!(opaque));
+                    }
+                    _ => {}
                 }
 
                 if compat.requires_reasoning_content_on_assistant_messages
@@ -1605,20 +1611,6 @@ fn apply_thinking_params(
                 .unwrap_or_else(|| "none".to_owned());
             params.insert("reasoning".to_owned(), json!({"effort": effort}));
         }
-    } else if compat.thinking_format == ThinkingFormat::AntLing
-        && model.reasoning
-        && reasoning_effort.is_some()
-    {
-        // Only a mapped (non-null) effort string is sent.
-        if let Some(effort) = reasoning_effort
-            && let Some(Some(value)) = model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(&effort))
-                .cloned()
-        {
-            params.insert("reasoning".to_owned(), json!({"effort": value}));
-        }
     } else if compat.thinking_format == ThinkingFormat::Together && model.reasoning {
         params.insert(
             "reasoning".to_owned(),
@@ -1706,10 +1698,18 @@ pub fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
         cache_write: cache_write_tokens,
         cache_write1h: None,
         reasoning: Some(
-            json_u64(&raw_usage["completion_tokens_details"]["reasoning_tokens"]).unwrap_or(0),
+            // v1.7.0: some OpenAI-compatible endpoints report a top-level
+            // `reasoning_tokens` instead. `||` semantics: a zero detail count
+            // falls back to the top-level value.
+            json_u64(&raw_usage["completion_tokens_details"]["reasoning_tokens"])
+                .filter(|tokens| *tokens != 0)
+                .or_else(|| json_u64(&raw_usage["reasoning_tokens"]))
+                .unwrap_or(0),
         ),
         total_tokens: input + output + cache_read_tokens + cache_write_tokens,
         cost: Default::default(),
+
+        image_output: None,
     };
     calculate_cost(model, &mut usage);
     if crate::utils::openrouter_cost::is_openrouter_model(model) {
@@ -1961,6 +1961,121 @@ fn parse_legacy_encrypted_reasoning_detail(signature: Option<&str>) -> Option<Va
         .then_some(parsed)
 }
 
+/// Assistant message fields that carry plain reasoning text, in the order
+/// the stream prefers them.
+const OPENAI_COMPLETIONS_REASONING_FIELDS: [&str; 3] =
+    ["reasoning_content", "reasoning", "reasoning_text"];
+
+fn is_openai_completions_reasoning_field(field: &str) -> bool {
+    OPENAI_COMPLETIONS_REASONING_FIELDS.contains(&field)
+}
+
+/// Replay data stored in a thinking block's `thinking_signature` (v1.7.0,
+/// #12418). Sessions keep every format ever written, so all stay decodable:
+/// - `Field`: the field name itself, e.g. `reasoning_content`.
+/// - `Details`: a JSON array of OpenRouter `reasoning_details`.
+/// - `Opaque`: `{"field"?, "reasoning_opaque"}` with GitHub Copilot's opaque
+///   reasoning state, replayed next to the text.
+#[derive(Debug, Clone, PartialEq)]
+enum ReasoningReplay {
+    Field(String),
+    Details(Vec<Value>),
+    Opaque {
+        field: Option<String>,
+        opaque: String,
+    },
+}
+
+/// `decodeThinkingSignature`: `None` when the signature is empty or not one
+/// of the known formats.
+fn decode_thinking_signature(signature: Option<&str>) -> Option<ReasoningReplay> {
+    let signature = signature.filter(|signature| !signature.is_empty())?;
+    if is_openai_completions_reasoning_field(signature) {
+        return Some(ReasoningReplay::Field(signature.to_owned()));
+    }
+    // Only the JSON formats start with these characters; parsing anything
+    // else would cost far more than this prefix check.
+    match signature.chars().next()? {
+        '[' => parse_openai_reasoning_details(Some(signature)).map(ReasoningReplay::Details),
+        '{' => {
+            let parsed: Value = serde_json::from_str(signature).ok()?;
+            let object = parsed.as_object()?;
+            let opaque = object.get("reasoning_opaque").and_then(Value::as_str)?;
+            if opaque.is_empty() {
+                return None;
+            }
+            match object.get("field") {
+                None => Some(ReasoningReplay::Opaque {
+                    field: None,
+                    opaque: opaque.to_owned(),
+                }),
+                Some(Value::String(field)) if is_openai_completions_reasoning_field(field) => {
+                    Some(ReasoningReplay::Opaque {
+                        field: Some(field.clone()),
+                        opaque: opaque.to_owned(),
+                    })
+                }
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `encodeThinkingSignature` for the opaque kind.
+fn encode_opaque_signature(field: Option<&str>, opaque: &str) -> String {
+    match field {
+        Some(field) => json!({"field": field, "reasoning_opaque": opaque}).to_string(),
+        None => json!({"reasoning_opaque": opaque}).to_string(),
+    }
+}
+
+/// `resolveReasoningReplay`: the first `reasoning_details` (or, for older
+/// sessions, the encrypted details on its tool calls), else the latest
+/// Copilot `reasoning_opaque`, else the reasoning field of the first thinking
+/// block with text.
+fn resolve_reasoning_replay(
+    all_thinking_blocks: &[&ThinkingContent],
+    tool_calls: &[&ToolCall],
+) -> Option<ReasoningReplay> {
+    let signatures: Vec<Option<ReasoningReplay>> = all_thinking_blocks
+        .iter()
+        .map(|block| decode_thinking_signature(block.thinking_signature.as_deref()))
+        .collect();
+    if let Some(details) = signatures
+        .iter()
+        .find(|signature| matches!(signature, Some(ReasoningReplay::Details(_))))
+    {
+        return details.clone();
+    }
+    let legacy: Vec<Value> = tool_calls
+        .iter()
+        .filter_map(|call| {
+            parse_legacy_encrypted_reasoning_detail(call.thought_signature.as_deref())
+        })
+        .collect();
+    if !legacy.is_empty() {
+        return Some(ReasoningReplay::Details(legacy));
+    }
+    if let Some(opaque) = signatures
+        .iter()
+        .rev()
+        .find(|signature| matches!(signature, Some(ReasoningReplay::Opaque { .. })))
+    {
+        return opaque.clone();
+    }
+    let first_with_text = all_thinking_blocks
+        .iter()
+        .position(|block| !block.thinking.trim().is_empty())
+        .and_then(|index| signatures.get(index))
+        .cloned()
+        .flatten();
+    match first_with_text {
+        Some(ReasoningReplay::Field(field)) => Some(ReasoningReplay::Field(field)),
+        _ => None,
+    }
+}
+
 /// Consumes OpenAI chat completion chunks and drives the [`StreamEvent`]
 /// protocol, accumulating the final assistant message. Factored out of the
 /// HTTP layer so tests can drive it with recorded streams.
@@ -1981,6 +2096,14 @@ struct CompletionsProcessor<'a> {
     /// once at finalize (b7bb00b93/#8671) — never a user-visible stream
     /// delta.
     streamed_reasoning_details: Option<Vec<Value>>,
+    /// `streamedReasoningField`: the plain reasoning field the text arrived
+    /// in, stored alongside Copilot's `reasoning_opaque`.
+    streamed_reasoning_field: Option<String>,
+    /// `streamedReasoningOpaque`: GitHub Copilot's opaque reasoning state.
+    streamed_reasoning_opaque: Option<String>,
+    /// OpenRouter's `native_finish_reason`, kept across chunks so a trailing
+    /// chunk that repeats `finish_reason` without it does not drop it.
+    native_finish_reason: Option<String>,
 }
 
 impl<'a> CompletionsProcessor<'a> {
@@ -2002,6 +2125,9 @@ impl<'a> CompletionsProcessor<'a> {
             tool_call_by_id: HashMap::new(),
             scratch: HashMap::new(),
             streamed_reasoning_details: None,
+            streamed_reasoning_field: None,
+            streamed_reasoning_opaque: None,
+            native_finish_reason: None,
         }
     }
 
@@ -2276,6 +2402,12 @@ impl<'a> CompletionsProcessor<'a> {
                 output.usage = parse_chunk_usage(usage, self.model);
             }
 
+            if crate::utils::openrouter_cost::is_openrouter_model(self.model)
+                && let Some(native) = read_open_router_native_finish_reason(choice)
+            {
+                self.native_finish_reason = Some(native);
+            }
+
             if let Some(finish_reason) = choice.get("finish_reason")
                 && is_js_truthy(finish_reason)
             {
@@ -2285,6 +2417,11 @@ impl<'a> CompletionsProcessor<'a> {
                 output.stop_reason = stop_reason;
                 if let Some(error_message) = error_message {
                     output.error_message = Some(error_message);
+                }
+                if let Some(native) = &self.native_finish_reason
+                    && let Some(finish_reason) = finish_reason.as_str()
+                {
+                    apply_open_router_native_finish_reason(output, finish_reason, native);
                 }
                 self.has_finish_reason = true;
             }
@@ -2315,6 +2452,7 @@ impl<'a> CompletionsProcessor<'a> {
                     } else {
                         field
                     };
+                self.streamed_reasoning_field = Some(thinking_signature.to_owned());
                 let content_index = self.ensure_thinking_block(output, thinking_signature, events);
                 if let Some(AssistantContent::Thinking(block)) =
                     output.content.get_mut(content_index)
@@ -2426,6 +2564,18 @@ impl<'a> CompletionsProcessor<'a> {
                 }
             }
 
+            // v1.7.0 (#12418): Copilot's `reasoning_opaque` is replay state
+            // stored next to the thinking text, including when it arrives
+            // without reasoning text.
+            if let Some(opaque) = delta
+                .get("reasoning_opaque")
+                .and_then(Value::as_str)
+                .filter(|opaque| !opaque.is_empty())
+            {
+                self.ensure_thinking_block(output, "", events);
+                self.streamed_reasoning_opaque = Some(opaque.to_owned());
+            }
+
             // b7bb00b93 (#7994): reasoning details are replay metadata, not
             // user-visible stream deltas — buffer them and serialize once at
             // block finalize. Consecutive text/summary deltas merge into logical
@@ -2478,11 +2628,19 @@ impl<'a> CompletionsProcessor<'a> {
         }
 
         let mut close_delta: Option<String> = None;
-        let streamed_signature = self
-            .streamed_reasoning_details
-            .as_ref()
-            .map(|details| details.iter().map(|d| d.to_string()).collect::<Vec<_>>())
-            .map(|parts| format!("[{}]", parts.join(",")));
+        let streamed_signature = if let Some(details) = self.streamed_reasoning_details.as_ref() {
+            Some(
+                details
+                    .iter()
+                    .map(|detail| detail.to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .map(|parts| format!("[{}]", parts.join(",")))
+        } else {
+            self.streamed_reasoning_opaque.as_ref().map(|opaque| {
+                encode_opaque_signature(self.streamed_reasoning_field.as_deref(), opaque)
+            })
+        };
         let end = match output.content.get_mut(content_index) {
             Some(AssistantContent::Text(block)) => Some(BlockEnd::Text(block.text.clone())),
             Some(AssistantContent::Thinking(block)) => {
@@ -2544,14 +2702,20 @@ impl<'a> CompletionsProcessor<'a> {
     /// The upstream `catch` arm (:699-701): apply buffered reasoning
     /// details to every thinking block on a failed stream.
     fn apply_streamed_reasoning_details_to_thinking_blocks(&mut self) {
+        let signature = if let Some(details) = &self.streamed_reasoning_details {
+            Some(serde_json::to_string(details).unwrap_or_default())
+        } else {
+            self.streamed_reasoning_opaque.as_ref().map(|opaque| {
+                encode_opaque_signature(self.streamed_reasoning_field.as_deref(), opaque)
+            })
+        };
+        let Some(signature) = signature else {
+            return;
+        };
         self.output.with_mut(|output| {
-            let Some(details) = &self.streamed_reasoning_details else {
-                return;
-            };
-            let serialized = serde_json::to_string(details).unwrap_or_default();
             for block in &mut output.content {
                 if let AssistantContent::Thinking(block) = block {
-                    block.thinking_signature = Some(serialized.clone());
+                    block.thinking_signature = Some(signature.clone());
                 }
             }
         })
@@ -2585,6 +2749,9 @@ impl<'a> CompletionsProcessor<'a> {
                 } else {
                     StopReason::Stop
                 };
+            }
+            if let Some(native) = &self.native_finish_reason {
+                flag_open_router_empty_stop(output, native);
             }
             if output.stop_reason == StopReason::Error {
                 return Err(output
@@ -2768,6 +2935,11 @@ async fn run(
         ProviderRetryOptions {
             max_retries: options.stream.max_retries,
             max_retry_delay_ms: options.stream.max_retry_delay_ms,
+            // v1.6.1 (#12376): failed attempts reach `onResponse` too.
+            on_error_response: crate::utils::on_error_response::stream_error_callback(
+                options.stream.on_response.as_ref(),
+                model,
+            ),
             ..Default::default()
         },
         options.stream.signal.as_ref(),
@@ -3131,10 +3303,13 @@ pub(crate) mod tests {
 
     #[test]
     fn test_detect_compat_zai() {
-        let compat = detect_compat(&make_model(json!({"provider": "zai"})));
+        let compat = detect_compat(&make_model(
+            json!({"provider": "zai", "baseUrl": "https://api.z.ai/api/paas/v4"}),
+        ));
         assert_eq!(compat.thinking_format, ThinkingFormat::Zai);
         assert!(!compat.supports_store);
         assert!(!compat.supports_reasoning_effort);
+        // v1.6.0 (#10741): only api.openai.com gets the developer role.
         assert!(!compat.supports_developer_role);
         // 2fe21b407 (#7174): Z.AI ignores `max_completion_tokens`.
         assert_eq!(compat.max_tokens_field, MaxTokensField::MaxTokens);
@@ -3163,9 +3338,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_detect_compat_openrouter() {
-        let plain = detect_compat(&make_model(
-            json!({"provider": "openrouter", "id": "meta/llama"}),
-        ));
+        let plain = detect_compat(&make_model(json!({
+            "provider": "openrouter", "id": "meta/llama",
+            "baseUrl": "https://openrouter.ai/api/v1"
+        })));
         assert_eq!(plain.thinking_format, ThinkingFormat::Openrouter);
         assert!(!plain.supports_developer_role);
         assert_eq!(
@@ -3174,10 +3350,13 @@ pub(crate) mod tests {
         );
         assert_eq!(plain.cache_control_format, None);
 
-        let anthropic_id = detect_compat(&make_model(
-            json!({"provider": "openrouter", "id": "anthropic/claude"}),
-        ));
-        assert!(anthropic_id.supports_developer_role);
+        let anthropic_id = detect_compat(&make_model(json!({
+            "provider": "openrouter", "id": "anthropic/claude",
+            "baseUrl": "https://openrouter.ai/api/v1"
+        })));
+        // G2 (v1.6.0, #10741): OpenRouter used to get the developer role for
+        // anthropic/* and openai/* ids; now only api.openai.com does.
+        assert!(!anthropic_id.supports_developer_role);
         assert_eq!(
             anthropic_id.cache_control_format,
             Some(CacheControlFormat::Anthropic)
@@ -3210,7 +3389,9 @@ pub(crate) mod tests {
         assert!(!nvidia.supports_long_cache_retention);
 
         let ant_ling = detect_compat(&make_model(json!({"provider": "ant-ling"})));
-        assert_eq!(ant_ling.thinking_format, ThinkingFormat::AntLing);
+        // v1.7.0 (#11800): ant-ling uses the DeepSeek toggle; the old
+        // `ant-ling` format stays a deprecated alias only.
+        assert_eq!(ant_ling.thinking_format, ThinkingFormat::Deepseek);
         assert!(!ant_ling.supports_reasoning_effort);
     }
 
@@ -4000,6 +4181,7 @@ mod build_and_stream_tests {
     fn test_convert_messages_kimi_k2_inline_without_tool_additions() {
         let model = make_model(json!({
             "id": "kimi-k2.7-code", "provider": "moonshotai",
+            "baseUrl": "https://api.moonshot.ai/v1",
             "compat": {"supportsMidConvoSystemMessages": true}
         }));
         let ctx = context(
@@ -5437,9 +5619,12 @@ mod build_and_stream_tests {
         let params = params_for(&mapped_off, &ctx, &no_effort, CacheRetention::Short);
         assert_eq!(params["reasoning"], json!({"effort": "none"}));
 
-        // ant-ling: only a mapped (non-null) effort is sent.
+        // ant-ling (v1.7.0, #11800): the deprecated `ant-ling` format is
+        // normalized to the DeepSeek toggle, so thinking is turned off via
+        // `thinking.type` instead of `reasoning.effort`.
         let ant_ling = make_model(json!({
-            "provider": "ant-ling", "thinkingLevelMap": {"high": "HIGH"}
+            "provider": "ant-ling", "thinkingLevelMap": {"high": "HIGH"},
+            "baseUrl": "https://api.ant-ling.com/v1"
         }));
         let params = params_for(
             &ant_ling,
@@ -5447,13 +5632,15 @@ mod build_and_stream_tests {
             &with_effort(ModelThinkingLevel::High),
             CacheRetention::Short,
         );
-        assert_eq!(params["reasoning"], json!({"effort": "HIGH"}));
+        assert_eq!(params["thinking"], json!({"type": "enabled"}));
+        assert!(params.get("reasoning").is_none());
         let params = params_for(
             &ant_ling,
             &ctx,
             &with_effort(ModelThinkingLevel::Low),
             CacheRetention::Short,
         );
+        assert_eq!(params["thinking"], json!({"type": "enabled"}));
         assert!(params.get("reasoning").is_none());
 
         // together: enabled flag; reasoning_effort only when supported.

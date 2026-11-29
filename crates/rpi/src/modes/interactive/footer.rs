@@ -727,6 +727,8 @@ mod tests {
                 total: cost,
                 total_from_provider: None,
             },
+
+            image_output: None,
         }
     }
 

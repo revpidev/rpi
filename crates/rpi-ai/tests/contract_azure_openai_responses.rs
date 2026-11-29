@@ -402,7 +402,8 @@ async fn test_azure_reasoning_replay_preserves_output_item_done_encrypted_conten
         &AZURE_TOOL_CALL_PROVIDERS,
         &ConvertResponsesMessagesOptions::default(),
     )
-    .expect("convert");
+    .expect("convert")
+    .messages;
     let reasoning = input
         .iter()
         .find(|item| item["type"] == json!("reasoning"))
@@ -442,7 +443,8 @@ async fn test_azure_reasoning_replay_fills_encrypted_content_from_completed() {
         &AZURE_TOOL_CALL_PROVIDERS,
         &ConvertResponsesMessagesOptions::default(),
     )
-    .expect("convert");
+    .expect("convert")
+    .messages;
     let reasoning = input
         .iter()
         .find(|item| item["type"] == json!("reasoning"))

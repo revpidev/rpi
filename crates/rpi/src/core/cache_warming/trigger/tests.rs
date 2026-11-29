@@ -47,6 +47,8 @@ fn test_model(id: &str) -> Model {
                 cache_write: 6.25,
             },
             tiers: None,
+
+            image_output: None,
         },
         prompt_cache: Some(ModelPromptCache {
             short: Some(300),

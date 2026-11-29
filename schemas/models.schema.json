@@ -356,6 +356,12 @@
             "boolean"
           ]
         },
+        "supportsReasoningReplay": {
+          "description": "Whether the model accepts reasoning blocks from earlier assistant\nmessages. When false, earlier reasoning is not sent back. The generated\ncatalog disables this for Kimi K3 models, which fail on Converse when\nit is sent (v1.7.0, #12462).",
+          "type": [
+            "boolean"
+          ]
+        },
         "supportsMidConvoEffort": {
           "description": "Whether the exact model transport supports effort-only system messages\nand thinking binding controls (types.ts:716, 4e69b0c28). Default:\nfalse; catalog gating rules are V14-09 scope.",
           "type": [
@@ -473,7 +479,7 @@
           "const": "baseten"
         },
         {
-          "description": "Uses `reasoning: { effort }` only when the mapped effort is non-null.",
+          "description": "Deprecated alias for [`ThinkingFormat::Deepseek`]. The model keeps the\noriginal `\"ant-ling\"` value in serde; the OpenAI-completions adapter\nnormalizes it to the DeepSeek toggle (v1.7.0, #11800).",
           "type": "string",
           "const": "ant-ling"
         }
@@ -873,6 +879,13 @@
         },
         "cacheWrite": {
           "type": "number",
+          "format": "double"
+        },
+        "imageOutput": {
+          "description": "Image output cost in USD per million tokens, for models that generate\nimages. Image output tokens use this rate and the rest of output uses\n`output`. Unset means image tokens cost `output`.",
+          "type": [
+            "number"
+          ],
           "format": "double"
         },
         "tiers": {
@@ -1439,6 +1452,13 @@
           "format": "double"
         },
         "cacheWrite": {
+          "type": [
+            "number"
+          ],
+          "format": "double"
+        },
+        "imageOutput": {
+          "description": "v1.7.0: image output rate for image models (`ModelCostSchema`).",
           "type": [
             "number"
           ],

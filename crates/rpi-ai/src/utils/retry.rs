@@ -59,15 +59,30 @@ fn retryable_provider_error_pattern() -> &'static Regex {
             "currently experiencing high demand",
             // #10278 (3874b3e98): transient provider capacity errors.
             "model is at capacity",
+            // A request that waited too long in the provider's queue, e.g.
+            // "admission ceiling" (v1.6.1, #12206).
+            "admission ceiling",
             "rate.?limit",
             "too many requests",
+            // OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttle
+            // wording (v1.6.1, #12240).
+            "rate increased too quickly",
             // Status codes must not occur inside a longer word or number.
-            "(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524)(?:$|[^a-z0-9])",
+            // 520, 524 and 525 are Cloudflare's: an unknown error, a timeout,
+            // and a failed TLS handshake (v1.6.1).
+            "(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:$|[^a-z0-9])",
             "service.?(?:is.?)?(?:temporarily.?)?unavailable",
+            // Gateway wording such as "The provider is temporarily
+            // unavailable. Retry shortly." (v1.6.1, #12227). "temporarily"
+            // is required: a plain "provider unavailable" is often lasting.
+            "provider.?(?:is.?)?temporarily.?unavailable",
             "server.?error",
             "internal.?error",
             // Wrapper/provider text for transient upstream failures.
             "provider.?returned.?(?:an.?)?error",
+            // Anthropic's internal error, sent as HTTP 500 before streaming
+            // and as an event without a status once the stream has started.
+            "\"type\"\\s*:\\s*\"api_error\"",
             "exceeded request buffer limit while retrying upstream",
             "unable to forward upstream",
             "upstream.?request.?failed",
@@ -78,10 +93,17 @@ fn retryable_provider_error_pattern() -> &'static Regex {
             "connection.?error",
             "connection.?refused",
             "connection.?lost",
+            // A gateway's mid-stream drop, e.g. "Connection closed." (#12064).
+            "connection.?closed",
             "other side closed",
             "fetch failed",
             "request to \\S+ failed, reason:",
             "getaddrinfo",
+            // Bare Node socket error codes, e.g. "read ECONNRESET",
+            // "write EPIPE", or "connect ETIMEDOUT 1.2.3.4:443" (#12128).
+            // The codes must not be part of a longer identifier.
+            "(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:$|[^a-z0-9_])",
+            "connection reset by peer",
             "ENOTFOUND",
             "EAI_AGAIN",
             "upstream.?connect",
@@ -93,12 +115,30 @@ fn retryable_provider_error_pattern() -> &'static Regex {
             "terminated",
             "websocket.?closed",
             "websocket.?error",
+            // Codex 60-minute WebSocket lifetime limit; a retry opens a fresh
+            // connection (v1.6.0, #12124).
+            "websocket.?connection.?limit.?reached",
             "ended without",
             "stream ended before message_stop",
             "stream ended before a terminal response event",
             "http2 request did not get a response",
+            // An OpenAI-compatible stream that ended with
+            // `finish_reason: "error"`; see openai-completions' stop mapping.
+            "provider finish_reason: error",
+            // Mistral's `finish_reason: "error"` for a transient server
+            // failure (v1.6.1).
+            "provider stopped with: error",
+            // OpenRouter: "Provider returned an empty response", and its
+            // wrapper for a provider that gave up (v1.6.1, #12407).
+            "returned an empty response",
+            "stopped before completing the response",
             "stream disconnected before completion",
             "cut short after the reply had begun",
+            // Gateway mid-stream failures relayed as SSE error frames
+            // without a status code (v1.6.1, #12227).
+            "ended the response before it was complete",
+            "connection to the provider was reset",
+            "reported a failure while generating the response",
             // #10379 (5b6c792b4): Node ERR_HTTP2_STREAM_CANCEL — the HTTP/2
             // session died before the request was sent, e.g. after the
             // Bedrock SDK's 5-minute session timeout.
@@ -107,6 +147,8 @@ fn retryable_provider_error_pattern() -> &'static Regex {
             "you can retry your request",
             "try your request again",
             "please retry your request",
+            // recursive: "Unable to process request. Repeat the request later."
+            "repeat the request later",
             "ResourceExhausted",
             // Sign in with ChatGPT: usage or user data temporarily
             // unavailable (`02eed88fd`).

@@ -68,6 +68,7 @@ impl ApiKind {
     /// `"pi-messages"`, still accepted on input as a legacy alias —
     /// [`normalize_api_kind`]).
     pub const RPI_MESSAGES: &'static str = "rpi-messages";
+    pub const PI_DECISION: &'static str = "pi-decision";
 
     pub fn as_str(&self) -> &str {
         &self.0
@@ -837,6 +838,10 @@ pub struct Usage {
     /// `output`. Absent when the provider exposes no reasoning breakdown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<u64>,
+    /// Image output tokens when the provider reports them; a subset of
+    /// `output`, like `reasoning`. Absent when the provider exposes no split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
     pub total_tokens: u64,
     pub cost: UsageCost,
 }
@@ -872,6 +877,10 @@ impl Usage {
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
             },
+            image_output: match (self.image_output, other.image_output) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            },
             total_tokens: self.total_tokens + other.total_tokens,
             cost: UsageCost {
                 input: self.cost.input + other.cost.input,
@@ -901,6 +910,7 @@ pub struct ImagesApiKind(pub String);
 
 impl ImagesApiKind {
     pub const OPENROUTER_IMAGES: &'static str = "openrouter-images";
+    pub const PI_IMAGE: &'static str = "pi-image";
 
     pub fn as_str(&self) -> &str {
         &self.0
@@ -1052,6 +1062,14 @@ pub struct ImagesOptions {
     pub max_retry_delay_ms: Option<u64>,
     /// Optional metadata; providers extract the fields they understand.
     pub metadata: Option<serde_json::Map<String, Value>>,
+    /// Desired aspect ratio, e.g. `"1:1"`, `"16:9"`, `"4:3"`, `"9:16"`.
+    /// Sent to the provider unchanged; supported values depend on the model.
+    pub aspect_ratio: Option<String>,
+    /// Desired resolution, e.g. `"1K"`, `"2K"`, `"4K"`. Sent to the provider
+    /// unchanged; supported values depend on the model.
+    pub size: Option<String>,
+    /// Optional session identifier for gateway correlation/analytics.
+    pub session_id: Option<String>,
 }
 
 // Manual Debug: the callback trait objects are not Debug; `api_key` and
@@ -1079,6 +1097,9 @@ impl fmt::Debug for ImagesOptions {
             .field("max_retries", &self.max_retries)
             .field("max_retry_delay_ms", &self.max_retry_delay_ms)
             .field("metadata", &self.metadata)
+            .field("aspect_ratio", &self.aspect_ratio)
+            .field("size", &self.size)
+            .field("session_id", &self.session_id)
             .finish()
     }
 }
@@ -1193,10 +1214,15 @@ pub struct ClassifierResult {
     pub provider: String,
     pub model: String,
     pub answers: std::collections::BTreeMap<String, ClassifierAnswer>,
-    /// Token usage and its cost at the model's catalog price, when the
-    /// service reports token counts.
+    /// Token usage and its cost, when the service reports token counts. The
+    /// cost is the model's catalog price, or the billed amount
+    /// (`cost.totalFromProvider`) when the service reports one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Provider-specific response identifier when the service reports one,
+    /// such as OpenRouter's generation ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
     pub stop_reason: ClassifierStopReason,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -1237,6 +1263,8 @@ pub struct ClassifierOptions {
     /// Divides the answer logits by this value before they are normalized
     /// into probabilities. Must be positive when present.
     pub temperature: Option<f64>,
+    /// Optional session identifier for gateway correlation/analytics.
+    pub session_id: Option<String>,
 }
 
 impl fmt::Debug for ClassifierOptions {
@@ -1262,6 +1290,7 @@ impl fmt::Debug for ClassifierOptions {
             .field("max_retries", &self.max_retries)
             .field("max_retry_delay_ms", &self.max_retry_delay_ms)
             .field("temperature", &self.temperature)
+            .field("session_id", &self.session_id)
             .finish()
     }
 }
@@ -1962,6 +1991,11 @@ pub struct ModelCostTier {
 pub struct ModelCost {
     #[serde(flatten)]
     pub rates: ModelCostRates,
+    /// Image output cost in USD per million tokens, for models that generate
+    /// images. Image output tokens use this rate and the rest of output uses
+    /// `output`. Unset means image tokens cost `output`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
     /// Request-wide pricing tiers. The highest matching input threshold
     /// applies to the full request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2347,7 +2381,9 @@ pub enum ThinkingFormat {
     /// Port of `openai-completions.ts:779` @ `c1019d920` / `4181f66`.
     #[serde(rename = "baseten")]
     Baseten,
-    /// Uses `reasoning: { effort }` only when the mapped effort is non-null.
+    /// Deprecated alias for [`ThinkingFormat::Deepseek`]. The model keeps the
+    /// original `"ant-ling"` value in serde; the OpenAI-completions adapter
+    /// normalizes it to the DeepSeek toggle (v1.7.0, #11800).
     #[serde(rename = "ant-ling")]
     AntLing,
 }
@@ -2567,6 +2603,12 @@ pub struct ModelCompat {
     /// Whether the provider supports Anthropic strict tool schemas.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_strict_tools: Option<bool>,
+    /// Whether the model accepts reasoning blocks from earlier assistant
+    /// messages. When false, earlier reasoning is not sent back. The generated
+    /// catalog disables this for Kimi K3 models, which fail on Converse when
+    /// it is sent (v1.7.0, #12462).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_replay: Option<bool>,
     /// Whether the exact model transport supports effort-only system messages
     /// and thinking binding controls (types.ts:716, 4e69b0c28). Default:
     /// false; catalog gating rules are V14-09 scope.
@@ -2867,6 +2909,8 @@ pub fn classifier_error_result(
         },
         error_message: Some(error.to_owned()),
         timestamp: now_millis(),
+
+        response_id: None,
     }
 }
 
@@ -3852,8 +3896,9 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn test_model_compat_boxing_compacts_model_types() {
-        assert_eq!(std::mem::size_of::<ModelCompat>(), 592);
-        assert_eq!(std::mem::size_of::<Model>(), 480);
-        assert_eq!(std::mem::size_of::<AnyModel>(), 904);
+        // v1.7.0 adds `supportsReasoningReplay` (Option<bool>): 592 -> 600.
+        assert_eq!(std::mem::size_of::<ModelCompat>(), 600);
+        assert_eq!(std::mem::size_of::<Model>(), 496);
+        assert_eq!(std::mem::size_of::<AnyModel>(), 928);
     }
 }

@@ -203,9 +203,9 @@ fn test_catalog_field_by_field_roundtrip() {
             total += 1;
         }
     }
-    // v1.5.2 generator @ b4afdddf, snapshot 2026-11-28T12:15:21.456Z:
-    // 1698 chat + 71 image + 82 classifier entries.
-    assert_eq!(total, 1851);
+    // v1.7.0 generator @ fb0fe823, snapshot 2026-11-29T11:17:37.016Z:
+    // 1673 chat + 77 image + 90 classifier entries.
+    assert_eq!(total, 1840);
 }
 
 /// FR-E R2 (V14-09): every `compat` key present in the vendored JSON must
@@ -259,10 +259,10 @@ fn test_catalog_accessors_and_generated_at() {
         }
     }
     // Pinned to the vendored .manifest.json generatedAt
-    // (2026-11-28T12:15:21.456Z); update on catalog refresh.
+    // (2026-11-29T11:17:37.016Z); update on catalog refresh.
     assert_eq!(
         get_builtin_model_data_generated_at(),
-        Some(1_795_868_121_456)
+        Some(1_795_951_057_016)
     );
 }
 
@@ -345,7 +345,9 @@ fn test_v19_required_catalog_walk() {
     assert_eq!(tiers[0].rates.cache_write, 5.0);
 
     let individual = get_builtin_models("qwen-token-plan-individual-cn");
-    assert_eq!(individual.len(), 10);
+    // v1.7.0 (#11773): 13 models after qwen4-max replaces -preview and
+    // deepseek-v4.1-flash/-1017 join.
+    assert_eq!(individual.len(), 13);
     assert!(individual.iter().any(|model| model.id == "glm-5.3"));
 
     assert!(get_builtin_model("openai", "gpt-4o-realtime-preview").is_none());
@@ -446,7 +448,9 @@ fn test_baseten_glm52_reasoning_model_fields() {
 
     let compat = model.compat.as_ref().expect("compat");
     assert_eq!(compat.supports_store, Some(false));
-    assert_eq!(compat.supports_developer_role, Some(false));
+    // v1.6.0 (#10741): the generator no longer pins `supportsDeveloperRole`
+    // for non-OpenAI hosts; the adapter defaults to system by baseUrl.
+    assert_eq!(compat.supports_developer_role, None);
     assert_eq!(compat.supports_reasoning_effort, Some(true));
     assert_eq!(compat.supports_usage_in_streaming, Some(true));
     assert_eq!(compat.max_tokens_field, Some(MaxTokensField::MaxTokens));
@@ -506,11 +510,11 @@ fn test_baseten_env_key_resolution() {
 #[test]
 fn test_baseten_deprecated_models_filtered() {
     let models = get_builtin_models("baseten");
-    // 18 models remain after deprecated filtering in the 2026-11-28 snapshot.
+    // 12 models remain after deprecated filtering in the 2026-11-29 snapshot.
     assert_eq!(
         models.len(),
-        18,
-        "Baseten should have 18 non-deprecated models"
+        12,
+        "Baseten should have 12 non-deprecated models"
     );
     // No model name or id contains "deprecated".
     for model in models.iter() {
@@ -537,6 +541,8 @@ fn test_qwen_token_plan_individual_whitelist_exact() {
         "deepseek-v4-flash-0731",
         "deepseek-v4-pro",
         "deepseek-v4-pro-0813",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
         "glm-5.2",
         "glm-5.3",
         "qwen3.6-flash",
@@ -544,6 +550,7 @@ fn test_qwen_token_plan_individual_whitelist_exact() {
         "qwen3.7-plus",
         "qwen3.8-flash",
         "qwen3.8-max",
+        "qwen4-max",
     ];
     let models = get_builtin_models("qwen-token-plan-individual");
     let mut actual: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
@@ -554,26 +561,43 @@ fn test_qwen_token_plan_individual_whitelist_exact() {
         actual, expected,
         "qwen-token-plan-individual whitelist diverged"
     );
-    assert_eq!(models.len(), 10);
+    assert_eq!(models.len(), 13);
 }
 
-/// Individual variant shares QWEN_TOKEN_PLAN_API_KEY and the international
-/// endpoint (port of qwen-token-plan-individual.ts).
+/// Individual variant prefers QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY, falls back
+/// to the shared QWEN_TOKEN_PLAN_API_KEY, and uses the v1.7.0 gateway.
 #[test]
 fn test_qwen_token_plan_individual_shares_api_key() {
-    let env = ProviderEnv::from([(
+    let env = ProviderEnv::from([
+        (
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY".to_owned(),
+            "plan-key".to_owned(),
+        ),
+        (
+            "QWEN_TOKEN_PLAN_API_KEY".to_owned(),
+            "shared-key".to_owned(),
+        ),
+    ]);
+    assert_eq!(
+        find_env_keys("qwen-token-plan-individual", Some(&env)),
+        Some(vec![
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY".to_owned(),
+            "QWEN_TOKEN_PLAN_API_KEY".to_owned()
+        ])
+    );
+    let shared_only = ProviderEnv::from([(
         "QWEN_TOKEN_PLAN_API_KEY".to_owned(),
         "shared-key".to_owned(),
     )]);
     assert_eq!(
-        find_env_keys("qwen-token-plan-individual", Some(&env)),
+        find_env_keys("qwen-token-plan-individual", Some(&shared_only)),
         Some(vec!["QWEN_TOKEN_PLAN_API_KEY".to_owned()])
     );
     let models = get_builtin_models("qwen-token-plan-individual");
     let first = models.first().expect("has models");
     assert_eq!(
         first.base_url,
-        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+        "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"
     );
 }
 
@@ -583,18 +607,28 @@ fn test_qwen_token_plan_individual_shares_api_key() {
 #[test]
 fn test_qwen_token_plan_individual_cn_catalog_and_api_key() {
     let models = get_builtin_models("qwen-token-plan-individual-cn");
-    assert_eq!(models.len(), 10);
+    assert_eq!(models.len(), 13);
     assert!(models.iter().any(|model| model.id == "glm-5.3"));
     assert!(models.iter().any(|model| model.id == "qwen3.8-max"));
+    assert!(models.iter().any(|model| model.id == "qwen4-max"));
     assert!(
         models
             .iter()
-            .all(|model| model.base_url.contains("cn-beijing.maas.aliyuncs.com"))
+            .all(|model| model.base_url.contains("token-plan.maas.qianwenaiapi.com"))
     );
-    let env = ProviderEnv::from([("QWEN_TOKEN_PLAN_CN_API_KEY".to_owned(), "cn-key".to_owned())]);
+    let env = ProviderEnv::from([
+        (
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY".to_owned(),
+            "plan-key".to_owned(),
+        ),
+        ("QWEN_TOKEN_PLAN_CN_API_KEY".to_owned(), "cn-key".to_owned()),
+    ]);
     assert_eq!(
         find_env_keys("qwen-token-plan-individual-cn", Some(&env)),
-        Some(vec!["QWEN_TOKEN_PLAN_CN_API_KEY".to_owned()])
+        Some(vec![
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY".to_owned(),
+            "QWEN_TOKEN_PLAN_CN_API_KEY".to_owned()
+        ])
     );
 }
 
@@ -734,18 +768,16 @@ fn test_correction_gpt56_pricing() {
 /// 6. Groq Qwen reasoning override → qwen/qwen3.6-27b (71f6c25c3).
 #[test]
 fn test_correction_groq_qwen_reasoning_override() {
-    let model = get_model("groq", "qwen/qwen3.6-27b");
-    let tlm = model.thinking_level_map.as_ref().expect("thinkingLevelMap");
-    assert_eq!(
-        tlm.get(&rpi_ai::types::ModelThinkingLevel::High),
-        Some(&Some("default".to_owned()))
-    );
-    // The old qwen/qwen3-32b should be absent.
+    // v1.7.0 (#12202): Groq skips models.dev-deprecated models, so the
+    // qwen3.6-27b entry (and its former reasoning override) is gone.
     let models = get_builtin_models("groq");
     assert!(
-        !models.iter().any(|m| m.id == "qwen/qwen3-32b"),
-        "old qwen/qwen3-32b should be replaced by qwen/qwen3.6-27b"
+        !models.iter().any(|m| m.id == "qwen/qwen3.6-27b"),
+        "deprecated Groq qwen models must be skipped"
     );
+    assert!(!models.iter().any(|m| m.id == "qwen/qwen3-32b"));
+    assert!(!models.iter().any(|m| m.id == "llama-3.1-8b-instant"));
+    assert!(!models.iter().any(|m| m.id == "llama-3.3-70b-versatile"));
 }
 
 /// 7. OpenCode Go display name (05558a792, #7157).

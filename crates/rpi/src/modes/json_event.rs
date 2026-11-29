@@ -398,6 +398,8 @@ mod tests {
             reasoning: Some(5),
             total_tokens: 110,
             cost: Default::default(),
+
+            image_output: None,
         };
         let event = AgentSessionEvent::Agent(Box::new(AgentEvent::MessageUpdate {
             message: SharedAssistantMessage::new(partial),

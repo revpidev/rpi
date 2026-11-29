@@ -131,6 +131,8 @@ mod tests {
                     cache_write: 0.0,
                 },
                 tiers: None,
+
+                image_output: None,
             },
             headers: None,
         }

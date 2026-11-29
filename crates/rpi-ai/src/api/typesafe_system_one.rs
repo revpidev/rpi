@@ -19,7 +19,9 @@ use crate::types::{
 pub const TYPESAFE_SYSTEM_ONE_API: &str = "typesafe-system-one";
 
 fn detect_compat(model: &ClassifierModel) -> ResolvedSystemOneCompat {
-    if model.provider == "openrouter" || model.base_url.contains("openrouter.ai") {
+    // `isOpenRouterModel` (v1.7.0): by provider ID, which survives baseUrl
+    // overrides, or by host, which covers regional endpoints.
+    if crate::utils::openrouter_cost::is_openrouter_classifier_model(model) {
         ResolvedSystemOneCompat {
             image_input: SystemOneImageInput::StateImageUrls,
             send_image_opt_in_header: false,

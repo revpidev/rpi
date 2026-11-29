@@ -167,7 +167,7 @@ async fn generate_images_inner(
         return Err(format!("No API key for provider: {}", model.provider));
     };
 
-    let mut params = build_params(model, context);
+    let mut params = build_params(model, context, options);
     if let Some(on_payload) = options.and_then(|options| options.on_payload.as_ref())
         && let Some(next_params) = on_payload(params.clone(), model).await
     {
@@ -226,6 +226,11 @@ async fn generate_images_inner(
         ProviderRetryOptions {
             max_retries: options.and_then(|options| options.max_retries),
             max_retry_delay_ms: options.and_then(|options| options.max_retry_delay_ms),
+            // v1.6.1 (#12376): failed attempts reach `onResponse` too.
+            on_error_response: crate::utils::on_error_response::images_error_callback(
+                options.and_then(|options| options.on_response.as_ref()),
+                model,
+            ),
             ..Default::default()
         },
         options.and_then(|options| options.signal.as_ref()),
@@ -269,32 +274,62 @@ async fn generate_images_inner(
         output.usage = Some(parse_usage(raw_usage, model));
     }
 
-    if let Some(choice) = parsed.choices.first() {
-        if let Some(RawMessageContent::Text(content)) = &choice.message.content
-            && !content.is_empty()
-        {
-            output.output.push(ImagesOutputContent::Text(TextContent {
-                text: content.clone(),
-                text_signature: None,
-            }));
-        }
-        for image in &choice.message.images {
-            let image_url = match &image.image_url {
-                Some(RawImageUrl::Text(url)) => Some(url.clone()),
-                Some(RawImageUrl::Object { url }) => url.clone(),
-                None => None,
-            };
-            let Some(image_url) = image_url else { continue };
-            if !image_url.starts_with("data:") {
-                continue;
+    // v1.7.0: no choices, a provider error, or an unsuccessful finish reason
+    // is a failure instead of a silent success.
+    let Some(choice) = parsed.choices.as_ref().and_then(|choices| choices.first()) else {
+        output.stop_reason = ImagesStopReason::Error;
+        output.error_message = Some(
+            format_open_router_error(parsed.error.as_ref())
+                .unwrap_or_else(|| "Provider returned no choices".to_owned()),
+        );
+        return Ok(());
+    };
+    if let Some(error) = format_open_router_error(choice.error.as_ref())
+        .or_else(|| format_open_router_error(parsed.error.as_ref()))
+    {
+        output.stop_reason = ImagesStopReason::Error;
+        output.error_message = Some(error);
+        return Ok(());
+    }
+    if let Some(finish_reason) = choice
+        .finish_reason
+        .as_deref()
+        .filter(|reason| *reason != "stop" && *reason != "end")
+    {
+        output.stop_reason = ImagesStopReason::Error;
+        output.error_message = Some(match choice.native_finish_reason.as_deref() {
+            Some(native) if native != finish_reason => {
+                format!("Provider finish_reason: {finish_reason} (native_finish_reason: {native})")
             }
-            let Some((mime_type, data)) = parse_data_url(&image_url) else {
-                continue;
-            };
-            output
-                .output
-                .push(ImagesOutputContent::Image(ImageContent { mime_type, data }));
+            _ => format!("Provider finish_reason: {finish_reason}"),
+        });
+        return Ok(());
+    }
+
+    if let Some(RawMessageContent::Text(content)) = &choice.message.content
+        && !content.is_empty()
+    {
+        output.output.push(ImagesOutputContent::Text(TextContent {
+            text: content.clone(),
+            text_signature: None,
+        }));
+    }
+    for image in &choice.message.images {
+        let image_url = match &image.image_url {
+            Some(RawImageUrl::Text(url)) => Some(url.clone()),
+            Some(RawImageUrl::Object { url }) => url.clone(),
+            None => None,
+        };
+        let Some(image_url) = image_url else { continue };
+        if !image_url.starts_with("data:") {
+            continue;
         }
+        let Some((mime_type, data)) = parse_data_url(&image_url) else {
+            continue;
+        };
+        output
+            .output
+            .push(ImagesOutputContent::Image(ImageContent { mime_type, data }));
     }
 
     Ok(())
@@ -345,7 +380,11 @@ fn build_client_headers(
 /// `{type:"image_url", image_url:{url: "data:<mime>;base64,<data>"}}`,
 /// `stream: false`, and `modalities: ["image"]` plus `"text"` when the model
 /// supports text output.
-fn build_params(model: &ImagesModel, context: &ImagesContext) -> Value {
+fn build_params(
+    model: &ImagesModel,
+    context: &ImagesContext,
+    options: Option<&ImagesOptions>,
+) -> Value {
     let content: Vec<Value> = context
         .input
         .iter()
@@ -364,12 +403,24 @@ fn build_params(model: &ImagesModel, context: &ImagesContext) -> Value {
     } else {
         vec!["image"]
     };
-    json!({
+    // v1.7.0: ImagesOptions.aspectRatio/size forward to `image_config`.
+    let mut image_config = serde_json::Map::new();
+    if let Some(aspect_ratio) = options.and_then(|options| options.aspect_ratio.clone()) {
+        image_config.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
+    }
+    if let Some(size) = options.and_then(|options| options.size.clone()) {
+        image_config.insert("image_size".to_owned(), json!(size));
+    }
+    let mut body = json!({
         "model": model.id,
         "messages": [ { "role": "user", "content": content } ],
         "stream": false,
         "modalities": modalities,
-    })
+    });
+    if !image_config.is_empty() {
+        body["image_config"] = Value::Object(image_config);
+    }
+    body
 }
 
 /// `parseDataUrl` equivalent of the upstream regex
@@ -423,10 +474,24 @@ enum RawMessageContent {
     Other(Value),
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct OpenRouterChoiceError {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    code: Option<Value>,
+}
+
 #[derive(Debug, Deserialize)]
 struct OpenRouterImageGenerationChoice {
     #[serde(default)]
     message: OpenRouterImageGenerationMessage,
+    #[serde(default)]
+    error: Option<OpenRouterChoiceError>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
+    native_finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,11 +501,32 @@ struct OpenRouterImageGenerationResponse {
     #[serde(default)]
     usage: Option<RawUsage>,
     #[serde(default)]
-    choices: Vec<OpenRouterImageGenerationChoice>,
+    choices: Option<Vec<OpenRouterImageGenerationChoice>>,
+    #[serde(default)]
+    error: Option<OpenRouterChoiceError>,
+}
+
+/// `formatOpenRouterError`: the provider's message, else its code.
+fn format_open_router_error(error: Option<&OpenRouterChoiceError>) -> Option<String> {
+    let error = error?;
+    if let Some(message) = error
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return Some(message.to_owned());
+    }
+    let code = match error.code.as_ref()? {
+        Value::String(code) => code.trim().to_owned(),
+        Value::Number(code) => code.to_string(),
+        _ => return None,
+    };
+    (!code.is_empty()).then(|| format!("Provider error ({code})"))
 }
 
 /// `ChatCompletionUsage` subset with the OpenRouter cache fields.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawUsage {
     #[serde(default)]
     prompt_tokens: u64,
@@ -448,14 +534,31 @@ struct RawUsage {
     completion_tokens: u64,
     #[serde(default)]
     prompt_tokens_details: Option<RawPromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<RawCompletionTokensDetails>,
+    /// OpenRouter billing accounting, read by `apply_openrouter_reported_cost`.
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    is_byok: Option<bool>,
+    #[serde(default)]
+    cost_details: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawPromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
     #[serde(default)]
     cache_write_tokens: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    image_tokens: Option<u64>,
 }
 
 /// `parseUsage`: cache-read/write split and cost computation, ported
@@ -482,29 +585,46 @@ fn parse_usage(raw: &RawUsage, model: &ImagesModel) -> Usage {
     let input =
         (prompt_tokens as i64 - (cache_read_tokens + cache_write_tokens) as i64).max(0) as u64;
     let output = raw.completion_tokens;
-    let rates = &model.cost.rates;
-    let cost = UsageCost {
-        input: (rates.input / 1_000_000.0) * input as f64,
-        output: (rates.output / 1_000_000.0) * output as f64,
-        cache_read: (rates.cache_read / 1_000_000.0) * cache_read_tokens as f64,
-        cache_write: (rates.cache_write / 1_000_000.0) * cache_write_tokens as f64,
-        total: 0.0,
-        total_from_provider: Some(false),
-    };
+    let details = raw.completion_tokens_details.as_ref();
     let total_tokens = input + output + cache_read_tokens + cache_write_tokens;
-    Usage {
+    let mut usage = Usage {
         input,
         output,
         cache_read: cache_read_tokens,
         cache_write: cache_write_tokens,
         cache_write1h: None,
-        reasoning: None,
+        // completion_tokens already includes reasoning_tokens; upstream
+        // defaults the reported count to 0 when the split is absent.
+        reasoning: Some(
+            details
+                .and_then(|details| details.reasoning_tokens)
+                .unwrap_or(0),
+        ),
+        // Undefined, not 0, when OpenRouter omits the split: 0 would claim
+        // no image tokens.
+        image_output: details.and_then(|details| details.image_tokens),
         total_tokens,
-        cost: UsageCost {
-            total: cost.input + cost.output + cost.cache_read + cost.cache_write,
-            ..cost
-        },
+        cost: UsageCost::default(),
+    };
+    // v1.7.0: calculateCost applies context tiers and `cost.imageOutput`.
+    crate::utils::cost::calculate_cost_for(&model.cost, &mut usage);
+    let mut accounting = serde_json::Map::new();
+    if let Some(cost) = raw.cost {
+        accounting.insert("cost".to_owned(), json!(cost));
     }
+    if let Some(is_byok) = raw.is_byok {
+        accounting.insert("is_byok".to_owned(), json!(is_byok));
+    }
+    if let Some(details) = &raw.cost_details {
+        accounting.insert("cost_details".to_owned(), details.clone());
+    }
+    if !accounting.is_empty() {
+        crate::utils::openrouter_cost::apply_openrouter_reported_cost(
+            &mut usage,
+            &Value::Object(accounting),
+        );
+    }
+    usage
 }
 
 #[cfg(test)]
@@ -531,6 +651,8 @@ mod tests {
                     cache_write: 0.0,
                 },
                 tiers: None,
+
+                image_output: None,
             },
             headers: None,
         }
@@ -548,7 +670,7 @@ mod tests {
                 text_signature: None,
             })],
         };
-        let params = build_params(&model, &context);
+        let params = build_params(&model, &context, None);
         assert_eq!(params["stream"], json!(false));
         assert_eq!(
             params["model"],
@@ -571,7 +693,7 @@ mod tests {
                 mime_type: "image/png".to_owned(),
             })],
         };
-        let params = build_params(&model, &context);
+        let params = build_params(&model, &context, None);
         assert_eq!(params["modalities"], json!(["image"]));
         assert_eq!(
             params["messages"][0]["content"][0],
@@ -580,6 +702,47 @@ mod tests {
                 "image_url": { "url": "data:image/png;base64,ZmFrZS1wbmc=" }
             })
         );
+    }
+
+    #[test]
+    fn build_params_forwards_aspect_ratio_and_size() {
+        let model = model(vec![ImagesOutputModality::Image]);
+        let context = ImagesContext {
+            input: vec![ImagesInputContent::Text(TextContent {
+                text: "a fox".to_owned(),
+                text_signature: None,
+            })],
+        };
+        let options = ImagesOptions {
+            aspect_ratio: Some("16:9".to_owned()),
+            size: Some("2K".to_owned()),
+            ..Default::default()
+        };
+        let params = build_params(&model, &context, Some(&options));
+        assert_eq!(
+            params["image_config"],
+            json!({"aspect_ratio": "16:9", "image_size": "2K"})
+        );
+        let params = build_params(&model, &context, None);
+        assert!(params.get("image_config").is_none());
+    }
+
+    #[test]
+    fn parse_usage_reports_reasoning_and_image_tokens() {
+        let model = model(vec![ImagesOutputModality::Image]);
+        let raw = RawUsage {
+            prompt_tokens: 10,
+            completion_tokens: 40,
+            completion_tokens_details: Some(RawCompletionTokensDetails {
+                reasoning_tokens: Some(5),
+                image_tokens: Some(30),
+            }),
+            ..Default::default()
+        };
+        let usage = parse_usage(&raw, &model);
+        assert_eq!(usage.reasoning, Some(5));
+        assert_eq!(usage.image_output, Some(30));
+        assert_eq!(usage.total_tokens, 50);
     }
 
     #[test]
@@ -603,6 +766,7 @@ mod tests {
                 cached_tokens: cached,
                 cache_write_tokens: cache_write,
             }),
+            ..Default::default()
         }
     }
 

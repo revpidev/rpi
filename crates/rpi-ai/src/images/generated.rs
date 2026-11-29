@@ -40,6 +40,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -59,6 +61,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -78,6 +82,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -97,6 +103,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -116,6 +124,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -135,6 +145,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -154,6 +166,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -173,6 +187,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0833333333333333,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -192,6 +208,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.375,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -211,6 +229,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.375,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -230,6 +250,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -249,6 +271,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -268,6 +292,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -287,6 +313,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -306,6 +334,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -325,6 +355,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -344,6 +376,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -363,6 +397,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -382,6 +418,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -401,6 +439,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -420,6 +460,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -439,6 +481,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -458,6 +502,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -477,6 +523,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -496,6 +544,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -515,6 +565,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -534,6 +586,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -553,6 +607,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -572,6 +628,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -591,6 +649,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -610,6 +670,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -629,6 +691,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -648,6 +712,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -667,6 +733,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -686,6 +754,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -705,6 +775,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -724,6 +796,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -743,6 +817,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -762,6 +838,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -781,6 +859,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -800,6 +880,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -819,6 +901,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -838,6 +922,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -857,6 +943,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -876,6 +964,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -895,6 +985,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -914,6 +1006,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -933,6 +1027,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -952,6 +1048,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -971,6 +1069,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -990,6 +1090,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -1009,6 +1111,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -1028,6 +1132,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },
@@ -1047,6 +1153,8 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                             cache_write: 0.0,
                         },
                         tiers: None,
+
+                        image_output: None,
                     },
                     headers: None,
                 },

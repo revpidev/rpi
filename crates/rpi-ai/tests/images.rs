@@ -195,6 +195,8 @@ fn test_model(base_url: &str, output: Vec<ImagesOutputModality>) -> ImagesModel 
                 cache_write: 0.0,
             },
             tiers: None,
+
+            image_output: None,
         },
         headers: None,
     }

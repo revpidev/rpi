@@ -297,6 +297,8 @@ async fn loop_writes_nested_calls_and_combined_usage_on_the_message() {
             total: cost,
             total_from_provider: None,
         },
+
+        image_output: None,
     };
     let tool = fixed_tool(
         "orchestrator",

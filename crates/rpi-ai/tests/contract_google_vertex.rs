@@ -911,9 +911,10 @@ async fn test_error_flow_stream_ends_without_finish_reason() {
     let Some(StreamEvent::Error { error, .. }) = events.last() else {
         panic!("last event is error");
     };
+    // v1.6.1 (#12330): genuinely incomplete streams report the chunk count.
     assert_eq!(
         error.error_message.as_deref(),
-        Some("Google Vertex stream ended without a finish reason")
+        Some("Google Vertex stream ended without a finish reason after receiving 1 chunk")
     );
 }
 

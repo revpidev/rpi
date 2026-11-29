@@ -387,12 +387,56 @@ fn header_record_to_map(record: &HeaderRecord) -> Result<reqwest::header::Header
 
 /// `buildRequestBody`. Key insertion order mirrors the upstream object literal
 /// plus conditional assignments (serde_json `preserve_order`).
+/// `resolveReasoningEffort` (v1.7.0, #12361): provider-native effort for a
+/// requested level; `None` when the model takes no reasoning field for it.
+fn resolve_reasoning_effort(model: &Model, reasoning_effort: &str) -> Option<String> {
+    if reasoning_effort == "none" {
+        let off = model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off));
+        return match off {
+            Some(value) => value.clone(),
+            None => Some("none".to_owned()),
+        };
+    }
+    let level: Option<ModelThinkingLevel> = serde_json::from_value(json!(reasoning_effort)).ok();
+    level
+        .and_then(|level| {
+            model
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&level))
+                .cloned()
+                .flatten()
+        })
+        .or_else(|| Some(reasoning_effort.to_owned()))
+}
+
+/// `getConfigurationUpdateEffort`: the effort sent in `configuration_update`
+/// items, or `None` to send it as the request-level `reasoning.effort`.
+fn get_configuration_update_effort(
+    model: &Model,
+    options: &OpenAiCodexResponsesOptions,
+) -> Option<String> {
+    let supported = model
+        .compat
+        .as_ref()
+        .and_then(|compat| compat.supports_mid_convo_effort)
+        .unwrap_or(false);
+    if !supported {
+        return None;
+    }
+    resolve_reasoning_effort(model, options.reasoning_effort.as_deref()?)
+}
+
 pub fn build_request_body(
     model: &Model,
     context: &TranscriptContext,
     options: &OpenAiCodexResponsesOptions,
     cache_session_id: Option<&str>,
     grammar_tool_input_properties: &HashMap<String, String>,
+    configuration_update_effort: Option<&str>,
 ) -> Result<Value, String> {
     let compat = model.compat.as_ref();
     let supports_strict_mode = compat
@@ -426,27 +470,27 @@ pub fn build_request_body(
         supports_open_ai_grammar_tools: Some(supports_open_ai_grammar_tools),
         tool_search_result: false,
     };
-    let messages = convert_responses_messages(
+    // v1.7.0 (#12273): keep the system prompt in a leading developer item,
+    // not top-level `instructions` — GPT-6.2+ appends instructions after the
+    // input, preventing cache reuse across turns.
+    let converted = convert_responses_messages(
         model,
         context,
         &OPENAI_TOOL_CALL_PROVIDERS,
         &ConvertResponsesMessagesOptions {
-            include_system_prompt: false,
+            include_system_prompt: true,
             grammar_tool_input_properties: Some(grammar_tool_input_properties),
             supports_mid_convo_system_messages,
             supports_additional_tools,
             supports_tool_search,
             tool_options: tool_options.clone(),
-            configuration_update_effort: None,
+            configuration_update_effort,
+            // On the Codex backend, medium + a high update can reason less
+            // than request-level high; pin the initial effort instead.
+            effort_baseline_initial: true,
         },
     )?;
-
-    // JS `instructions || "You are a helpful assistant."` — the leading
-    // system message renders the instruction text (#9548).
-    let instructions = crate::utils::transcript::get_initial_system_message(&context.messages)
-        .map(crate::utils::text::get_system_message_text)
-        .filter(|instructions| !instructions.is_empty())
-        .unwrap_or_else(|| "You are a helpful assistant.".to_owned());
+    let messages = converted.messages;
     // JS `options?.textVerbosity || "low"`.
     let verbosity = options
         .text_verbosity
@@ -458,7 +502,6 @@ pub fn build_request_body(
     body.insert("model".to_owned(), json!(model.id));
     body.insert("store".to_owned(), json!(false));
     body.insert("stream".to_owned(), json!(true));
-    body.insert("instructions".to_owned(), json!(instructions));
     body.insert("input".to_owned(), json!(messages));
     body.insert("text".to_owned(), json!({ "verbosity": verbosity }));
     body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
@@ -471,6 +514,17 @@ pub fn build_request_body(
     );
     body.insert("parallel_tool_calls".to_owned(), json!(true));
     let mut body = Value::Object(body);
+
+    // v1.6.0: `maxTokens` -> `max_output_tokens`, at least 16.
+    if let Some(max_tokens) = options.stream.max_tokens
+        && model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_max_output_tokens)
+            .unwrap_or(true)
+    {
+        body["max_output_tokens"] = json!(max_tokens.max(16));
+    }
 
     if let Some(temperature) = options.stream.temperature {
         body["temperature"] = json!(temperature);
@@ -490,6 +544,15 @@ pub fn build_request_body(
     // no effort was chosen, and a `null` off mapping (reasoning cannot be
     // disabled) omits the reasoning block instead of falling back to "none".
     if let Some(reasoning_effort) = &options.reasoning_effort {
+        // v1.7.0: start the request at the baseline effort from the
+        // transcript; later changes ride `configuration_update` items.
+        if let Some(baseline) = &converted.request_effort_baseline {
+            body["reasoning"] = json!({
+                "effort": baseline,
+                "summary": options.reasoning_summary.as_deref().unwrap_or("auto"),
+            });
+            return Ok(body);
+        }
         let off_mapping = model
             .thinking_level_map
             .as_ref()
@@ -1134,12 +1197,15 @@ async fn process_websocket_stream(
                 &response_context,
                 &OPENAI_TOOL_CALL_PROVIDERS,
                 &ConvertResponsesMessagesOptions {
-                    include_system_prompt: false,
+                    // v1.7.0 (#12273): the system prompt is part of the
+                    // replayed input, like a fresh request.
+                    include_system_prompt: true,
                     grammar_tool_input_properties: Some(grammar_tool_input_properties),
                     ..ConvertResponsesMessagesOptions::default()
                 },
             )
             .map_err(CodexError::Other)?
+            .messages
             .into_iter()
             .filter(|item| {
                 !matches!(
@@ -1207,12 +1273,17 @@ async fn run(
         options.stream.session_id.as_deref()
     };
     let codex_session_id = clamp_openai_prompt_cache_key(cache_session_id);
+    let configuration_update_effort = get_configuration_update_effort(model, options);
+    if let Some(effort) = &configuration_update_effort {
+        output.with_mut(|output| output.provider_thinking_level = Some(effort.clone()));
+    }
     let mut body = build_request_body(
         model,
         context,
         options,
         codex_session_id.as_deref(),
         &grammar_tool_input_properties,
+        configuration_update_effort.as_deref(),
     )
     .map_err(CodexError::Other)?;
     if let Some(on_payload) = &options.stream.on_payload
@@ -1639,12 +1710,19 @@ pub fn stream_simple(
     }
 
     let base = build_base_options(model, context, options.as_ref(), api_key);
+    // v1.7.0: off is sent as effort none, so with configuration_update items
+    // switching to it keeps the cache.
     let reasoning_effort = options
         .as_ref()
         .and_then(|o| o.reasoning)
         .map(|reasoning| clamp_thinking_level(model, reasoning.to_model_level()))
-        .filter(|level| *level != ModelThinkingLevel::Off)
-        .map(|level| level.as_str().to_owned());
+        .and_then(|level| {
+            if level == ModelThinkingLevel::Off {
+                model.reasoning.then(|| "none".to_owned())
+            } else {
+                Some(level.as_str().to_owned())
+            }
+        });
 
     Ok(stream(
         model,
@@ -2088,12 +2166,12 @@ mod tests {
     #[test]
     fn test_build_request_body_shape_and_key_order() {
         let m = model(json!({"reasoning": false}));
-        // #9548: an empty leading system prompt still yields the default
-        // `instructions` (JS `"" || "You are a helpful assistant."`).
+        // v1.7.0 (#12273): no top-level `instructions`; the leading system
+        // prompt rides as the first developer input item.
         let ctx = common::context(vec![common::user_text("hi")], None);
         let options = OpenAiCodexResponsesOptions::default();
-        let body =
-            build_request_body(&m, &ctx, &options, Some("sess"), &HashMap::new()).expect("body");
+        let body = build_request_body(&m, &ctx, &options, Some("sess"), &HashMap::new(), None)
+            .expect("body");
         let keys: Vec<&String> = body.as_object().expect("object").keys().collect();
         assert_eq!(
             keys,
@@ -2101,7 +2179,6 @@ mod tests {
                 "model",
                 "store",
                 "stream",
-                "instructions",
                 "input",
                 "text",
                 "include",
@@ -2112,8 +2189,16 @@ mod tests {
         );
         assert_eq!(body["store"], json!(false));
         assert_eq!(body["stream"], json!(true));
-        // Empty system prompt falls back to the default instructions.
-        assert_eq!(body["instructions"], json!("You are a helpful assistant."));
+        // v1.7.0 (#12273): no top-level `instructions`; an empty system
+        // prompt yields no leading developer item either.
+        assert!(body.get("instructions").is_none());
+        assert!(
+            body["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .all(|item| item["role"] != json!("developer"))
+        );
         assert_eq!(body["text"], json!({"verbosity": "low"}));
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["tool_choice"], json!("auto"));
@@ -2131,7 +2216,8 @@ mod tests {
             reasoning_effort: Some("high".to_owned()),
             ..OpenAiCodexResponsesOptions::default()
         };
-        let body = build_request_body(&m, &ctx, &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx, &options, None, &HashMap::new(), None).expect("body");
         assert_eq!(
             body["reasoning"],
             json!({"effort": "high-mapped", "summary": "auto"})
@@ -2146,7 +2232,8 @@ mod tests {
             reasoning_summary: Some("detailed".to_owned()),
             ..OpenAiCodexResponsesOptions::default()
         };
-        let body = build_request_body(&m, &ctx, &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx, &options, None, &HashMap::new(), None).expect("body");
         assert!(body.get("reasoning").is_none());
     }
 
@@ -2163,7 +2250,8 @@ mod tests {
             reasoning_effort: Some("none".to_owned()),
             ..OpenAiCodexResponsesOptions::default()
         };
-        let body = build_request_body(&m, &ctx(), &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx(), &options, None, &HashMap::new(), None).expect("body");
         assert_eq!(
             body["reasoning"],
             json!({"effort": "low", "summary": "auto"})
@@ -2178,6 +2266,7 @@ mod tests {
             &OpenAiCodexResponsesOptions::default(),
             None,
             &HashMap::new(),
+            None,
         )
         .expect("body");
         assert_eq!(body["reasoning"], json!({"effort": "none"}));
@@ -2190,6 +2279,7 @@ mod tests {
             &OpenAiCodexResponsesOptions::default(),
             None,
             &HashMap::new(),
+            None,
         )
         .expect("body");
         assert_eq!(body["reasoning"], json!({"effort": "none"}));
@@ -2202,6 +2292,7 @@ mod tests {
             &OpenAiCodexResponsesOptions::default(),
             None,
             &HashMap::new(),
+            None,
         )
         .expect("body");
         assert_eq!(body["reasoning"], json!({"effort": "minimal"}));
@@ -2215,6 +2306,7 @@ mod tests {
             &OpenAiCodexResponsesOptions::default(),
             None,
             &HashMap::new(),
+            None,
         )
         .expect("body");
         assert!(body.get("reasoning").is_none());
@@ -2227,6 +2319,7 @@ mod tests {
             &OpenAiCodexResponsesOptions::default(),
             None,
             &HashMap::new(),
+            None,
         )
         .expect("body");
         assert!(body.get("reasoning").is_none());
@@ -2276,7 +2369,8 @@ mod tests {
         let m = model(json!({
             "compat": {"supportsOpenAIGrammarTools": true, "supportsMidConvoSystemMessages": true, "supportsAdditionalTools": true}
         }));
-        let body = build_request_body(&m, &ctx(), &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx(), &options, None, &HashMap::new(), None).expect("body");
         assert!(body.get("tools").is_none());
         let input = body["input"].as_array().expect("input");
         let names: Vec<&str> = input
@@ -2301,7 +2395,8 @@ mod tests {
         let m = model(json!({
             "compat": {"supportsOpenAIGrammarTools": true, "supportsMidConvoSystemMessages": true, "supportsToolSearch": true}
         }));
-        let body = build_request_body(&m, &ctx(), &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx(), &options, None, &HashMap::new(), None).expect("body");
         assert_eq!(top_level_names(&body), vec!["base_tool"]);
         let input = body["input"].as_array().expect("input");
         assert!(
@@ -2317,7 +2412,8 @@ mod tests {
 
         // Neither (gpt-5.3-codex-spark shape): every tool stays top-level.
         let m = model(json!({"compat": {"supportsOpenAIGrammarTools": true}}));
-        let body = build_request_body(&m, &ctx(), &options, None, &HashMap::new()).expect("body");
+        let body =
+            build_request_body(&m, &ctx(), &options, None, &HashMap::new(), None).expect("body");
         assert_eq!(top_level_names(&body), vec!["base_tool", "late_tool"]);
         let input = body["input"].as_array().expect("input");
         assert!(
@@ -2392,8 +2488,11 @@ mod tests {
         let body = payload.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_ne!(body, Value::Null, "payload captured");
 
-        // Collapsed head: the merged prompt text reaches `instructions`.
-        assert_eq!(body["instructions"], "base prompt\n\nupdated");
+        // Collapsed head: the merged prompt text is the first developer item.
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().expect("input");
+        assert_eq!(input[0]["role"], json!("developer"));
+        assert_eq!(input[0]["content"], json!("base prompt\n\nupdated"));
         // The request-level tool list is the complete current set.
         let names: Vec<&str> = body["tools"]
             .as_array()
@@ -2402,10 +2501,15 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(names, vec!["base_tool", "late_tool"]);
-        // No mid-conversation update item leaks into `input`.
+        // No mid-conversation update item leaks into `input`: only the
+        // leading developer item remains.
         let input = body["input"].as_array().expect("input");
-        assert!(
-            input.iter().all(|item| item["role"] != json!("developer")),
+        assert_eq!(
+            input
+                .iter()
+                .filter(|item| item["role"] == json!("developer"))
+                .count(),
+            1,
             "collapsed transcript keeps later updates out of input: {input:?}"
         );
     }

@@ -68,6 +68,8 @@ fn assistant_msg(text: &str) -> AgentMessage {
             reasoning: None,
             total_tokens: 2,
             cost: Default::default(),
+
+            image_output: None,
         },
         stop_reason: StopReason::Stop,
         error_message: None,
@@ -195,6 +197,8 @@ fn usage_sample() -> Usage {
             total: 1.0,
             total_from_provider: None,
         },
+
+        image_output: None,
     }
 }
 

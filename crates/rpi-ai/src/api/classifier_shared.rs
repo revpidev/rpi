@@ -156,6 +156,12 @@ pub async fn post_classifier_request(
                             status: status.as_u16(),
                             headers: headers_to_record(response.headers()),
                         };
+                        // v1.6.1 (#12376): report every response, including
+                        // error responses and each retried attempt, before the
+                        // body is read.
+                        if let Some(on_response) = options.and_then(|o| o.on_response.as_ref()) {
+                            on_response(response_meta.clone(), model).await;
+                        }
                         if status.is_success() {
                             let body =
                                 response.text().await.map_err(|error| ProviderErrorInfo {
@@ -204,6 +210,8 @@ pub async fn post_classifier_request(
             } else {
                 Some(no_retry_statuses.to_vec())
             },
+
+            on_error_response: None,
         },
         options.and_then(|options| options.signal.as_ref()),
     )
@@ -226,9 +234,6 @@ pub async fn post_classifier_request(
         },
     })?;
 
-    if let Some(on_response) = options.and_then(|options| options.on_response.as_ref()) {
-        on_response(response_meta.clone(), model).await;
-    }
     Ok((body, response_meta))
 }
 
@@ -248,17 +253,29 @@ pub fn parse_classifier_usage(value: Option<&Value>, model: &ClassifierModel) ->
     if !object.contains_key("input_tokens") && !object.contains_key("output_tokens") {
         return None;
     }
-    let input = token_count(object.get("input_tokens"));
+    // `input_tokens_details.cached_tokens` and `cache_write_tokens` are
+    // included in `input_tokens`, as in the Responses API, so they are split
+    // out of `input` (v1.6.1).
+    let total_input = token_count(object.get("input_tokens"));
     let output = token_count(object.get("output_tokens"));
+    let details = object
+        .get("input_tokens_details")
+        .and_then(Value::as_object);
+    let cache_read =
+        token_count(details.and_then(|details| details.get("cached_tokens"))).min(total_input);
+    let cache_write = token_count(details.and_then(|details| details.get("cache_write_tokens")))
+        .min(total_input.saturating_sub(cache_read));
     let mut usage = Usage {
-        input,
+        input: total_input.saturating_sub(cache_read + cache_write),
         output,
-        cache_read: 0,
-        cache_write: 0,
+        cache_read,
+        cache_write,
         cache_write1h: None,
         reasoning: None,
-        total_tokens: input + output,
+        total_tokens: total_input + output,
         cost: Default::default(),
+
+        image_output: None,
     };
     calculate_cost_for(&model.cost, &mut usage);
     Some(usage)

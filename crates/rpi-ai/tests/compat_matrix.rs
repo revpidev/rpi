@@ -147,14 +147,13 @@ fn test_detect_compat_openrouter_hits() {
     let model = make_model("openrouter", "https://openrouter.ai/api/v1", "meta-llama/x");
     assert_eq!(detect_compat(&model), expected);
 
-    // anthropic/* and openai/* ids get the developer role back.
-    let mut dev_expected = expected.clone();
-    dev_expected.supports_developer_role = true;
+    // G2 (v1.6.0, #10741): anthropic/* and openai/* ids used to get the
+    // developer role back; only api.openai.com gets it now.
     let model = make_model("openrouter", "https://openrouter.ai/api/v1", "openai/gpt-5");
-    assert_eq!(detect_compat(&model), dev_expected);
+    assert_eq!(detect_compat(&model), expected);
 
     // anthropic/* ids additionally select Anthropic cache-control markers.
-    let mut anthropic_expected = dev_expected;
+    let mut anthropic_expected = expected.clone();
     anthropic_expected.cache_control_format = Some(CacheControlFormat::Anthropic);
     let model = make_model(
         "openrouter",
@@ -219,7 +218,8 @@ fn test_detect_compat_nvidia_ant_ling_hits() {
     // G2 (#9816): ant-ling strict was a runtime `= true` grant before the
     // flip; like every openai-completions endpoint it now defaults to
     // non-strict at detection time (upstream pins it via catalog metadata).
-    ant_ling.thinking_format = ThinkingFormat::AntLing;
+    // v1.7.0 (#11800): ant-ling uses the DeepSeek toggle.
+    ant_ling.thinking_format = ThinkingFormat::Deepseek;
     let model = make_model("ant-ling", "https://api.ant-ling.com/v1", "ring-1");
     assert_eq!(detect_compat(&model), ant_ling);
     let model = make_model("custom", "https://api.ant-ling.com/v1", "ring-1");

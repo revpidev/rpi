@@ -733,14 +733,20 @@ async fn test_sse_contract_headers_and_zstd_body() {
     assert_eq!(body["model"], json!("gpt-5.1-codex"));
     assert_eq!(body["store"], json!(false));
     assert_eq!(body["stream"], json!(true));
-    assert_eq!(body["instructions"], json!("You are a helpful assistant."));
+    // v1.7.0 (#12273): the system prompt is not top-level `instructions`.
+    assert!(body.get("instructions").is_none());
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body["text"], json!({"verbosity": "low"}));
     assert_eq!(body["tool_choice"], json!("auto"));
     assert_eq!(body["parallel_tool_calls"], json!(true));
     assert_eq!(body["prompt_cache_key"], json!("sess-1"));
+    // v1.7.0 (#12273): the default system prompt leads as a developer item.
     assert_eq!(
         body["input"][0],
+        json!({"role": "developer", "content": "You are a helpful assistant."})
+    );
+    assert_eq!(
+        body["input"][1],
         json!({"role": "user", "content": [{"type": "input_text", "text": "Say hello"}]})
     );
 
@@ -1257,7 +1263,10 @@ async fn test_websocket_cached_delta_and_reuse() {
     assert_eq!(conn1, 1);
     assert_eq!(conn2, 1, "second request reuses the cached connection");
     assert!(frame1.get("previous_response_id").is_none());
-    assert_eq!(frame1["input"].as_array().expect("input").len(), 1);
+    // v1.7.0: the leading system prompt is the first developer input item.
+    let full_input = frame1["input"].as_array().expect("input");
+    assert_eq!(full_input.len(), 2, "full input: {full_input:?}");
+    assert_eq!(full_input[0]["role"], json!("developer"));
     assert_eq!(frame2["previous_response_id"], json!(first_id));
     // Delta: only the new user message (assistant replay is covered by the
     // continuation baseline).
@@ -1307,7 +1316,8 @@ async fn test_websocket_cached_delta_and_reuse() {
 
     let (_conn3, _req3, frame3) = backend.next_ws_request().await;
     assert!(frame3.get("previous_response_id").is_none());
-    assert_eq!(frame3["input"].as_array().expect("full input").len(), 3);
+    // v1.7.0: the full replay also carries the leading developer item.
+    assert_eq!(frame3["input"].as_array().expect("full input").len(), 4);
     let stats = get_openai_codex_websocket_debug_stats(session).expect("stats");
     assert_eq!(stats.full_context_requests, 2);
     assert_eq!(stats.delta_requests, 1);
@@ -1640,7 +1650,8 @@ async fn test_websocket_previous_response_not_found_retry() {
     assert_eq!(frame2["input"].as_array().expect("delta").len(), 1);
     // ...and the retry sends the full context without a previous_response_id.
     assert!(frame3.get("previous_response_id").is_none());
-    assert_eq!(frame3["input"].as_array().expect("full").len(), 3);
+    // v1.7.0: the full replay also carries the leading developer item.
+    assert_eq!(frame3["input"].as_array().expect("full").len(), 4);
     assert_eq!(backend.ws_connections.load(Ordering::SeqCst), 2);
     assert_eq!(backend.http_requests.load(Ordering::SeqCst), 0);
 

@@ -19,7 +19,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{ModelsError, ModelsErrorCode, OAuthCredential};
-use crate::types::{ApiKind, InputModality, Model, ModelCost, ThinkingLevelMap};
+use crate::types::{
+    ApiKind, ClassifierModel, ImageModel, InputModality, Model, ModelCost, ModelType,
+    ThinkingLevelMap,
+};
 
 /// `DEFAULT_RADIUS_GATEWAY`.
 pub const DEFAULT_RADIUS_GATEWAY: &str = "https://radius.pi.dev";
@@ -40,12 +43,38 @@ pub struct RadiusGatewayModel {
     pub max_tokens: u32,
 }
 
+/// `RadiusGatewayClassifierModel` — the gateway-reported decision-model shape.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadiusGatewayClassifierModel {
+    pub id: String,
+    pub name: String,
+    pub input: Vec<InputModality>,
+    pub cost: ModelCost,
+    pub context_window: u32,
+}
+
+/// `RadiusGatewayImageModel` — the gateway-reported image-model shape.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadiusGatewayImageModel {
+    pub id: String,
+    pub name: String,
+    pub input: Vec<InputModality>,
+    pub output: Vec<InputModality>,
+    pub cost: ModelCost,
+}
+
 /// `RadiusGatewayConfig`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RadiusGatewayConfig {
     pub base_url: String,
     pub models: Vec<RadiusGatewayModel>,
+    #[serde(default)]
+    pub decision: Vec<RadiusGatewayClassifierModel>,
+    #[serde(default)]
+    pub images: Vec<RadiusGatewayImageModel>,
 }
 
 /// `isRadiusGatewayModel` — shape pre-check mirroring the upstream guard,
@@ -65,9 +94,50 @@ fn sanitize_radius_gateway_model(value: &Value) -> Option<RadiusGatewayModel> {
     serde_json::from_value(value.clone()).ok()
 }
 
+/// `isRadiusGatewayClassifierModel`: shape pre-check mirroring the upstream
+/// guard (id/name/input/cost/contextWindow), then serde.
+fn sanitize_radius_gateway_classifier_model(value: &Value) -> Option<RadiusGatewayClassifierModel> {
+    let object = value.as_object()?;
+    if !object.get("id").is_some_and(Value::is_string)
+        || !object.get("name").is_some_and(Value::is_string)
+        || !object.get("input").is_some_and(Value::is_array)
+        || !object.get("cost").is_some_and(Value::is_object)
+        || !object.get("contextWindow").is_some_and(Value::is_number)
+    {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// `sanitizeModalities`: keep only `"text"` and `"image"`.
+fn sanitize_modalities(values: &[InputModality]) -> Vec<InputModality> {
+    values.to_vec()
+}
+
+/// `isRadiusGatewayImageModel`: shape pre-check; `output` must include image.
+fn sanitize_radius_gateway_image_model(value: &Value) -> Option<RadiusGatewayImageModel> {
+    let object = value.as_object()?;
+    if !object.get("id").is_some_and(Value::is_string)
+        || !object.get("name").is_some_and(Value::is_string)
+        || !object.get("input").is_some_and(Value::is_array)
+        || !object.get("output").is_some_and(Value::is_array)
+        || !object.get("cost").is_some_and(Value::is_object)
+    {
+        return None;
+    }
+    let output = object.get("output")?.as_array()?;
+    if !output.iter().any(|value| value.as_str() == Some("image")) {
+        return None;
+    }
+    let mut model: RadiusGatewayImageModel = serde_json::from_value(value.clone()).ok()?;
+    model.input = sanitize_modalities(&model.input);
+    model.output = sanitize_modalities(&model.output);
+    Some(model)
+}
+
 /// `sanitizeRadiusGatewayConfig` — `None` unless the value is an object with
 /// a string `baseUrl` and an array `models`; invalid model entries are
-/// filtered out.
+/// filtered out. `decision` and `images` are optional.
 pub fn sanitize_radius_gateway_config(value: &Value) -> Option<RadiusGatewayConfig> {
     let object = value.as_object()?;
     let base_url = object.get("baseUrl")?.as_str()?.to_owned();
@@ -78,6 +148,26 @@ pub fn sanitize_radius_gateway_config(value: &Value) -> Option<RadiusGatewayConf
             .iter()
             .filter_map(sanitize_radius_gateway_model)
             .collect(),
+        decision: object
+            .get("decision")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(sanitize_radius_gateway_classifier_model)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        images: object
+            .get("images")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(sanitize_radius_gateway_image_model)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
@@ -135,6 +225,80 @@ pub fn get_radius_models_from_config(
             sampling_params_by_thinking_level: None,
         })
         .collect()
+}
+
+/// `getRadiusClassifierModelsFromConfig` — materialize gateway decision
+/// models onto `pi-decision`.
+pub fn get_radius_classifier_models_from_config(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<ClassifierModel> {
+    config
+        .decision
+        .iter()
+        .map(|model| ClassifierModel {
+            model_type: ModelType::Classifier,
+            id: model.id.clone(),
+            name: model.name.clone(),
+            api: ApiKind::from(ApiKind::PI_DECISION),
+            provider: provider_id.to_owned(),
+            base_url: config.base_url.clone(),
+            input: model.input.clone(),
+            input_limits: None,
+            cost: model.cost.clone(),
+            context_window: model.context_window,
+            headers: None,
+            compat: None,
+        })
+        .collect()
+}
+
+/// `getRadiusImageModelsFromConfig` — materialize gateway image models onto
+/// `pi-image`.
+pub fn get_radius_image_models_from_config(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<ImageModel> {
+    config
+        .images
+        .iter()
+        .map(|model| ImageModel {
+            model_type: ModelType::Image,
+            id: model.id.clone(),
+            name: model.name.clone(),
+            api: ApiKind::from(crate::types::ImagesApiKind::PI_IMAGE),
+            provider: provider_id.to_owned(),
+            base_url: config.base_url.clone(),
+            input: model.input.clone(),
+            input_limits: None,
+            cost: model.cost.clone(),
+            output: model.output.clone(),
+            headers: None,
+        })
+        .collect()
+}
+
+/// `getRadiusAllModelsFromConfig` — chat, classifier and image models.
+pub fn get_radius_all_models_from_config(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<crate::types::AnyModel> {
+    let mut models: Vec<crate::types::AnyModel> =
+        get_radius_models_from_config(provider_id, config)
+            .into_iter()
+            .map(crate::types::AnyModel::Chat)
+            .collect();
+    models.extend(
+        get_radius_classifier_models_from_config(provider_id, config)
+            .into_iter()
+            .map(crate::types::AnyModel::Classifier),
+    );
+    models.extend(
+        get_radius_image_models_from_config(provider_id, config)
+            .into_iter()
+            .map(crate::types::AnyModel::Image),
+    );
+    models
 }
 
 /// `getRadiusModels` — models from the credential's cached gateway config;

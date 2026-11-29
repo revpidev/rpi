@@ -88,11 +88,11 @@ declare const models: {
   /** Answer `context.questions` about `context.state`; answers are in `result.answers` by question ID. */
   classify(model: ModelInfo, context: ClassifierContext): Promise<ClassifierResult>;
   /** Generate images from `context.input` text and image blocks; show `result.output` blocks with image(). Can take minutes. */
-  generateImages(model: ModelInfo, context: ImagesContext): Promise<ImagesResult>;
+  generateImages(model: ModelInfo, context: ImagesContext, options?: { aspectRatio?: string; size?: string }): Promise<ImagesResult>;
 };
 ```
 
-`classify()` and `generateImages()` use only the `provider` and `id` of `model`, so `{ provider, id }` works as well. They do not throw on provider errors: check `stopReason` and `errorMessage`. At most four such calls run at once per script; more calls wait for a free slot, so `Promise.all()` over many items is fine. Their usage is added to the `codemode` tool result and counts toward the session cost.
+`classify()` and `generateImages()` use only the `provider` and `id` of `model`, so `{ provider, id }` works as well. They do not throw on provider errors: check `stopReason` and `errorMessage`. `generateImages()` accepts an optional third argument `{ aspectRatio?, size? }`, sent to the provider unchanged (supported values depend on the model); unknown keys throw. At most four such calls run at once per script; more calls wait for a free slot, so `Promise.all()` over many items is fine. Their usage is added to the `codemode` tool result and counts toward the session cost.
 
 Model IDs differ between providers, for example `typesafe/jev-latest` and `openrouter/typesafe/jev-1.13`. Use `models.getAvailableOfType(type)` to find the IDs that work with the current credentials.
 
@@ -213,9 +213,11 @@ Show generated images with `image(block)`. Do not print `data` with `text()`, `c
 ```js
 // @options: {"timeout_ms": 300000}
 const painter = await models.getModelOfType("image", "openrouter", "google/gemini-2.5-flash-image");
-const result = await models.generateImages(painter, {
-  input: [{ type: "text", text: "A red fox in the snow, watercolor" }],
-});
+const result = await models.generateImages(
+  painter,
+  { input: [{ type: "text", text: "A red fox in the snow, watercolor" }] },
+  { aspectRatio: "16:9", size: "2K" },
+);
 if (result.stopReason !== "stop") return result.errorMessage;
 for (const block of result.output) {
   if (block.type === "image") image(block);

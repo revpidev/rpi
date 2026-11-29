@@ -836,8 +836,9 @@ impl McpClient {
     /// same JavaScript number (v0.1.6 review P3): the exact-key miss used
     /// to leave a response unclaimed until its timeout fired.
     fn take_pending(&self, id: &JsonRpcId) -> Option<PendingRequest> {
+        let id = crate::protocol::normalize_own_request_id(id);
         let mut pending = lock(&self.pending);
-        let key = crate::protocol::matching_key(&pending, id)?;
+        let key = crate::protocol::matching_key(&pending, &id)?;
         pending.remove(&key)
     }
 
@@ -951,6 +952,7 @@ impl McpClient {
         if params.get("progress").and_then(Value::as_f64).is_none() {
             return;
         }
+        let token = crate::protocol::normalize_own_request_id(&token);
         let Some(request_id) = ({
             let progress_requests = lock(&self.progress_requests);
             crate::protocol::matching_key(&progress_requests, &token)

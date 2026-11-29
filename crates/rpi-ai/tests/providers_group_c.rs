@@ -134,19 +134,19 @@ const SPECS: &[FactorySpec] = &[
     },
     FactorySpec {
         id: "qwen-token-plan",
-        name: "Qwen Token Plan",
-        base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-        auth_name: "Qwen Token Plan API key",
-        env_key: "QWEN_TOKEN_PLAN_API_KEY",
+        name: "Qwen Token Plan Team",
+        base_url: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+        auth_name: "Qwen Token Plan Team API key",
+        env_key: "QWEN_TOKEN_PLAN_TEAM_API_KEY",
         api: ApiKind::OPENAI_COMPLETIONS,
         factory: qwen_token_plan::qwen_token_plan_provider,
     },
     FactorySpec {
         id: "qwen-token-plan-cn",
-        name: "Qwen Token Plan CN",
-        base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-        auth_name: "Qwen Token Plan CN API key",
-        env_key: "QWEN_TOKEN_PLAN_CN_API_KEY",
+        name: "Qwen Token Plan Team CN",
+        base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+        auth_name: "Qwen Token Plan Team CN API key",
+        env_key: "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
         api: ApiKind::OPENAI_COMPLETIONS,
         factory: qwen_token_plan_cn::qwen_token_plan_cn_provider,
     },
@@ -328,10 +328,8 @@ fn kimi_coding_oauth_slot_wired() {
 /// models and omit the image-generation models.
 #[test]
 fn qwen_token_plan_exposes_text_models_only() {
-    // 2026-11-28 snapshot: the plan catalog retired `deepseek-v3.2` /
-    // `deepseek-v4-flash` and gained `deepseek-v4.1-flash*`, `glm-5.3` and
-    // `qwen4-max*`.
-    const TEXT_MODELS: [&str; 21] = [
+    // v1.7.0 snapshot: `qwen4-max` replaces the retired `qwen4-max-preview`.
+    const TEXT_MODELS: [&str; 20] = [
         "MiniMax-M2.5",
         "deepseek-v4-flash-0731",
         "deepseek-v4-pro",
@@ -352,7 +350,6 @@ fn qwen_token_plan_exposes_text_models_only() {
         "qwen3.8-flash",
         "qwen3.8-max",
         "qwen4-max",
-        "qwen4-max-preview",
     ];
     const IMAGE_MODELS: [&str; 4] = [
         "qwen-image-2.0",

@@ -399,9 +399,11 @@ pub fn get_anthropic_compat(model: &Model) -> ResolvedAnthropicCompat {
         supports_mid_convo_tool_changes: compat
             .and_then(|c| c.supports_mid_convo_tool_changes)
             .unwrap_or(false),
-        supports_message_threads: compat.and_then(|c| c.supports_message_threads).unwrap_or(
-            model.provider == "anthropic" && model.base_url.contains("api.anthropic.com"),
-        ),
+        // v1.6.0 (#11987): on by default for any provider whose baseUrl is on
+        // api.anthropic.com, not only the `anthropic` provider.
+        supports_message_threads: compat
+            .and_then(|c| c.supports_message_threads)
+            .unwrap_or_else(|| model.base_url.contains("api.anthropic.com")),
     }
 }
 
@@ -1376,11 +1378,23 @@ fn convert_tools_with_disable(
             // `getJsonSchemaToolParameters` (7915cdac6): the strict-converted
             // parameters feed both the direct schema and the legacy view.
             let schema = get_json_schema_tool_parameters(tool, strict)?;
-            let legacy_input_schema = json!({
+            // Keep the declared dialect so nested keywords (such as Draft 7
+            // tuple items) are read correctly. Keep shared definitions for
+            // property $refs and additionalProperties for extra arguments.
+            // Other root keywords stay out: Anthropic rejects root
+            // anyOf/oneOf/allOf with a 400 (v1.6.1, #12067/#12212).
+            let mut legacy_input_schema = json!({
                 "type": "object",
                 "properties": schema.get("properties").cloned().unwrap_or_else(|| json!({})),
                 "required": schema.get("required").cloned().unwrap_or_else(|| json!([])),
             });
+            if let Value::Object(legacy) = &mut legacy_input_schema {
+                for key in ["additionalProperties", "$schema", "$defs", "definitions"] {
+                    if let Some(value) = schema.get(key) {
+                        legacy.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
             let input_schema = if strict == Some(true) {
                 // { ...parameters, ...legacyInputSchema } — legacy wins.
                 let mut base = schema.as_object().cloned().unwrap_or_default();
@@ -2516,6 +2530,11 @@ async fn run(
         let retry_options = ProviderRetryOptions {
             max_retries: options.stream.max_retries,
             max_retry_delay_ms: options.stream.max_retry_delay_ms,
+            // v1.6.1 (#12376): failed attempts reach `onResponse` too.
+            on_error_response: crate::utils::on_error_response::stream_error_callback(
+                options.stream.on_response.as_ref(),
+                model,
+            ),
             ..Default::default()
         };
         let send_request = |body: Value| {
@@ -3671,10 +3690,11 @@ pub(crate) mod tests {
         )
         .expect("tools");
         assert!(converted[0].get("strict").is_none());
-        assert!(
-            converted[0]["input_schema"]
-                .get("additionalProperties")
-                .is_none()
+        // G2 (v1.6.1, #12067): the non-strict legacy view keeps the root
+        // `additionalProperties`; it used to be dropped.
+        assert_eq!(
+            converted[0]["input_schema"]["additionalProperties"],
+            json!(false)
         );
 
         // "require" unsupported → error.

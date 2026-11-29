@@ -347,9 +347,9 @@ mod tests {
             .iter()
             .map(|provider| catalog.models(provider).len())
             .sum();
-        // Schema v6 regen with the v1.5.2 generator @ b4afdddf; public
-        // catalog snapshot 2026-11-28T12:15:21.456Z.
-        assert_eq!(total, 1698);
+        // Schema v6 regen with the v1.7.0 generator @ fb0fe823; public
+        // catalog snapshot 2026-11-29T11:17:37.016Z.
+        assert_eq!(total, 1673);
         let images: usize = catalog
             .providers()
             .iter()
@@ -360,8 +360,8 @@ mod tests {
             .iter()
             .map(|provider| catalog.classifier_models(provider).len())
             .sum();
-        assert_eq!(images, 71);
-        assert_eq!(classifiers, 82);
+        assert_eq!(images, 77);
+        assert_eq!(classifiers, 90);
         // Radius ships its static public catalog since 4d38031fb; the
         // gateway overlay lives in `providers::radius`.
         assert!(catalog.providers().contains(&"radius"));
@@ -372,8 +372,9 @@ mod tests {
 
     #[test]
     fn test_v6_type_faces() {
-        // OpenRouter carries the `openrouter-images` api group (71 image
-        // models) and `typesafe-system-one` classifiers.
+        // OpenRouter carries the `openrouter-images` api group and
+        // `typesafe-system-one` classifiers; Radius adds `pi-image` and
+        // `pi-decision` entries in v1.7.0.
         let openrouter = builtin_catalog().expect("catalog");
         assert!(
             openrouter

@@ -19,9 +19,9 @@
 //!   the `SimpleStreamOptions` object) is not ported: rpi's
 //!   `SimpleStreamOptions` struct has no such fields. They are available via
 //!   [`RpiMessagesOptions`] on direct [`stream`] calls.
-//! - The bespoke SSE reader is ported as written (first `data:` line per
-//!   `\n\n`-separated block, `\r\n` normalization, trailing-block flush),
-//!   not via the shared [`crate::api::sse::SseDecoder`]; a malformed `data:`
+//! - v1.7.0 (#12224): the reader uses the shared
+//!   [`crate::api::sse::SseDecoder`] (LF/CRLF/lone CR, multi-line `data:`
+//!   joined with `\n`), like the other SSE adapters. A malformed `data:`
 //!   payload fails the stream with the `serde_json` error text (upstream
 //!   surfaces the JS `SyntaxError` message instead).
 //! - JS sparse-array / loose-cast semantics have no Rust equivalent: a
@@ -698,120 +698,47 @@ impl RpiMessagesEvent {
 // SSE reader: event splitting and incremental UTF-8 decoding.
 // ---------------------------------------------------------------------------
 
-/// Incremental UTF-8 decode mirroring `TextDecoder` with `{ stream: true }`
-/// (invalid sequences become U+FFFD; an incomplete tail stays buffered
-/// unless `flush`). Same logic as `api::sse`, duplicated because the
-/// rpi-messages frame splitter differs from the generic SSE decoder.
-fn decode_utf8_streaming(tail: &mut Vec<u8>, flush: bool) -> String {
-    let mut decoded = String::new();
-    let mut bytes = std::mem::take(tail);
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match std::str::from_utf8(&bytes[offset..]) {
-            Ok(valid) => {
-                decoded.push_str(valid);
-                offset = bytes.len();
-            }
-            Err(error) => {
-                let valid_up_to = error.valid_up_to();
-                // invariant: from_utf8 guarantees bytes[..valid_up_to] is valid UTF-8
-                decoded.push_str(
-                    std::str::from_utf8(&bytes[offset..offset + valid_up_to]).unwrap_or(""),
-                );
-                offset += valid_up_to;
-                match error.error_len() {
-                    Some(invalid_len) => {
-                        decoded.push('\u{FFFD}');
-                        offset += invalid_len;
-                    }
-                    None => {
-                        if flush {
-                            decoded.push('\u{FFFD}');
-                            offset = bytes.len();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    bytes.drain(..offset);
-    *tail = bytes;
-    decoded
-}
-
-/// Parse one event: the first `data:` line of a raw block, trimmed;
+/// Parse one event from the decoder's joined `data:` payload, trimmed;
 /// empty or `[DONE]` yields no event. Malformed JSON is an error (upstream
 /// `JSON.parse` throws).
-fn parse_rpi_messages_event(raw: &str) -> Result<Option<RpiMessagesEvent>, String> {
-    let data = raw
-        .split('\n')
-        .find(|line| line.starts_with("data:"))
-        .map(|line| line["data:".len()..].trim());
-    match data {
-        None | Some("") | Some("[DONE]") => Ok(None),
-        Some(data) => serde_json::from_str(data)
-            .map(Some)
-            .map_err(|error| error.to_string()),
+fn parse_rpi_messages_event(data: &str) -> Result<Option<RpiMessagesEvent>, String> {
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
     }
+    serde_json::from_str(data)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
-/// Read events: buffer chunks, normalize `\r\n` to `\n`, and split
-/// events on blank lines; a non-empty tail is parsed at end-of-stream.
-///
-/// P2 (rc.12 review): like the shared [`SseDecoder`](crate::api::sse), the
-/// *unterminated* tail is capped — a gateway streaming bytes without a
-/// blank-line separator would otherwise grow the buffer unbounded until the
-/// idle timeout (same memory-amplification class rc.11 P2-4 closed for SSE).
-const MAX_RPI_MESSAGES_TAIL_BYTES: usize = 1024 * 1024;
-
+/// Read events with the shared SSE decoder (v1.7.0, #12224): multi-line
+/// `data:` fields join with `\n`, CRLF and lone CR terminate lines.
 #[derive(Default)]
 struct RpiMessagesEventReader {
-    utf8_tail: Vec<u8>,
-    buffer: String,
+    decoder: crate::api::sse::SseDecoder,
 }
 
 impl RpiMessagesEventReader {
     fn feed(&mut self, bytes: &[u8]) -> Result<Vec<RpiMessagesEvent>, String> {
-        self.utf8_tail.extend_from_slice(bytes);
-        let decoded = decode_utf8_streaming(&mut self.utf8_tail, false);
-        self.buffer.push_str(&decoded);
-        self.buffer = self.buffer.replace("\r\n", "\n");
-        let mut events = Vec::new();
-        while let Some(split) = self.buffer.find("\n\n") {
-            let raw = self.buffer[..split].to_owned();
-            self.buffer.drain(..split + 2);
-            if let Some(event) = parse_rpi_messages_event(&raw)? {
-                events.push(event);
+        let events = self.decoder.feed(bytes)?;
+        Self::convert(events)
+    }
+
+    fn finish(self) -> Result<Vec<RpiMessagesEvent>, String> {
+        let events = self.decoder.finish()?;
+        Self::convert(events)
+    }
+
+    fn convert(
+        events: Vec<crate::api::sse::ServerSentEvent>,
+    ) -> Result<Vec<RpiMessagesEvent>, String> {
+        let mut parsed = Vec::with_capacity(events.len());
+        for event in events {
+            if let Some(event) = parse_rpi_messages_event(&event.data)? {
+                parsed.push(event);
             }
         }
-        self.check_tail_bound()?;
-        Ok(events)
-    }
-
-    fn finish(mut self) -> Result<Vec<RpiMessagesEvent>, String> {
-        let decoded = decode_utf8_streaming(&mut self.utf8_tail, true);
-        self.buffer.push_str(&decoded);
-        self.buffer = self.buffer.replace("\r\n", "\n");
-        self.check_tail_bound()?;
-        if self.buffer.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let raw = std::mem::take(&mut self.buffer);
-        Ok(parse_rpi_messages_event(&raw)?.into_iter().collect())
-    }
-
-    /// The unterminated tail must stay bounded (see
-    /// [`MAX_RPI_MESSAGES_TAIL_BYTES`]).
-    fn check_tail_bound(&self) -> Result<(), String> {
-        if self.buffer.len() > MAX_RPI_MESSAGES_TAIL_BYTES {
-            return Err(format!(
-                "rpi-messages event exceeds {MAX_RPI_MESSAGES_TAIL_BYTES} bytes \
-                 without a blank-line separator — malformed stream"
-            ));
-        }
-        Ok(())
+        Ok(parsed)
     }
 }
 
@@ -1164,12 +1091,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_rpi_messages_event_first_data_line() {
-        // Only the first `data:` line is read; other fields are ignored.
-        let event =
-            parse_rpi_messages_event("event: something\ndata: {\"type\":\"start\"}\ndata: {}")
-                .expect("parses");
+    fn test_parse_rpi_messages_event_joined_data() {
+        // v1.7.0 (#12224): the decoder joins multiple `data:` lines with
+        // `\n`; the joined payload is what gets parsed.
+        let event = parse_rpi_messages_event("{\"type\":\"start\"}").expect("parses");
         assert_eq!(event, Some(RpiMessagesEvent::Start));
+        assert!(parse_rpi_messages_event("{\"type\":\"start\"}\n{}").is_err());
     }
 
     #[test]
@@ -1260,14 +1187,31 @@ mod tests {
 
     #[test]
     fn test_parse_rpi_messages_event_skips_empty_and_done_sentinel() {
-        assert_eq!(parse_rpi_messages_event("data:").expect("ok"), None);
-        assert_eq!(parse_rpi_messages_event("data: [DONE]").expect("ok"), None);
-        assert_eq!(parse_rpi_messages_event(": comment").expect("ok"), None);
+        assert_eq!(parse_rpi_messages_event("").expect("ok"), None);
+        assert_eq!(parse_rpi_messages_event("  ").expect("ok"), None);
+        assert_eq!(parse_rpi_messages_event("[DONE]").expect("ok"), None);
     }
 
     #[test]
     fn test_parse_rpi_messages_event_malformed_json_errors() {
-        assert!(parse_rpi_messages_event("data: {oops").is_err());
+        assert!(parse_rpi_messages_event("{oops").is_err());
+    }
+
+    #[test]
+    fn test_reader_joins_multiline_data_and_accepts_lone_cr() {
+        let mut reader = RpiMessagesEventReader::default();
+        let events = reader
+            .feed(
+                b"data: {\"type\":\"text_delta\",\rdata: \"contentIndex\":0,\"delta\":\"hi\"}\r\r",
+            )
+            .expect("feed");
+        assert_eq!(
+            events,
+            vec![RpiMessagesEvent::TextDelta {
+                content_index: 0,
+                delta: "hi".to_owned(),
+            }]
+        );
     }
 
     #[test]

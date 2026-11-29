@@ -102,7 +102,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.groq.com/openai/v1",
         "Groq API key",
         "GROQ_API_KEY",
-        7,
+        4, // v1.7.0 (#12202): models.dev-deprecated Groq models are skipped
     ),
     spec(
         huggingface_provider,
@@ -111,7 +111,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://router.huggingface.co/v1",
         "Hugging Face token",
         "HF_TOKEN",
-        114, // 2026-11-28 snapshot: current Hugging Face tool-capable catalog
+        92, // 2026-11-29 v1.7.0 snapshot: current Hugging Face tool-capable catalog
     ),
     spec(
         nvidia_provider,
@@ -120,7 +120,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://integrate.api.nvidia.com/v1",
         "NVIDIA API key",
         "NVIDIA_API_KEY",
-        11, // 2026-11-28 snapshot: current NVIDIA NIM ids after filtering
+        13, // 2026-11-29 v1.7.0 snapshot: current NVIDIA NIM ids after filtering
     ),
     spec(
         together_provider,
@@ -367,7 +367,8 @@ fn together_kimi_k3_catalog_entry() {
         model.compat,
         Some(Box::new(ModelCompat {
             supports_store: Some(false),
-            supports_developer_role: Some(false),
+            // v1.6.0 (#10741): no longer pinned for non-OpenAI hosts.
+            supports_developer_role: None,
             supports_reasoning_effort: Some(false),
             max_tokens_field: Some(MaxTokensField::MaxTokens),
             thinking_format: Some(ThinkingFormat::Together),

@@ -37,6 +37,8 @@ fn classifier_error_result(message: impl Into<String>) -> Value {
         stop_reason: rpi_ai::types::ClassifierStopReason::Error,
         error_message: Some(message.into()),
         timestamp,
+
+        response_id: None,
     };
     serde_json::to_value(result).unwrap_or(Value::Null)
 }

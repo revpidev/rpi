@@ -312,7 +312,14 @@ fn build_chat_payload(
     if !current_tools.is_empty() {
         payload.insert(
             "tools".to_owned(),
-            Value::Array(to_function_tools(&current_tools)?),
+            Value::Array(to_function_tools(
+                &current_tools,
+                model
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.supports_strict_mode)
+                    .unwrap_or(false),
+            )?),
         );
     }
     if let Some(temperature) = options.stream.temperature {
@@ -432,11 +439,13 @@ fn remap_mistral_property(record: &mut Map<String, Value>, source: &str, target:
 
 /// `toFunctionTools`. `stripSymbolKeys` is a no-op here: `serde_json::Value`
 /// cannot carry TypeBox symbol keys (see module header).
-fn to_function_tools(tools: &[Tool]) -> Result<Vec<Value>, String> {
+fn to_function_tools(tools: &[Tool], supports_strict_mode: bool) -> Result<Vec<Value>, String> {
     tools
         .iter()
         .map(|tool| {
-            let strict = resolve_json_schema_strict_sampling(tool, true)?;
+            // v1.7.0 (#12148): Mistral models only get strict tools when
+            // `compat.supportsStrictMode` is set; Large 4 stalled on them.
+            let strict = resolve_json_schema_strict_sampling(tool, supports_strict_mode)?;
             Ok(json!({
                 "type": "function",
                 "function": {
@@ -2181,7 +2190,7 @@ mod tests {
                 Some(json!({"type": "json_schema", "strict": "require"})),
             ),
         ];
-        let converted = to_function_tools(&tools).expect("tools");
+        let converted = to_function_tools(&tools, true).expect("tools");
         assert_eq!(converted[0]["function"]["strict"], json!(false));
         assert_eq!(converted[1]["function"]["strict"], json!(true));
         assert_eq!(

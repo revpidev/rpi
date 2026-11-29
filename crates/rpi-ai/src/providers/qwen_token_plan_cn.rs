@@ -17,15 +17,16 @@ use crate::models::{CreateProviderOptions, Provider, ProviderApi, create_provide
 pub fn qwen_token_plan_cn_provider() -> Arc<dyn Provider> {
     create_provider(CreateProviderOptions {
         id: "qwen-token-plan-cn".to_owned(),
-        name: Some("Qwen Token Plan CN".to_owned()),
-        base_url: Some(
-            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".to_owned(),
-        ),
+        name: Some("Qwen Token Plan Team CN".to_owned()),
+        base_url: Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1".to_owned()),
         headers: None,
         auth: ProviderAuth {
             api_key: Some(Arc::new(env_api_key_auth(
-                "Qwen Token Plan CN API key",
-                &["QWEN_TOKEN_PLAN_CN_API_KEY"],
+                "Qwen Token Plan Team CN API key",
+                &[
+                    "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+                    "QWEN_TOKEN_PLAN_CN_API_KEY",
+                ],
             ))),
             oauth: None,
         },

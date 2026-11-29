@@ -9,6 +9,11 @@ pub fn is_openrouter_model(model: &Model) -> bool {
     model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
 }
 
+/// The classifier-model form of [`is_openrouter_model`].
+pub fn is_openrouter_classifier_model(model: &crate::types::ClassifierModel) -> bool {
+    model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+}
+
 fn valid_cost(value: &Value) -> Option<f64> {
     value
         .as_f64()

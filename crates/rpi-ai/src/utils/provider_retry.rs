@@ -77,13 +77,38 @@ impl RetryError {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// Called for each attempt that failed with an HTTP status, before the
+/// retry decision (v1.6.1, #12376). SDKs reject non-2xx responses, so this is
+/// the only place their status and headers reach the caller's `onResponse`.
+pub type ErrorResponseCallback = std::sync::Arc<
+    dyn Fn(crate::types::ProviderResponse) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Default)]
 pub struct ProviderRetryOptions {
     pub max_retries: Option<u32>,
     pub max_retry_delay_ms: Option<u64>,
     /// HTTP statuses that fail at once although the default policy would
     /// retry them (provider-retry.ts:7, `0cf65d2bf` for the Decisions 504).
     pub no_retry_statuses: Option<Vec<u16>>,
+    /// Error-response callback, invoked for each failed HTTP attempt.
+    pub on_error_response: Option<ErrorResponseCallback>,
+}
+
+impl std::fmt::Debug for ProviderRetryOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRetryOptions")
+            .field("max_retries", &self.max_retries)
+            .field("max_retry_delay_ms", &self.max_retry_delay_ms)
+            .field("no_retry_statuses", &self.no_retry_statuses)
+            .field(
+                "on_error_response",
+                &self.on_error_response.as_ref().map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 /// Mirrors the pinned OpenAI/Anthropic SDK retry policy; review when the
@@ -222,6 +247,13 @@ where
             Err(error) => {
                 if signal.map(|s| s.is_cancelled()).unwrap_or(false) {
                     return Err(RetryError::Aborted);
+                }
+                if let (Some(status), Some(callback)) = (error.status, &options.on_error_response) {
+                    let response = crate::types::ProviderResponse {
+                        status,
+                        headers: error.headers.clone().unwrap_or_default(),
+                    };
+                    callback(response).await;
                 }
                 if retries_remaining == 0 || !is_retryable_provider_error(&error) {
                     return Err(RetryError::Provider(error));
@@ -476,6 +508,8 @@ mod tests {
                 max_retries: Some(3),
                 max_retry_delay_ms: None,
                 no_retry_statuses: Some(vec![504]),
+
+                on_error_response: None,
             },
             None,
         )

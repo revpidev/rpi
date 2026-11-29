@@ -277,6 +277,8 @@ pub async fn classify_system_one(
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
         timestamp: now_millis(),
+
+        response_id: None,
     };
     match classify_inner(transport, model, context, options, &mut output).await {
         Ok(()) => output,
@@ -351,8 +353,24 @@ async fn classify_inner(
     .await
     .map_err(|error| error.message)?;
     let result = (transport.output)(&body)?;
+    if let Some(id) = result
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        output.response_id = Some(id.to_owned());
+    }
     // Set before parsing answers: a request with malformed answers was still billed.
-    output.usage = parse_classifier_usage(result.get("usage"), model);
+    let mut usage = parse_classifier_usage(result.get("usage"), model);
+    if let Some(usage) = usage.as_mut()
+        && (model.provider == "openrouter" || model.base_url.contains("openrouter.ai"))
+        && let Some(raw_usage) = result.get("usage")
+    {
+        // v1.6.1 (#12395): OpenRouter reports its billed cost on the
+        // System One response; it replaces the catalog estimate.
+        crate::utils::openrouter_cost::apply_openrouter_reported_cost(usage, raw_usage);
+    }
+    output.usage = usage;
     output.answers = parse_answers(
         transport.label,
         result.get("answers").unwrap_or(&Value::Null),

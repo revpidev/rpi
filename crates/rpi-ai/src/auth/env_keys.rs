@@ -44,10 +44,21 @@ fn get_api_key_env_vars(provider: &str) -> Option<&'static [&'static str]> {
     match provider {
         "ant-ling" => Some(&["ANT_LING_API_KEY"]),
         "baseten" => Some(&["BASETEN_API_KEY"]),
-        "qwen-token-plan" => Some(&["QWEN_TOKEN_PLAN_API_KEY"]),
-        "qwen-token-plan-cn" => Some(&["QWEN_TOKEN_PLAN_CN_API_KEY"]),
-        "qwen-token-plan-individual" => Some(&["QWEN_TOKEN_PLAN_API_KEY"]),
-        "qwen-token-plan-individual-cn" => Some(&["QWEN_TOKEN_PLAN_CN_API_KEY"]),
+        // Qwen Token Plan: the per-plan variable first, then the region
+        // variable both plans used to share (v1.7.0, #11773).
+        "qwen-token-plan" => Some(&["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]),
+        "qwen-token-plan-cn" => Some(&[
+            "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ]),
+        "qwen-token-plan-individual" => Some(&[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            "QWEN_TOKEN_PLAN_API_KEY",
+        ]),
+        "qwen-token-plan-individual-cn" => Some(&[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ]),
         "openai" => Some(&["OPENAI_API_KEY"]),
         "azure" => Some(&["AZURE_OPENAI_API_KEY"]),
         "nvidia" => Some(&["NVIDIA_API_KEY"]),

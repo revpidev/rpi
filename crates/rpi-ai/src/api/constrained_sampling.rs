@@ -279,6 +279,13 @@ fn make_json_schema_node_strict(
         }
     }
 
+    // OpenAI strict mode rejects nodes without a type; a bare enum counts as
+    // typed, a bare const does not (v1.6.0, #12049).
+    if object.get("type").is_none() && object.get("anyOf").is_none() && object.get("enum").is_none()
+    {
+        return Err("schemas without a type are unsupported".to_owned());
+    }
+
     if let Some(any_of) = object.get_mut("anyOf") {
         let Some(variants) = any_of.as_array_mut() else {
             return Err("anyOf must contain at least one schema".to_owned());

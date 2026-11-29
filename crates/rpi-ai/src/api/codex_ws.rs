@@ -17,7 +17,7 @@
 //!     │                         ▼                                ▼
 //!     └──────────────────────── Busy                          Closed (evicted)
 //!     ▲
-//!     └── any entry aged ≥ 55min (SESSION_WEBSOCKET_MAX_AGE_MS) is closed on
+//!     └── any entry aged ≥ 45min (SESSION_WEBSOCKET_MAX_AGE_MS) is closed on
 //!         next acquire and replaced by a fresh connection
 //!
 //!   Session-level fallback (one-way): a transport failure before the first

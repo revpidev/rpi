@@ -53,6 +53,8 @@ fn assistant_with_usage(text: &str, input: u64, output: u64, total: u64) -> Agen
             reasoning: None,
             total_tokens: total,
             cost: Default::default(),
+
+            image_output: None,
         },
         stop_reason: StopReason::Stop,
         error_message: None,

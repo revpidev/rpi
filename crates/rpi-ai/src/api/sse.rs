@@ -91,18 +91,6 @@ fn next_line_break_index(text: &str) -> Option<usize> {
     }
 }
 
-/// Splits the first line off `text`; `None` when no line break is present.
-/// `\r` and `\n` are ASCII, so byte indexing never splits a UTF-8 sequence.
-fn consume_line(text: &str) -> Option<(&str, &str)> {
-    let line_break_index = next_line_break_index(text)?;
-    let mut next_index = line_break_index + 1;
-    if text.as_bytes()[line_break_index] == b'\r' && text.as_bytes().get(next_index) == Some(&b'\n')
-    {
-        next_index += 1;
-    }
-    Some((&text[..line_break_index], &text[next_index..]))
-}
-
 /// Incremental SSE decoder over a byte stream.
 #[derive(Default)]
 pub struct SseDecoder {
@@ -111,6 +99,11 @@ pub struct SseDecoder {
     /// Decoded text not yet consumed as a full line.
     buffer: String,
     state: DecoderState,
+    /// The last consumed line ended with a CR at the end of the chunk, so a
+    /// leading LF of the next chunk completes that CRLF instead of starting
+    /// an empty line (v1.6.1, #12224: a CRLF split across chunks must not end
+    /// an event).
+    skip_leading_lf: bool,
 }
 
 impl SseDecoder {
@@ -162,11 +155,35 @@ impl SseDecoder {
     }
 
     fn drain_lines(&mut self, events: &mut Vec<ServerSentEvent>) {
-        while let Some((line, rest)) = consume_line(&self.buffer) {
-            let line = line.to_owned();
-            self.buffer = rest.to_owned();
+        while let Some(line_break_index) = next_line_break_index(&self.buffer) {
+            let is_cr = self.buffer.as_bytes()[line_break_index] == b'\r';
+            let mut next_index = line_break_index + 1;
+            if is_cr {
+                if next_index == self.buffer.len() {
+                    // CR at the end of the decoded text: the LF may arrive in
+                    // the next chunk. Consume the line now and skip a leading
+                    // LF later (upstream `skipLeadingLf`).
+                    self.skip_leading_lf = true;
+                } else if self.buffer.as_bytes()[next_index] == b'\n' {
+                    next_index += 1;
+                }
+            }
+            let line = self.buffer[..line_break_index].to_owned();
+            self.buffer.drain(..next_index);
             if let Some(event) = decode_sse_line(&line, &mut self.state) {
                 events.push(event);
+            }
+        }
+    }
+
+    /// Drops the LF that completes a CRLF split across chunks.
+    fn apply_skip_leading_lf(&mut self) {
+        if self.skip_leading_lf {
+            if self.buffer.starts_with('\n') {
+                self.buffer.remove(0);
+            }
+            if !self.buffer.is_empty() {
+                self.skip_leading_lf = false;
             }
         }
     }
@@ -179,6 +196,7 @@ impl SseDecoder {
         self.utf8_tail.extend_from_slice(bytes);
         let decoded = self.decode_bytes(false);
         self.buffer.push_str(&decoded);
+        self.apply_skip_leading_lf();
         let mut events = Vec::new();
         self.drain_lines(&mut events);
         // Bound only the *unterminated* tail (drain first, check after): a
@@ -195,6 +213,8 @@ impl SseDecoder {
     pub fn finish(mut self) -> Result<Vec<ServerSentEvent>, String> {
         let decoded = self.decode_bytes(true);
         self.buffer.push_str(&decoded);
+        self.apply_skip_leading_lf();
+        self.skip_leading_lf = false;
         let mut events = Vec::new();
         self.drain_lines(&mut events);
         self.check_tail_bound()?;
@@ -268,6 +288,32 @@ mod tests {
         assert_eq!(events[1].data, "b");
         // The comment is part of the first event's raw lines upstream.
         assert_eq!(events[0].raw, vec![": comment", "data: a"]);
+    }
+
+    /// v1.6.1 (#12224): a CRLF split across chunks must not end the event at
+    /// the CR; the LF belongs to the same line break, not a blank line.
+    #[test]
+    fn test_crlf_split_across_chunks_does_not_end_the_event() {
+        let mut decoder = SseDecoder::new();
+        let events = decoder.feed(b"data: first\r").expect("feed");
+        assert!(
+            events.is_empty(),
+            "no event before the blank line: {events:?}"
+        );
+        // The leading LF completes the CRLF of `data: first`; it must not be
+        // read as an empty line that dispatches the event early.
+        let events = decoder.feed(b"\ndata: second\r\n\r\n").expect("feed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "first\nsecond");
+    }
+
+    /// Lone CR still terminates lines, including across chunks.
+    #[test]
+    fn test_lone_cr_across_chunks() {
+        let events = feed_all(&[b"data: a\r", b"\rdata: b\r\r"]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "a");
+        assert_eq!(events[1].data, "b");
     }
 
     #[test]

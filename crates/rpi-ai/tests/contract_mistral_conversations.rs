@@ -704,7 +704,12 @@ async fn test_mistral_tool_schema_strict_serialization() {
     // constrained-sampling tool serializes with `"strict": true` and plain
     // object parameters (no TypeBox symbol keys — impossible in Rust).
     let (base_url, mut captured) = serve(vec![(200, TEXT_SSE)]).await;
-    let m = model("devstral-medium-latest", &base_url, json!({}));
+    // v1.7.0 (#12148): strict tools require `compat.supportsStrictMode`.
+    let m = model(
+        "devstral-medium-latest",
+        &base_url,
+        json!({"compat": {"supportsStrictMode": true}}),
+    );
     let tool: rpi_ai::types::Tool = serde_json::from_value(json!({
         "name": "inspect_schema",
         "description": "Inspect the schema",
@@ -730,6 +735,27 @@ async fn test_mistral_tool_schema_strict_serialization() {
         json!("string")
     );
     assert_eq!(event_kinds(&events).last(), Some(&"done"));
+
+    // Without `compat.supportsStrictMode`, a `require` tool fails locally
+    // instead of sending strict tools the model cannot honor.
+    let (base_url, _captured) = serve(vec![]).await;
+    let m = model("devstral-medium-latest", &base_url, json!({}));
+    let events = collect(MistralConversations.stream(&m, &ctx, Some(options()))).await;
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            rpi_ai::types::StreamEvent::Error { error, .. } => Some(error),
+            _ => None,
+        })
+        .expect("error event");
+    assert!(
+        error
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("requires JSON-schema constrained sampling")),
+        "{:?}",
+        error.error_message
+    );
 }
 
 // ---------------------------------------------------------------------------

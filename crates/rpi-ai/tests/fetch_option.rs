@@ -359,6 +359,8 @@ async fn uses_fetch_for_image_generation() {
                 cache_write: 0.0,
             },
             tiers: None,
+
+            image_output: None,
         },
         headers: None,
     };

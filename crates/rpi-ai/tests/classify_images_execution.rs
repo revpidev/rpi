@@ -160,6 +160,8 @@ fn classifier_model(base_url: &str, api: &str) -> ClassifierModel {
                 cache_write: 0.0,
             },
             tiers: None,
+
+            image_output: None,
         },
         context_window: 64_000,
         headers: None,
@@ -805,6 +807,8 @@ async fn generate_images_resolves_auth_and_never_rejects() {
                 cache_write: 0.0,
             },
             tiers: None,
+
+            image_output: None,
         },
         output: vec![InputModality::Image],
         headers: None,
@@ -911,6 +915,8 @@ impl rpi_ai::types::ProviderClassifier for CapturingClassifier {
                 stop_reason: ClassifierStopReason::Stop,
                 error_message: None,
                 timestamp: 0,
+
+                response_id: None,
             }
         })
     }
@@ -1082,4 +1088,133 @@ async fn copilot_microsoft_decision_uses_v1_systemone_and_rejects_images() {
         "{:?}",
         rejected.error_message
     );
+}
+
+// ---------------------------------------------------------------------------
+// pi-image / pi-decision (v1.7.0): the Radius gateway's canonical protocols.
+// ---------------------------------------------------------------------------
+
+fn pi_image_model(base_url: &str) -> ImageModel {
+    ImageModel {
+        model_type: rpi_ai::types::ModelType::Image,
+        id: "radius-image".to_owned(),
+        name: "Radius Image".to_owned(),
+        api: ApiKind::from(rpi_ai::types::ImagesApiKind::PI_IMAGE),
+        provider: "radius".to_owned(),
+        base_url: base_url.to_owned(),
+        input: vec![InputModality::Text, InputModality::Image],
+        input_limits: None,
+        cost: ModelCost {
+            rates: ModelCostRates {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            image_output: Some(3.0),
+            tiers: None,
+        },
+        output: vec![InputModality::Text, InputModality::Image],
+        headers: None,
+    }
+}
+
+#[tokio::test]
+async fn pi_image_posts_the_canonical_image_protocol() {
+    let (base_url, mut requests) = serve(vec![ScriptResponse::json(
+        200,
+        json!({
+            "output": [
+                {"type": "text", "text": "here"},
+                {"type": "image", "data": "ZmFrZQ==", "mimeType": "image/png"}
+            ],
+            "usage": {"input": 4, "output": 6, "imageOutput": 5, "reasoning": 1},
+            "responseId": "resp_image"
+        }),
+    )])
+    .await;
+    let model = pi_image_model(&base_url);
+    let context = ImagesContext {
+        input: vec![ImagesInputContent::Text(TextContent {
+            text: "a fox".to_owned(),
+            text_signature: None,
+        })],
+    };
+    let options = rpi_ai::types::ImagesOptions {
+        api_key: Some("sk-test".to_owned()),
+        aspect_ratio: Some("16:9".to_owned()),
+        size: Some("2K".to_owned()),
+        session_id: Some("sess".to_owned()),
+        ..Default::default()
+    };
+    let result = rpi_ai::api::pi_image::pi_image_v6_api()
+        .generate_images(&model, &context, Some(&options))
+        .await;
+    assert_eq!(result.stop_reason, rpi_ai::types::ImagesStopReason::Stop);
+    assert_eq!(result.response_id.as_deref(), Some("resp_image"));
+    assert_eq!(result.output.len(), 2);
+    let usage = result.usage.expect("usage");
+    assert_eq!(usage.image_output, Some(5));
+    assert_eq!(usage.reasoning, Some(1));
+    // 4 input at 1.0 + (1 text output at 2.0 + 5 image output at 3.0).
+    let expected = (4.0 + 2.0 + 15.0) / 1_000_000.0;
+    assert!((usage.cost.total - expected).abs() < 1e-12, "{usage:?}");
+
+    let request = requests.recv().await.expect("request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/image");
+    let body: Value = serde_json::from_str(&request.body).expect("json");
+    assert_eq!(body["model"], "radius-image");
+    assert_eq!(body["context"]["input"][0]["text"], "a fox");
+    assert_eq!(
+        body["options"],
+        json!({"aspectRatio": "16:9", "size": "2K", "sessionId": "sess"})
+    );
+}
+
+#[tokio::test]
+async fn pi_decision_posts_the_canonical_decision_protocol() {
+    let (base_url, mut requests) = serve(vec![ScriptResponse::json(
+        200,
+        json!({
+            "answers": {
+                "q1": {"type": "choice", "choice": "a", "probabilities": {"a": 0.7, "b": 0.3}, "confidence": 0.7},
+                "q2": {"type": "score", "score": 1.0, "confidence": 0.5},
+                "q3": {"type": "bool", "probability": 0.9}
+            },
+            "usage": {"input": 10, "output": 2},
+            "responseId": "resp_decision"
+        }),
+    )])
+    .await;
+    let mut model = classifier_model(&base_url, rpi_ai::types::ApiKind::PI_DECISION);
+    model.provider = "radius".to_owned();
+    model.input = vec![InputModality::Text, InputModality::Image];
+    let context = classifier_context();
+    let options = ClassifierOptions {
+        api_key: Some("sk-test".to_owned()),
+        session_id: Some("sess".to_owned()),
+        ..Default::default()
+    };
+    let result = rpi_ai::api::pi_decision::classify(&model, &context, Some(&options)).await;
+    assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+    assert_eq!(result.response_id.as_deref(), Some("resp_decision"));
+    assert_eq!(result.answers.len(), 3);
+    match result.answers.get("q1") {
+        Some(ClassifierAnswer::Choice(answer)) => {
+            assert_eq!(answer.choice, "a");
+            assert_eq!(answer.probabilities.get("a"), Some(&0.7));
+        }
+        other => panic!("choice answer: {other:?}"),
+    }
+    let usage = result.usage.expect("usage");
+    assert_eq!(usage.input, 10);
+    assert_eq!(usage.output, 2);
+
+    let request = requests.recv().await.expect("request");
+    assert_eq!(request.path, "/decision");
+    let body: Value = serde_json::from_str(&request.body).expect("json");
+    assert_eq!(body["model"], "jev-latest");
+    assert_eq!(body["context"]["state"], json!({"files": 2}));
+    assert_eq!(body["options"], json!({"sessionId": "sess"}));
 }

@@ -764,7 +764,7 @@ impl HttpShared {
                         // "unanswered", triggering a spurious GET resume and
                         // an "unknown request" error after the response had
                         // already been consumed.
-                        && id.numerically_eq(&request_id)
+                        && crate::protocol::normalize_own_request_id(id).numerically_eq(&request_id)
                     {
                         *answered_flag = true;
                     }

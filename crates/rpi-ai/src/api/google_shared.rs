@@ -41,6 +41,7 @@ pub enum GoogleThinkingLevel {
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 impl GoogleThinkingLevel {
@@ -51,6 +52,7 @@ impl GoogleThinkingLevel {
             Self::Low => "LOW",
             Self::Medium => "MEDIUM",
             Self::High => "HIGH",
+            Self::Xhigh => "XHIGH",
         }
     }
 }
@@ -80,6 +82,7 @@ pub fn resolve_google_thinking_level(
         "low" => Ok(ThinkingLevel::Low),
         "medium" => Ok(ThinkingLevel::Medium),
         "high" => Ok(ThinkingLevel::High),
+        "xhigh" => Ok(ThinkingLevel::Xhigh),
         _ => Err(format!(
             "Unsupported Google thinking level mapping for {}/{}: {} -> {}",
             model.provider,
@@ -106,14 +109,7 @@ pub fn uses_google_thinking_level(model: &crate::types::Model) -> bool {
     // flash aliases and both hosted Gemma 4 naming forms (gemma-4-* /
     // gemma4-*). Expressed as an exact string scan (no regex on this path).
     if gemini_3_level_pattern_matches(&id)
-        || id.match_indices("gemini-").any(|(index, _)| {
-            let mut digits = id[index + "gemini-".len()..].chars();
-            match digits.next() {
-                Some('4'..='9') => true,
-                Some('1'..='9') => digits.next().is_some_and(|digit| digit.is_ascii_digit()),
-                _ => false,
-            }
-        })
+        || get_gemini_major_version(&id).is_some_and(|major| major >= 4)
     {
         return true;
     }
@@ -153,10 +149,104 @@ pub fn to_google_thinking_level(level: crate::types::ThinkingLevel) -> GoogleThi
         ThinkingLevel::Minimal => GoogleThinkingLevel::Minimal,
         ThinkingLevel::Low => GoogleThinkingLevel::Low,
         ThinkingLevel::Medium => GoogleThinkingLevel::Medium,
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => {
-            GoogleThinkingLevel::High
+        ThinkingLevel::Xhigh => GoogleThinkingLevel::Xhigh,
+        ThinkingLevel::High | ThinkingLevel::Max => GoogleThinkingLevel::High,
+    }
+}
+
+/// `getGoogleBudget`: token budget for Gemini models that use `thinkingBudget`.
+/// Custom budgets win per level, then the per-model-family defaults; `-1`
+/// means dynamic. Budgets stop at high, so `xhigh` uses the high budget
+/// (v1.6.1: both Google APIs share one table, including 2.5 Flash-Lite).
+pub fn get_google_budget(
+    model: &crate::types::Model,
+    resolved_level: crate::types::ThinkingLevel,
+    custom_budgets: Option<&crate::types::ThinkingBudgets>,
+) -> i64 {
+    use crate::types::ThinkingLevel;
+    let level = match resolved_level {
+        ThinkingLevel::Xhigh => ThinkingLevel::High,
+        other => other,
+    };
+    if let Some(budgets) = custom_budgets {
+        let custom = match level {
+            ThinkingLevel::Minimal => budgets.minimal,
+            ThinkingLevel::Low => budgets.low,
+            ThinkingLevel::Medium => budgets.medium,
+            ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
+        };
+        if let Some(custom) = custom {
+            return i64::from(custom);
         }
     }
+
+    let (minimal, low, medium, high) = if model.id.contains("2.5-pro") {
+        (128, 2048, 8192, 32768)
+    } else if model.id.contains("2.5-flash-lite") {
+        (512, 2048, 8192, 24576)
+    } else if model.id.contains("2.5-flash") {
+        (128, 2048, 8192, 24576)
+    } else {
+        return -1;
+    };
+    match level {
+        ThinkingLevel::Minimal => minimal,
+        ThinkingLevel::Low => low,
+        ThinkingLevel::Medium => medium,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => high,
+    }
+}
+
+/// `formatGooglePromptBlockError`: format prompt-block metadata returned
+/// instead of response candidates (v1.6.1, #12330).
+pub fn format_google_prompt_block_error(
+    provider_name: &str,
+    feedback: &serde_json::Value,
+) -> String {
+    let block_reason = feedback
+        .get("blockReason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown reason");
+    let mut details = vec![format!("{provider_name} prompt blocked: {block_reason}")];
+    if let Some(message) = feedback
+        .get("blockReasonMessage")
+        .and_then(serde_json::Value::as_str)
+        && !message.is_empty()
+    {
+        details.push(message.to_owned());
+    }
+    let ratings: Vec<String> = feedback
+        .get("safetyRatings")
+        .and_then(serde_json::Value::as_array)
+        .map(|ratings| {
+            ratings
+                .iter()
+                .filter_map(|rating| {
+                    let category = rating.get("category").and_then(serde_json::Value::as_str)?;
+                    Some(
+                        match rating
+                            .get("probability")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some(probability) if !probability.is_empty() => {
+                                format!("{category} ({probability})")
+                            }
+                            _ => category.to_owned(),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !ratings.is_empty() {
+        let label = if ratings.len() == 1 {
+            "Safety rating"
+        } else {
+            "Safety ratings"
+        };
+        details.push(format!("{label}: {}", ratings.join(", ")));
+    }
+    details.join(". ")
 }
 
 /// `getDisabledGoogleThinkingConfig` (#9455): disabling thinking uses the
@@ -246,20 +336,26 @@ pub fn requires_tool_call_id(model_id: &str) -> bool {
         || gemini_major_version.is_some_and(|major| major >= 3)
 }
 
-/// `getGeminiMajorVersion` (`/^gemini(?:-live)?-(\d+)/` on the lowercase id).
+/// `getGeminiMajorVersion` (`/gemini(?:-live)?-(\d+)/` on the lowercase id).
+/// Unanchored like `usesGoogleThinkingLevel`: some hosts prefix the ID, e.g.
+/// `randomprefix-gemini-4-argon` (v1.6.1, #12321).
 fn get_gemini_major_version(model_id: &str) -> Option<u32> {
     let id = model_id.to_lowercase();
-    // Order matters: "gemini-live-" must be tried before "gemini-",
-    // otherwise "gemini-live-3-001" is stripped to "live-3-001" and the
-    // version parse fails (upstream regex `/^gemini(?:-live)?-(\d+)/`).
-    let rest = id
-        .strip_prefix("gemini-live-")
-        .or_else(|| id.strip_prefix("gemini-"))?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    let mut from = 0;
+    while let Some(offset) = id[from..].find("gemini-") {
+        let start = from + offset + "gemini-".len();
+        let rest = if let Some(live) = id[start..].strip_prefix("live-") {
+            live
+        } else {
+            &id[start..]
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return digits.parse().ok();
+        }
+        from = start;
     }
-    digits.parse().ok()
+    None
 }
 
 /// `supportsMultimodalFunctionResponse`: Gemini 3+ (and any non-Gemini model)
@@ -670,9 +766,15 @@ pub fn convert_tools(
 }
 
 /// `supportsGoogleStrictToolSampling`: Gemini 3+ enforces required function
-/// parameters in validated tool-calling modes.
-pub fn supports_google_strict_tool_sampling(model_id: &str) -> bool {
-    get_gemini_major_version(model_id).is_some_and(|major| major >= 3)
+/// parameters in validated tool-calling modes. `compat.supportsStrictMode`
+/// overrides the model-ID detection, e.g. for Gemini models served under IDs
+/// without the version (v1.6.1, #12321).
+pub fn supports_google_strict_tool_sampling(model: &crate::types::Model) -> bool {
+    model
+        .compat
+        .as_ref()
+        .and_then(|compat| compat.supports_strict_mode)
+        .unwrap_or_else(|| get_gemini_major_version(&model.id).is_some_and(|major| major >= 3))
 }
 
 /// `mapToolChoice`: tool choice string to Gemini `FunctionCallingConfigMode`.
@@ -717,6 +819,9 @@ pub fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
         "STOP" => Ok(StopReason::Stop),
         "MAX_TOKENS" => Ok(StopReason::Length),
+        // Per-request token limit reached before generation completed; pi
+        // does not resume with the continuation token (v1.6.0, #12103).
+        "CONTINUATION" => Ok(StopReason::Length),
         "BLOCKLIST"
         | "PROHIBITED_CONTENT"
         | "SPII"
@@ -731,18 +836,13 @@ pub fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         | "LANGUAGE"
         | "MALFORMED_FUNCTION_CALL"
         | "UNEXPECTED_TOOL_CALL"
-        | "NO_IMAGE" => Ok(StopReason::Error),
+        | "NO_IMAGE"
+        | "MISSING_THOUGHT_SIGNATURE"
+        | "MALFORMED_RESPONSE"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED"
+        | "MODEL_ARMOR" => Ok(StopReason::Error),
         other => Err(format!("Unhandled stop reason: {other}")),
-    }
-}
-
-/// `mapStopReasonString`: string finish reason to our `StopReason` (for raw
-/// API responses).
-pub fn map_stop_reason_string(reason: &str) -> StopReason {
-    match reason {
-        "STOP" => StopReason::Stop,
-        "MAX_TOKENS" => StopReason::Length,
-        _ => StopReason::Error,
     }
 }
 
@@ -759,6 +859,7 @@ pub fn map_stop_reason_string(reason: &str) -> StopReason {
 /// `StreamOptions::max_retries`; the default (unset) performs no retries.
 pub async fn retry_google_request<T, F, Fut>(
     request: F,
+    model: &crate::types::Model,
     options: &StreamOptions,
 ) -> Result<T, RetryError>
 where
@@ -770,6 +871,12 @@ where
         ProviderRetryOptions {
             max_retries: options.max_retries,
             max_retry_delay_ms: options.max_retry_delay_ms,
+            // v1.6.1 (#12376): failed attempts reach `onResponse` with their
+            // status and no headers.
+            on_error_response: crate::utils::on_error_response::stream_error_callback(
+                options.on_response.as_ref(),
+                model,
+            ),
             ..Default::default()
         },
         options.signal.as_ref(),
@@ -827,10 +934,15 @@ mod tests {
             resolve_google_thinking_level(&plain, M::Medium),
             Ok(T::Medium)
         );
-        // xhigh/max without a mapping are now errors (was: latent clamp).
+        // v1.6.1 (#12184): xhigh resolves to XHIGH; max stays an error
+        // (was: both were latent clamps).
         assert_eq!(
             resolve_google_thinking_level(&plain, M::Xhigh),
-            Err("Unsupported Google thinking level mapping for google/gemini-3-pro: xhigh -> undefined".to_owned())
+            Ok(T::Xhigh)
+        );
+        assert_eq!(
+            resolve_google_thinking_level(&plain, M::Max),
+            Err("Unsupported Google thinking level mapping for google/gemini-3-pro: max -> undefined".to_owned())
         );
 
         // Mapped entries win and are lowercased.
@@ -1030,10 +1142,11 @@ mod tests {
             GoogleThinkingLevel::Medium
         );
         assert_eq!(to_google_thinking_level(T::High), GoogleThinkingLevel::High);
-        // xhigh/max fall to high (ResolvedGoogleThinkingLevel excludes them).
+        // v1.6.1 (#12184): xhigh maps to XHIGH; max is not a resolved level
+        // and falls back to high.
         assert_eq!(
             to_google_thinking_level(T::Xhigh),
-            GoogleThinkingLevel::High
+            GoogleThinkingLevel::Xhigh
         );
         assert_eq!(to_google_thinking_level(T::Max), GoogleThinkingLevel::High);
     }

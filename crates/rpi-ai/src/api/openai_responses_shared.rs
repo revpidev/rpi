@@ -169,6 +169,18 @@ pub struct ConvertResponsesMessagesOptions<'a> {
     /// Effort carried by in-place configuration updates rather than a changed
     /// request-level reasoning effort, preserving the prompt-cache prefix.
     pub configuration_update_effort: Option<&'a str>,
+    /// `effortBaseline: "initial"` (v1.7.0, #12361): the first update in the
+    /// transcript becomes the request-level effort instead of an in-place
+    /// item, so a Codex turn starts at the selected effort.
+    pub effort_baseline_initial: bool,
+}
+
+/// `convertResponsesMessages` result: the input items plus the effort the
+/// request should start at when `effort_baseline_initial` is set.
+#[derive(Debug, Clone, Default)]
+pub struct ConvertedResponsesMessages {
+    pub messages: Vec<Value>,
+    pub request_effort_baseline: Option<String>,
 }
 
 impl Default for ConvertResponsesMessagesOptions<'_> {
@@ -181,6 +193,7 @@ impl Default for ConvertResponsesMessagesOptions<'_> {
             supports_tool_search: false,
             tool_options: ConvertResponsesToolsOptions::default(),
             configuration_update_effort: None,
+            effort_baseline_initial: false,
         }
     }
 }
@@ -235,7 +248,7 @@ pub fn convert_responses_messages(
     context: &TranscriptContext,
     allowed_tool_call_providers: &HashSet<&str>,
     options: &ConvertResponsesMessagesOptions,
-) -> Result<Vec<Value>, String> {
+) -> Result<ConvertedResponsesMessages, String> {
     let normalized_context = crate::utils::transcript::resolve_transcript(
         context,
         options.supports_mid_convo_system_messages,
@@ -378,6 +391,27 @@ pub fn convert_responses_messages(
             "tools": convert_responses_tools(&tools, &tool_options)?,
         }));
         Ok(())
+    };
+
+    // `effortBaseline: "initial"`: the first effort becomes the request-level
+    // baseline; later changes emit configuration_update items (v1.7.0).
+    let mut request_effort_baseline: Option<String> = None;
+    let mut previous_effort: Option<String> = None;
+    let mut push_configuration_update = |messages: &mut Vec<Value>, effort: &str| {
+        if options.effort_baseline_initial {
+            if previous_effort.as_deref() == Some(effort) {
+                return;
+            }
+            previous_effort = Some(effort.to_owned());
+            if request_effort_baseline.is_none() {
+                request_effort_baseline = Some(effort.to_owned());
+                return;
+            }
+        }
+        messages.push(json!({
+            "type": "configuration_update",
+            "reasoning": {"effort": effort},
+        }));
     };
 
     let mut msg_index = 0usize;
@@ -603,10 +637,7 @@ pub fn convert_responses_messages(
                     && is_same_model
                     && let Some(previous_effort) = assistant.provider_thinking_level.as_deref()
                 {
-                    messages.push(json!({
-                        "type": "configuration_update",
-                        "reasoning": {"effort": previous_effort},
-                    }));
+                    push_configuration_update(&mut messages, previous_effort);
                 }
                 messages.extend(output);
             }
@@ -640,12 +671,12 @@ pub fn convert_responses_messages(
     }
 
     if let Some(effort) = options.configuration_update_effort {
-        messages.push(json!({
-            "type": "configuration_update",
-            "reasoning": {"effort": effort},
-        }));
+        push_configuration_update(&mut messages, effort);
     }
-    Ok(messages)
+    Ok(ConvertedResponsesMessages {
+        messages,
+        request_effort_baseline,
+    })
 }
 
 // =============================================================================
@@ -846,6 +877,49 @@ pub struct ResponsesStreamProcessor<'a> {
     slots: HashMap<usize, Slot>,
     scratch: HashMap<usize, ToolScratch>,
     reasoning_blocks_by_id: HashMap<String, usize>,
+}
+
+/// `appendReasoningRemovals` (v1.6.0): record the replayed reasoning items
+/// the API withheld from the model, with the reason for each. `turn_boundary`
+/// removals are left out: models that use only current-turn reasoning report
+/// every earlier turn's reasoning on every request, and storing that would
+/// grow the session quadratically.
+fn append_reasoning_removals(output: &mut AssistantMessage, transformations: Option<&Value>) {
+    let Some(transformations) = transformations.and_then(Value::as_array) else {
+        return;
+    };
+    let removals: Vec<Value> = transformations
+        .iter()
+        .filter(|transformation| {
+            transformation.get("type").and_then(Value::as_str) == Some("reasoning")
+                && transformation.get("action").and_then(Value::as_str) == Some("removed")
+                && transformation.get("reason").and_then(Value::as_str) != Some("turn_boundary")
+        })
+        .map(|transformation| {
+            let mut item = serde_json::Map::new();
+            for key in ["type", "id", "action", "reason"] {
+                if let Some(value) = transformation.get(key)
+                    && !value.is_null()
+                {
+                    item.insert(key.to_owned(), value.clone());
+                }
+            }
+            Value::Object(item)
+        })
+        .collect();
+    if removals.is_empty() {
+        return;
+    }
+    let mut details = serde_json::Map::new();
+    details.insert("transformations".to_owned(), Value::Array(removals));
+    output.diagnostics.get_or_insert_with(Vec::new).push(
+        crate::types::AssistantMessageDiagnostic {
+            kind: "openai_input_transformations".to_owned(),
+            timestamp: crate::images::images_models::now_ms(),
+            error: None,
+            details: Some(details),
+        },
+    );
 }
 
 impl<'a> ResponsesStreamProcessor<'a> {
@@ -1114,6 +1188,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
         if let Some(response_output) = response.get("output").and_then(Value::as_array) {
             self.backfill_reasoning_signatures(output, response_output)?;
         }
+        append_reasoning_removals(output, response.get("input_transformations"));
         if let Some(id) = response.get("id").and_then(Value::as_str) {
             output.response_id = Some(id.to_owned());
         }
@@ -1138,6 +1213,8 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 ),
                 total_tokens: json_u64(&usage["total_tokens"]).unwrap_or(0),
                 cost: Default::default(),
+
+                image_output: None,
             };
         }
         calculate_cost(self.model, &mut output.usage);
@@ -1704,6 +1781,7 @@ mod tests {
     ) -> Vec<Value> {
         convert_responses_messages(model, ctx, &HashSet::from(["openai"]), options)
             .expect("convert")
+            .messages
     }
 
     fn default_options() -> ConvertResponsesMessagesOptions<'static> {

@@ -702,6 +702,16 @@ pub fn convert_messages(
                             }));
                         }
                         AssistantContent::Thinking(thinking) => {
+                            // v1.7.0 (#12462): some models (Kimi K3) fail on
+                            // Converse when earlier reasoning is sent back.
+                            if model
+                                .compat
+                                .as_ref()
+                                .and_then(|compat| compat.supports_reasoning_replay)
+                                == Some(false)
+                            {
+                                continue;
+                            }
                             // Encrypted reasoning is opaque: replay the stored
                             // payload as the `redactedContent` member instead of
                             // lowering it to reasoning text (`d57e531f5` /
@@ -949,29 +959,47 @@ pub fn build_additional_model_request_fields(
     model: &Model,
     options: &BedrockOptions,
 ) -> Option<Value> {
-    let reasoning = options.reasoning?;
     if !model.reasoning {
         return None;
     }
 
+    let candidates = get_model_match_candidates(&model.id, &model.name);
+    let is_openai_gpt = candidates.iter().any(|s| s.contains("gpt-"));
+
+    if !is_anthropic_claude_model(model) && !is_openai_gpt {
+        // Other families (Kimi K3, GLM 5.3) take a flat `reasoning_effort`.
+        // Converse forwards it without validating it, so send only values the
+        // model's thinkingLevelMap lists. Off is sent too: without a value,
+        // models such as Kimi K3.1 reason at max. Nova and Grok also land here
+        // but have no thinkingLevelMap in the catalog, so they send nothing.
+        let level = options
+            .reasoning
+            .map(ThinkingLevel::to_model_level)
+            .unwrap_or(crate::types::ModelThinkingLevel::Off);
+        let effort = model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&level))
+            .and_then(|value| value.clone());
+        return effort.map(|effort| json!({"reasoning_effort": effort}));
+    }
+
+    let reasoning = options.reasoning?;
+
     if !is_anthropic_claude_model(model) {
-        let candidates = get_model_match_candidates(&model.id, &model.name);
         if candidates.iter().any(|s| s.contains("gpt-oss")) {
             return Some(json!({
                 "reasoning_effort": table_effort(&OPENAI_GPT_OSS_EFFORT, reasoning),
             }));
         }
-        if candidates.iter().any(|s| s.contains("gpt-")) {
-            let mapped = model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(&reasoning.to_model_level()))
-                .and_then(|value| value.clone());
-            let effort =
-                mapped.unwrap_or_else(|| table_effort(&OPENAI_GPT_EFFORT, reasoning).to_owned());
-            return Some(json!({"reasoning": {"effort": effort}}));
-        }
-        return None;
+        let mapped = model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&reasoning.to_model_level()))
+            .and_then(|value| value.clone());
+        let effort =
+            mapped.unwrap_or_else(|| table_effort(&OPENAI_GPT_EFFORT, reasoning).to_owned());
+        return Some(json!({"reasoning": {"effort": effort}}));
     }
 
     let is_gov_cloud = is_gov_cloud_bedrock_target(model, options);
@@ -2092,6 +2120,11 @@ async fn run(
                 // to the same 2 when the caller leaves it unset (D-026).
                 max_retries: Some(options.stream.max_retries.unwrap_or(2)),
                 max_retry_delay_ms: options.stream.max_retry_delay_ms,
+                // v1.6.1 (#12376): failed attempts reach `onResponse` too.
+                on_error_response: crate::utils::on_error_response::stream_error_callback(
+                    options.stream.on_response.as_ref(),
+                    model,
+                ),
                 ..Default::default()
             },
             options.stream.signal.as_ref(),

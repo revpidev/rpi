@@ -33,22 +33,25 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 
+use crate::api::pi_decision::pi_decision_api;
+use crate::api::pi_image::pi_image_v6_api;
 use crate::api::rpi_messages::RpiMessages;
 use crate::auth::oauth::radius::RadiusOAuth;
 use crate::auth::{Credential, ModelsError, ProviderAuth, env_api_key_auth};
 use crate::models::{
     CreateProviderOptions, InflightRefresh, ModelsPublication, Provider, ProviderApi,
-    RefreshModelsContext, SharedAllModelProjection, create_provider, now_millis,
-    project_dynamic_all_models,
+    RefreshModelsContext, create_provider, now_millis,
 };
 use crate::models_store::ModelsStoreEntry;
 use crate::types::{
-    AnyModel, Model, ProviderHeaders, SimpleStreamOptions, StreamOptions, TranscriptContext,
+    AnyModel, AssistantImages, ClassifierContext, ClassifierModel, ClassifierOptions,
+    ClassifierResult, ImageModel, ImagesContext, ImagesOptions, Model, ProviderHeaders,
+    SimpleStreamOptions, StreamOptions, TranscriptContext,
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 
 use super::radius_config::{
-    DEFAULT_RADIUS_GATEWAY, get_radius_models, get_radius_models_from_config,
+    DEFAULT_RADIUS_GATEWAY, get_radius_all_models_from_config, get_radius_models,
     load_radius_gateway_config, normalize_radius_gateway_url,
 };
 
@@ -77,15 +80,14 @@ pub fn radius_provider_with(options: RadiusProviderOptions) -> Arc<RadiusProvide
     // empty. The baseline models keep the catalog's `radius` provider id
     // upstream via `flattenModelCatalog("radius", …)`; our vendored data
     // already carries `provider: "radius"` and `baseUrl: …/v1`.
-    let baseline: Arc<[Model]> = if gateway == normalize_radius_gateway_url(DEFAULT_RADIUS_GATEWAY)
-    {
-        crate::generated::get_builtin_all_models_shared("radius")
-            .iter()
-            .filter_map(|model| model.as_chat().cloned())
-            .collect()
-    } else {
-        Arc::from(Vec::new())
-    };
+    // v1.7.0: the baseline now also carries the static classifier and image
+    // models (pi-decision / pi-image).
+    let baseline: Arc<[AnyModel]> =
+        if gateway == normalize_radius_gateway_url(DEFAULT_RADIUS_GATEWAY) {
+            crate::generated::get_builtin_all_models_shared("radius")
+        } else {
+            Arc::from(Vec::new())
+        };
     let inner = create_provider(CreateProviderOptions {
         id: id.clone(),
         name: Some(name.clone()),
@@ -115,7 +117,6 @@ pub fn radius_provider_with(options: RadiusProviderOptions) -> Arc<RadiusProvide
         // The `dynamicModels` closure cell (radius.ts:25): undefined until a
         // stored, legacy, or fetched catalog exists.
         dynamic_models: Arc::new(Mutex::new(None)),
-        dynamic_all_models: Mutex::new(None),
         id,
         inflight: InflightRefresh::new(),
     })
@@ -131,11 +132,10 @@ pub struct RadiusProvider {
     id: String,
     /// `baselineModels` — read-only after construction (the static public
     /// catalog; empty for custom gateways).
-    baseline: Arc<[Model]>,
+    baseline: Arc<[AnyModel]>,
     /// `dynamicModels` — written by `refresh_models` (stored restore, legacy
     /// import, gateway fetch); `None` until any catalog exists.
-    dynamic_models: Arc<Mutex<Option<Arc<[Model]>>>>,
-    dynamic_all_models: Mutex<Option<SharedAllModelProjection>>,
+    dynamic_models: Arc<Mutex<Option<Arc<[AnyModel]>>>>,
     inflight: InflightRefresh,
 }
 
@@ -178,11 +178,11 @@ impl Provider for RadiusProvider {
         // for this account replaces the shipped baseline once known, so
         // organization-disabled models do not reappear. The baseline only
         // covers the time before any catalog exists.
-        self.dynamic_models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&self.baseline))
+        self.get_all_models_shared()
+            .iter()
+            .filter_map(AnyModel::as_chat)
+            .cloned()
+            .collect()
     }
 
     fn get_all_models(&self) -> Vec<AnyModel> {
@@ -190,8 +190,49 @@ impl Provider for RadiusProvider {
     }
 
     fn get_all_models_shared(&self) -> Arc<[AnyModel]> {
-        let models = self.get_models_shared();
-        project_dynamic_all_models(&self.dynamic_all_models, &models)
+        self.dynamic_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.baseline))
+    }
+
+    fn classify(
+        &self,
+        model: &ClassifierModel,
+        context: &ClassifierContext,
+        options: Option<&ClassifierOptions>,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ClassifierResult> + Send + 'static>>,
+    > {
+        // v1.7.0: the Radius gateway serves pi-decision classifiers.
+        let classifier = pi_decision_api();
+        let model = model.clone();
+        let context = context.clone();
+        let options = options.cloned();
+        Some(Box::pin(async move {
+            classifier
+                .classify(&model, &context, options.as_ref())
+                .await
+        }))
+    }
+
+    fn generate_images(
+        &self,
+        model: &ImageModel,
+        context: &ImagesContext,
+        options: Option<&ImagesOptions>,
+    ) -> Option<futures::future::BoxFuture<'static, AssistantImages>> {
+        // v1.7.0: the Radius gateway serves pi-image models.
+        let images = pi_image_v6_api();
+        let model = model.clone();
+        let context = context.clone();
+        let options = options.cloned();
+        Some(Box::pin(async move {
+            images
+                .generate_images(&model, &context, options.as_ref())
+                .await
+        }))
     }
 
     fn filter_models(&self, models: Vec<Model>, credential: Option<&Credential>) -> Vec<Model> {
@@ -222,8 +263,7 @@ impl Provider for RadiusProvider {
                         stored
                             .models
                             .iter()
-                            .filter_map(AnyModel::as_chat)
-                            .filter(|model| model.provider == id)
+                            .filter(|model| model.provider() == id)
                             .cloned()
                             .collect::<Vec<_>>()
                     });
@@ -256,17 +296,15 @@ impl Provider for RadiusProvider {
                     {
                         let legacy = get_radius_models(&id, Some(oauth));
                         if !legacy.is_empty() {
-                            let legacy_clone = legacy.clone();
+                            let legacy_all: Vec<AnyModel> =
+                                legacy.iter().cloned().map(AnyModel::Chat).collect();
+                            let legacy_clone = legacy_all.clone();
                             let models_for_update = models.clone();
                             let applied = context
                                 .publish
                                 .publish(ModelsPublication {
                                     persist: Some(Some(ModelsStoreEntry {
-                                        models: legacy
-                                            .iter()
-                                            .cloned()
-                                            .map(AnyModel::Chat)
-                                            .collect(),
+                                        models: legacy_all,
                                         last_modified: None,
                                         checked_at: Some(now_millis()),
                                         etag: None,
@@ -306,14 +344,14 @@ impl Provider for RadiusProvider {
                     if context.signal.is_cancelled() {
                         return Ok(());
                     }
-                    let refreshed = get_radius_models_from_config(&id, &config);
+                    let refreshed = get_radius_all_models_from_config(&id, &config);
                     let refreshed_clone = refreshed.clone();
                     let models_clone = models.clone();
                     context
                         .publish
                         .publish(ModelsPublication {
                             persist: Some(Some(ModelsStoreEntry {
-                                models: refreshed.iter().cloned().map(AnyModel::Chat).collect(),
+                                models: refreshed.clone(),
                                 last_modified: None,
                                 checked_at: Some(now_millis()),
                                 etag: None,
@@ -576,7 +614,16 @@ mod tests {
         let second = provider.get_all_models_shared();
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!first.is_empty());
-        assert!(first.iter().all(|model| model.as_chat().is_some()));
+        // v1.7.0: the static catalog also carries pi-decision classifiers and
+        // pi-image models; `get_models` stays chat-only.
+        assert!(first.iter().any(|model| model.as_chat().is_some()));
+        assert!(first.iter().any(|model| model.as_chat().is_none()));
+        assert!(
+            provider
+                .get_models()
+                .iter()
+                .all(|model| first.iter().any(|any| any.as_chat() == Some(model)))
+        );
     }
 
     /// baseline, so the stored catalog replaces it.

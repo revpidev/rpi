@@ -146,6 +146,10 @@ fn combine_usage(first: &Usage, second: &Usage) -> Usage {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         },
+        image_output: match (first.image_output, second.image_output) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        },
         total_tokens: first.total_tokens + second.total_tokens,
         cost: rpi_ai::types::UsageCost {
             input: first.cost.input + second.cost.input,

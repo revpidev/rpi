@@ -73,10 +73,11 @@ use tokio_util::sync::CancellationToken;
 use crate::api::google_adc::{AdcEndpoints, resolve_access_token};
 use crate::api::google_generative_ai::{GoogleThinking, GoogleToolChoice};
 use crate::api::google_shared::{
-    convert_messages, convert_tools, get_disabled_google_thinking_config, is_thinking_part,
-    map_stop_reason, resolve_google_function_calling_mode, resolve_google_thinking_level,
-    retain_thought_signature, retry_google_request, supports_google_strict_tool_sampling,
-    to_google_thinking_level, uses_google_thinking_level,
+    convert_messages, convert_tools, format_google_prompt_block_error,
+    get_disabled_google_thinking_config, get_google_budget, is_thinking_part, map_stop_reason,
+    resolve_google_function_calling_mode, resolve_google_thinking_level, retain_thought_signature,
+    retry_google_request, supports_google_strict_tool_sampling, to_google_thinking_level,
+    uses_google_thinking_level,
 };
 use crate::api::simple_options::build_base_options;
 use crate::api::sse::{ServerSentEvent, SseDecoder};
@@ -85,7 +86,7 @@ use crate::models::{ProviderStreams, clamp_thinking_level};
 use crate::types::{
     AssistantContent, AssistantMessage, DoneReason, ErrorReason, Model, ProviderEnv,
     ProviderResponse, SharedAssistantMessage, SimpleStreamOptions, StopReason, StreamEvent,
-    StreamOptions, ThinkingBudgets, ThinkingLevel, Tool, ToolCall, TranscriptContext, Usage,
+    StreamOptions, Tool, ToolCall, TranscriptContext, Usage,
 };
 use crate::utils::cost::calculate_cost;
 use crate::utils::event_stream::AssistantMessageEventStream;
@@ -218,41 +219,6 @@ pub fn base_url_includes_api_version(base_url: &str) -> bool {
 // budget table remains adapter-local)
 // ---------------------------------------------------------------------------
 
-/// `getGoogleBudget` (vertex): `options.thinkingBudgets` wins per level;
-/// otherwise the model-family table — unlike the Gemini API adapter there is
-/// no `2.5-flash-lite` row upstream; -1 (dynamic) for everything else.
-fn get_google_budget(
-    model: &Model,
-    effort: ThinkingLevel,
-    custom_budgets: Option<&ThinkingBudgets>,
-) -> i64 {
-    if let Some(budgets) = custom_budgets {
-        let custom = match effort {
-            ThinkingLevel::Minimal => budgets.minimal,
-            ThinkingLevel::Low => budgets.low,
-            ThinkingLevel::Medium => budgets.medium,
-            ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => budgets.high,
-        };
-        if let Some(custom) = custom {
-            return i64::from(custom);
-        }
-    }
-
-    let (minimal, low, medium, high) = if model.id.contains("2.5-pro") {
-        (128, 2048, 8192, 32768)
-    } else if model.id.contains("2.5-flash") {
-        (128, 2048, 8192, 24576)
-    } else {
-        return -1;
-    };
-    match effort {
-        ThinkingLevel::Minimal => minimal,
-        ThinkingLevel::Low => low,
-        ThinkingLevel::Medium => medium,
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => high,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Request construction
 // ---------------------------------------------------------------------------
@@ -292,17 +258,15 @@ fn build_params(
     let current_tools = crate::utils::transcript::get_current_tools(&context.messages);
     let tools: &[Tool] = &current_tools;
     if !tools.is_empty() {
-        if let Some(converted) = convert_tools(
-            tools,
-            false,
-            supports_google_strict_tool_sampling(&model.id),
-        )? {
+        if let Some(converted) =
+            convert_tools(tools, false, supports_google_strict_tool_sampling(model))?
+        {
             config.insert("tools".to_owned(), converted);
         }
         let function_calling_mode = resolve_google_function_calling_mode(
             tools,
             options.tool_choice.map(GoogleToolChoice::as_str),
-            supports_google_strict_tool_sampling(&model.id),
+            supports_google_strict_tool_sampling(model),
         )?;
         if let Some(mode) = function_calling_mode {
             config.insert(
@@ -588,6 +552,10 @@ struct StreamProcessor<'a> {
     output: &'a SharedAssistantMessage,
     model: &'a Model,
     current_block: Option<CurrentBlock>,
+    /// Chunks received so far, used for the incomplete-stream error text.
+    received_chunk_count: u64,
+    /// First prompt-block reason returned instead of candidates.
+    prompt_block_error: Option<String>,
 }
 
 impl<'a> StreamProcessor<'a> {
@@ -596,6 +564,8 @@ impl<'a> StreamProcessor<'a> {
             output,
             model,
             current_block: None,
+            received_chunk_count: 0,
+            prompt_block_error: None,
         }
     }
 
@@ -781,6 +751,17 @@ impl<'a> StreamProcessor<'a> {
         chunk: &Value,
         events: &AssistantMessageEventStream,
     ) -> Result<(), String> {
+        self.received_chunk_count += 1;
+        if let Some(feedback) = chunk.get("promptFeedback")
+            && feedback
+                .get("blockReason")
+                .and_then(Value::as_str)
+                .is_some()
+            && self.prompt_block_error.is_none()
+        {
+            self.prompt_block_error =
+                Some(format_google_prompt_block_error("Google Vertex", feedback));
+        }
         let partial = self.output.clone();
         partial.with_mut(|output| {
             // GenerateContentResponse.responseId is output-only; keep the first
@@ -1062,6 +1043,7 @@ async fn run(
                 }
             }
         },
+        model,
         &options.stream,
     )
     .await
@@ -1123,12 +1105,20 @@ fn finish_processor(
     if signal.is_some_and(|signal| signal.is_cancelled()) {
         return Err("Request was aborted".to_owned());
     }
+    let prompt_block_error = processor.prompt_block_error.clone();
+    let received_chunk_count = processor.received_chunk_count;
     processor.output.with(|output| match output.stop_reason {
         // `Deferred` shares the `Pending` arm: no rpi provider produces it
         // (lifecycle is [DEFER], R2.2.1), so it is unreachable here and
         // treated as "stream ended without a usable finish reason".
         StopReason::Pending | StopReason::Deferred => {
-            Err("Google Vertex stream ended without a finish reason".to_owned())
+            if let Some(error) = prompt_block_error {
+                return Err(error);
+            }
+            let label = if received_chunk_count == 1 { "chunk" } else { "chunks" };
+            Err(format!(
+                "Google Vertex stream ended without a finish reason after receiving {received_chunk_count} {label}"
+            ))
         }
         // 23cb385b6 + 5a2539a7b: the raw provider reason becomes the error
         // text when one was seen.

@@ -1616,6 +1616,7 @@ fn apply_model_override(mut model: Model, override_: &ModelsJsonModelOverride) -
                 cache_write: cost.cache_write.unwrap_or(model.cost.rates.cache_write),
             },
             tiers: cost.tiers.clone().or_else(|| model.cost.tiers.take()),
+            image_output: cost.image_output.or(model.cost.image_output),
         };
     }
     // `promptCache: override.promptCache ? {...model.promptCache,
@@ -6244,6 +6245,8 @@ mod tests {
                     cache_write: 0.0,
                 },
                 tiers: None,
+
+                image_output: None,
             },
             prompt_cache: None,
             context_window: 1000,
@@ -6492,6 +6495,8 @@ mod tests {
                     cache_write: 0.0,
                 },
                 tiers: None,
+
+                image_output: None,
             },
             prompt_cache: None,
             context_window: 1000,

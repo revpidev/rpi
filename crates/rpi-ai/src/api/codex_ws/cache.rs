@@ -24,7 +24,10 @@ use crate::session_resources::register_session_resource_cleanup;
 /// `SESSION_WEBSOCKET_CACHE_TTL_MS` (idle TTL).
 pub const SESSION_WEBSOCKET_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 /// `SESSION_WEBSOCKET_MAX_AGE_MS` (hard connection age limit).
-pub const SESSION_WEBSOCKET_MAX_AGE_MS: u64 = 55 * 60 * 1000;
+// v1.7.0 (#12124): the server closes a socket after 60 minutes, even
+// mid-response, and the in-flight response is lost. New requests open a fresh
+// socket after 45 minutes, leaving 15 minutes for long responses.
+pub const SESSION_WEBSOCKET_MAX_AGE_MS: u64 = 45 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // TTL configuration (test seam)

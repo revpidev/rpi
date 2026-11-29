@@ -69,6 +69,27 @@ impl fmt::Display for JsonRpcId {
     }
 }
 
+/// `normalizeOwnRequestId` (jsonrpc.ts, v1.7.0 #12205): the client's request
+/// IDs and progress tokens are integers, but some servers echo them back as
+/// strings (`"1"` for `1`); map a canonical decimal string to its number so
+/// they match. Only strings without leading zeros qualify, like the upstream
+/// `/^(0|[1-9]\d*)$/`.
+pub fn normalize_own_request_id(id: &JsonRpcId) -> JsonRpcId {
+    let JsonRpcId::String(value) = id else {
+        return id.clone();
+    };
+    if value.is_empty() || (value.len() > 1 && value.starts_with('0')) {
+        return id.clone();
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return id.clone();
+    }
+    match value.parse::<u64>() {
+        Ok(number) => JsonRpcId::Number(serde_json::Number::from(number)),
+        Err(_) => id.clone(),
+    }
+}
+
 /// `isJsonRpcId` (jsonrpc.ts:69): strings, and finite numbers.
 pub fn is_json_rpc_id(value: &Value) -> bool {
     match value {
@@ -367,6 +388,24 @@ mod tests {
 
     /// Round-2: server-echoed ids in id-keyed maps resolve numerically
     /// (exact first, then a scan), matching upstream JS `Map`.
+    #[test]
+    fn normalize_own_request_id_maps_canonical_decimal_strings() {
+        let string = |value: &str| JsonRpcId::String(value.to_owned());
+        let number = |value: u64| JsonRpcId::Number(serde_json::Number::from(value));
+        assert_eq!(normalize_own_request_id(&string("1")), number(1));
+        assert_eq!(normalize_own_request_id(&string("0")), number(0));
+        assert_eq!(normalize_own_request_id(&string("42")), number(42));
+        // Non-canonical or non-decimal strings stay strings.
+        for value in ["01", "-1", "1.0", "", "abc", "1e3"] {
+            assert_eq!(
+                normalize_own_request_id(&string(value)),
+                string(value),
+                "{value}"
+            );
+        }
+        assert_eq!(normalize_own_request_id(&number(7)), number(7));
+    }
+
     #[test]
     fn matching_key_resolves_numeric_spellings() {
         let one: JsonRpcId = serde_json::from_value(json!(1)).expect("id");
