@@ -321,7 +321,11 @@ def judge_only(args: argparse.Namespace, suite_path: Path | None = None) -> int:
         if args.output_dir is not None:
             output_path = args.output_dir / "judgment.json"
             output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        # Strict JSON: NaN/inf are normalized to null by judge.json_safe and
+        # json.dumps refuses them outright (allow_nan=False).
+        output_path.write_text(
+            json.dumps(judge.json_safe(payload), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        )
         output.append(f"judgment: {output_path}")
     except (judge.JudgeError, KeyError, OSError, ValueError, json.JSONDecodeError) as error:
         print(f"judgment error: {error}", file=sys.stderr)

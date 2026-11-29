@@ -350,6 +350,24 @@ class Comparison(unittest.TestCase):
                 judge.compare_suites(baseline, candidate)
 
 
+class JsonSafetyAndLabels(unittest.TestCase):
+    def test_nan_and_inf_become_null_for_strict_json(self):
+        payload = {"a": float("nan"), "b": [float("inf"), 1.5], "c": {"d": float("-inf")}}
+        safe = judge.json_safe(payload)
+        self.assertIsNone(safe["a"])
+        self.assertIsNone(safe["b"][0])
+        self.assertEqual(safe["b"][1], 1.5)
+        self.assertIsNone(safe["c"]["d"])
+        json.dumps(safe, allow_nan=False)
+
+    def test_missing_and_reserved_labels_are_rendered(self):
+        self.assertEqual(judge.field_label("value"), "value")
+        self.assertIn(judge.MISSING, judge.field_label("missing"))
+        self.assertIn(judge.MISSING, judge.field_label("null"))
+        self.assertIn(judge.RESERVED, judge.field_label("missing", reserved=True))
+        self.assertEqual(judge.field_label("value", reserved=True), "value")
+
+
 class BundleGenerators(unittest.TestCase):
     def test_token_stream_geometry(self):
         pieces, info = generate_inputs.tps_code_deltas(240, "rust")

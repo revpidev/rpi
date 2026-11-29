@@ -36,6 +36,9 @@ PROBE_FIELDS = (
     "materialized_line_bytes",
 )
 RESERVED_FIELDS = ("sync_traversals", "sse_buffer_copies")
+# Rendered labels for a probe field that the running build does not report.
+# A `null` value (field defined, not yet instrumented) and an absent key are
+# both reported as missing, never scored as a measured zero.
 MISSING = "字段缺失（v0.1.9 基线 / 该任务未落地）"
 RESERVED = "预留（阈值由 V110-07/V110-08 定义）"
 
@@ -392,8 +395,22 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def field_status(status: str) -> str:
-    return "value" if status == "value" else MISSING
+def field_label(status: str, reserved: bool = False) -> str:
+    if status == "value":
+        return "value"
+    label = RESERVED if reserved else MISSING
+    return f"{status}：{label}"
+
+
+def json_safe(value: Any) -> Any:
+    """Replace NaN/inf floats with `null` so the judgment is strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -651,8 +668,13 @@ def render_judgment(judgment: dict[str, Any]) -> str:
     for row in judgment["rows"]:
         if not row["codeBlock"] and row["scenario"].startswith("text"):
             continue
-        fields = ", ".join(f"{field}={row['fields'][field]}" for field in PROBE_FIELDS)
-        reserved = ", ".join(f"{field}={row['reserved'][field]}" for field in RESERVED_FIELDS)
+        fields = ", ".join(
+            f"{field}={field_label(row['fields'][field])}" for field in PROBE_FIELDS
+        )
+        reserved = ", ".join(
+            f"{field}={field_label(row['reserved'][field], reserved=True)}"
+            for field in RESERVED_FIELDS
+        )
         lines.append(
             f"{row['scenario']}: append frames {row['appendFrames']}, non-append frames "
             f"{len(row['nonAppendFrames'])}, violations {len(row['violations'])}, "

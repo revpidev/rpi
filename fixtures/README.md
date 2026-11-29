@@ -63,8 +63,14 @@ Prerequisites (one-time; `node_modules/` and `dist/` are both in `.gitignore`, s
 
 ```bash
 cd external/pi
-git rev-parse HEAD   # must match the recording pin (b4afdddf44e059c67ccf5097e5317d913521b470
-                     # for the five generated/ scenarios and prompt-dsl; see the note at the top of this file)
+# HEAD must equal the pin you intend to record against. The committed goldens
+# (five generated/ scenarios and prompt-dsl) were recorded at
+# b4afdddf44e059c67ccf5097e5317d913521b470 (v1.5.2); since V110-00 the
+# submodule HEAD is fb0fe823 (v1.7.0, ADR-0051), so re-running an unchanged
+# scenario needs `git checkout b4afdddf44e059c67ccf5097e5317d913521b470` first.
+# Re-recording at v1.7.0 belongs to the porting task and is registered as a
+# G2/G14 expectation change (see UPSTREAM.md and the note at the top).
+git rev-parse HEAD
 npm ci --ignore-scripts
 # Hydrate ignored model data, then build all workspace dependencies in order.
 # The offline build does not rewrite the pinned generated TypeScript catalog.
