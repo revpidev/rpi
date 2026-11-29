@@ -254,6 +254,22 @@ pub fn request_stop_for_run(run_id: &str) {
     stop_matching_children(|entry| entry.1 == run_id);
 }
 
+/// V110-03 FR-D (R5.4.1–R5.4.3): the interrupt ladder. Same signal ladder as
+/// [`request_stop_for_run`] — one SIGTERM to the child's process group (the
+/// rpi child aborts its current turn cooperatively: `request_abort()` →
+/// `agent_settled{aborted:true}` → exit 143), then SIGKILL for survivors at
+/// the shared 3 s hard-settle deadline (upstream `interruptRunner()` →
+/// `abortChild()` + the 3000 ms `hardTimer` in execution.ts:1435-1455 @
+/// v0.90.0). Kept as its own entry point so the two actions can diverge
+/// (stop is terminal, interrupt pauses); the terminal classification is the
+/// caller's (`interrupt_requested` vs `stop_requested`), never the signal's.
+/// [VARIANT] The upstream channel is the in-process session abort; rpi's
+/// child is a separate `rpi --mode json -p` process, so the signal is the
+/// channel (ADR-0052 decision 8).
+pub fn interrupt_children_for_run(run_id: &str) {
+    stop_matching_children(|entry| entry.1 == run_id);
+}
+
 /// Stop the live children of several runs under one shared grace (the
 /// `session_shutdown` harvest path): total stall is one grace, not one per
 /// run, and it is skipped entirely when no run has a live child.
@@ -1643,9 +1659,17 @@ pub async fn run_foreground(input: &ForegroundRunInput) -> ForegroundRunResult {
             // the parent's next turn once this tool call returns.
             let detach_ctx = input.intercom_detach.clone().expect("ask gated on detach");
             send_supervisor_ask_message(&detach_ctx.calls, &ask);
+            // V110-03 FR-E (R5.4.4): the detached child is registered in
+            // ASYNC_RUNS so `status`/`stop`/`interrupt` can locate it. An
+            // unknown parent session registers as `None` (the local
+            // single-window default) rather than an empty id — an empty id
+            // would fail every later ownership check against a real session
+            // id and hide the run from `status`/`stop`.
+            let detach_session = (!detach_ctx.session_id.trim().is_empty())
+                .then_some(detach_ctx.session_id.as_str());
             let handle = crate::runner::background::register_detached_run(
                 &input.run_id,
-                Some(&detach_ctx.session_id),
+                detach_session,
                 &input.agent_name,
             );
             // Capacity: a best-effort slot so `maxActiveAsyncRunsPerSession`

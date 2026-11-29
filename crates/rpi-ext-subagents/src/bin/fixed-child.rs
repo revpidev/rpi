@@ -7,14 +7,41 @@
 
 use std::io::Write;
 
+/// TE51 P0-3 session emulation: `fixed-session.jsonl` under the child's
+/// `--session-dir` (the real child's host assigns the filename).
+fn write_session_file() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--session-dir")
+        && let Some(dir) = args.get(index + 1)
+    {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(
+            std::path::Path::new(dir).join("fixed-session.jsonl"),
+            "{\"type\":\"session\",\"version\":3,\"id\":\"fixed\"}\n",
+        );
+    }
+}
+
 fn main() {
     let mode = std::env::var("RPI_E2E_MODE").unwrap_or_else(|_| "ok".to_string());
+    // TE51 P0-3: emulate the real child's host-assigned session file under
+    // `--session-dir` so the plugin's post-run discovery/resume path can be
+    // exercised end to end. Written at startup like the real child (which
+    // creates the file before its first turn), so a child that is stopped or
+    // interrupted mid-flight still leaves a session to resume from (V110-03).
+    if std::env::var("RPI_E2E_WRITE_SESSION").is_ok() {
+        write_session_file();
+    }
     // rpi#29/rpi#30 e2e: "slow" stays running long enough to be observed
     // mid-flight (duration via RPI_E2E_SLOW_MS, default 1200ms), then emits
     // the plain ok transcript. RPI_E2E_SLOW_INDICES (comma list of child
     // indexes, e.g. "0,2") narrows the sleep to specific children so a
-    // batch can mix fast and slow members; unset = every child sleeps.
-    let mode = if mode == "slow" {
+    // batch can mix fast and slow members; unset = every child sleeps. The
+    // sleep runs AFTER the startup dump below so a child that is stopped or
+    // interrupted mid-flight is still accountable (spawns/pid/argv) — the
+    // real child is observable from its first moment too (V110-03).
+    let requested_mode = mode;
+    let slow_sleep_ms: Option<u64> = if requested_mode == "slow" {
         let index = std::env::var("RPI_SUBAGENT_CHILD_INDEX")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok());
@@ -27,33 +54,21 @@ fn main() {
             (Some(index), Some(list)) => list.contains(&index),
             _ => true,
         };
-        if sleeps {
-            std::thread::sleep(std::time::Duration::from_millis(
-                std::env::var("RPI_E2E_SLOW_MS")
-                    .ok()
-                    .and_then(|raw| raw.trim().parse::<u64>().ok())
-                    .unwrap_or(1200),
-            ));
-        }
+        sleeps.then(|| {
+            std::env::var("RPI_E2E_SLOW_MS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(1200)
+        })
+    } else {
+        None
+    };
+    // Every "slow" child (sleeping or not) emits the plain ok transcript.
+    let mode = if requested_mode == "slow" {
         "ok".to_string()
     } else {
-        mode
+        requested_mode
     };
-    // TE51 P0-3: emulate the real child's host-assigned session file under
-    // `--session-dir` so the plugin's post-run discovery/resume path can be
-    // exercised end to end.
-    if std::env::var("RPI_E2E_WRITE_SESSION").is_ok() {
-        let args: Vec<String> = std::env::args().collect();
-        if let Some(index) = args.iter().position(|arg| arg == "--session-dir")
-            && let Some(dir) = args.get(index + 1)
-        {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(
-                std::path::Path::new(dir).join("fixed-session.jsonl"),
-                "{\"type\":\"session\",\"version\":3,\"id\":\"fixed\"}\n",
-            );
-        }
-    }
     if let Ok(dump_dir) = std::env::var("RPI_E2E_DUMP_DIR") {
         // TE05: parallel children dump into `child-<index>/` alongside the
         // flat files (flat keeps the P0 single-run assertions stable;
@@ -132,6 +147,10 @@ fn main() {
                 }
             }
         }
+    }
+
+    if let Some(ms) = slow_sleep_ms {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     let stdout = std::io::stdout();

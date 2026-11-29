@@ -692,8 +692,14 @@ pub fn trusted_resume_child(
                 child.agent
             )
         })?;
+    // Builtin agents carry the virtual `builtin:<name>` path (they live in
+    // the plugin's bundled assets, so "deleted definition" cannot apply once
+    // the agent resolved by name above); only file-based definitions must
+    // still exist on disk. V110-03: without this, resuming an interrupted
+    // builtin-agent run always failed with "no longer exists".
     let agent_path = Path::new(&child.agent_path);
-    if !agent_path.is_file() {
+    let builtin_definition = child.agent_path.starts_with("builtin:");
+    if !builtin_definition && !agent_path.is_file() {
         return Err(format!(
             "Background run {run_id} child {index} agent definition '{}' no longer exists; relaunch it instead.",
             child.agent_path

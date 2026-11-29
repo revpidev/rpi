@@ -630,6 +630,29 @@ pub async fn run_parallel_async(
                         }
                         return (index, Some(Err(reason)));
                     }
+                    // V110-03 FR-D: an interrupt pauses the batch at the
+                    // running children — a queued task must not launch
+                    // afterwards; it projects as paused (upstream
+                    // `pausedStepResult`, exit 0, no error).
+                    if control_probe
+                        .as_ref()
+                        .is_some_and(|probe| probe().interrupt_requested)
+                    {
+                        let reason =
+                            "Paused after interrupt. Waiting for explicit next action.".to_string();
+                        if let Some(sink) = &on_step {
+                            sink(
+                                index,
+                                ParallelStepEvent::Finished {
+                                    exit_code: 0,
+                                    error: None,
+                                    terminal: StepTerminal::Paused,
+                                    details: None,
+                                },
+                            );
+                        }
+                        return (index, Some(Err(reason)));
+                    }
                     if let Some(sink) = &on_step {
                         sink(index, ParallelStepEvent::Started);
                     }
@@ -1224,6 +1247,28 @@ mod tests {
         };
         assert_eq!(
             classify_terminal(0, false, None, paused),
+            StepTerminal::Paused
+        );
+        // V110-03 FR-D R3 (R5.4.3): a stop requested alongside the interrupt
+        // wins the classification — upstream `stopRunner` rewrites paused
+        // results to `interrupted: false, stopped: true`.
+        let both = RunControlFlags {
+            stop_requested: true,
+            interrupt_requested: true,
+            ..RunControlFlags::default()
+        };
+        assert_eq!(
+            classify_terminal(143, false, None, both),
+            StepTerminal::Stopped
+        );
+        // The interrupt signal exit (143 / SIGTERM) classifies as paused, not
+        // as an unexplained-signal stop, once the interrupt flag is set.
+        assert_eq!(
+            classify_terminal(1, false, Some("SIGTERM"), paused),
+            StepTerminal::Paused
+        );
+        assert_eq!(
+            classify_terminal(143, false, None, paused),
             StepTerminal::Paused
         );
     }

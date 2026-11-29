@@ -527,6 +527,11 @@ pub enum ChainStepEvent {
         index: usize,
         error: String,
     },
+    /// V110-03 FR-D: the step did not launch because an interrupt paused the
+    /// run at the previous step; the async sink records it as `paused`.
+    Paused {
+        index: usize,
+    },
     /// A stop request arrived before this step started; queued steps settle
     /// without launching a child.
     Stopped {
@@ -572,6 +577,38 @@ fn terminal_without_launch(
             "task": "[prompt redacted]",
             "exitCode": exit_code,
             "error": message,
+            "finalOutput": message,
+        }),
+    }
+}
+
+/// V110-03 FR-D: the paused projection of a chain step that must not launch
+/// because an interrupt paused the run at the previous step (upstream
+/// `pausedStepResult`, subagent-runner.ts:2524-2532 @ v0.90.0: exit 0,
+/// `interrupted: true`, no error).
+fn paused_without_launch(index: usize, agent: &str) -> StepOutcome {
+    let message = "Paused after interrupt. Waiting for explicit next action.";
+    StepOutcome {
+        result: crate::runner::foreground::ForegroundRunResult {
+            exit_code: 0,
+            error: None,
+            final_output: message.to_string(),
+            ..crate::runner::foreground::ForegroundRunResult::default()
+        },
+        index,
+        agent: agent.to_string(),
+        output: message.to_string(),
+        exit_code: 0,
+        error: None,
+        thinking: None,
+        timed_out: false,
+        process_signal: None,
+        details: json!({
+            "index": index,
+            "agent": agent,
+            "task": "[prompt redacted]",
+            "exitCode": 0,
+            "interrupted": true,
             "finalOutput": message,
         }),
     }
@@ -677,6 +714,22 @@ pub async fn run_chain_async_with_step_sink(
                     -1,
                     message,
                 )),
+            ));
+        }
+        // V110-03 FR-D: an interrupt pauses the chain at the settled step — no
+        // further child launches (upstream `if (interrupted) return
+        // pausedStepResult(...)`, subagent-runner.ts:4190 @ v0.90.0). The step
+        // (and every remaining one) projects as paused; the async path's
+        // `finish_failed` sees `interrupt_requested` and pauses the run.
+        if control_probe.is_some_and(|probe| probe().interrupt_requested) {
+            if let Some(on_step) = &on_step {
+                for remaining in index..steps.len() {
+                    on_step(ChainStepEvent::Paused { index: remaining });
+                }
+            }
+            return Ok((
+                completed,
+                Some(paused_without_launch(index, &steps[index].agent_name)),
             ));
         }
         let agent = resolved_step_agents[index];

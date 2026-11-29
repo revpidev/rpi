@@ -1379,6 +1379,11 @@ pub async fn drive_run(
                             set_step_field(&event_handle, index, |step| {
                                 step["exitCode"] = json!(exit_code);
                                 step["terminal"] = json!(terminal.as_status());
+                                // V110-03 FR-D: the paused projection carries
+                                // `interrupted` (upstream pausedStepResult).
+                                if terminal == crate::p1::parallel::StepTerminal::Paused {
+                                    step["interrupted"] = json!(true);
+                                }
                                 if let Some(error) = &error {
                                     step["error"] = json!(error);
                                 }
@@ -1464,6 +1469,9 @@ pub async fn drive_run(
                     }
                     crate::p1::chain::ChainStepEvent::Stopped { index } => {
                         stop_step(&step_handle, index);
+                    }
+                    crate::p1::chain::ChainStepEvent::Paused { index } => {
+                        pause_step(&step_handle, index);
                     }
                 });
             let control_handle = handle.clone();
@@ -1622,6 +1630,21 @@ fn stop_step(handle: &Arc<AsyncRunHandle>, index: usize) {
     });
 }
 
+/// V110-03 FR-D: mark a chain step paused when an interrupt paused the run
+/// before its launch (upstream `pausedStepResult`: exit 0, `interrupted`).
+fn pause_step(handle: &Arc<AsyncRunHandle>, index: usize) {
+    set_step_field(handle, index, |step| {
+        step["status"] = json!(STATE_PAUSED);
+        step["terminal"] = json!(STATE_PAUSED);
+        step["exitCode"] = json!(0);
+        step["interrupted"] = json!(true);
+        if let Some(object) = step.as_object_mut() {
+            object.remove("error");
+        }
+        clear_step_live_fields(step);
+    });
+}
+
 /// Step start for chain runs (upstream subagent-runner.ts:4540-4550): mark
 /// the step running, drop any prior error/live detail, stamp activity time
 /// and clear the run-level activity state.
@@ -1748,15 +1771,28 @@ fn record_step_result(
     set_step_field(handle, index, |step| {
         step["status"] = json!(terminal.as_status());
         step["terminal"] = json!(terminal.as_status());
-        step["exitCode"] = json!(result.exit_code);
+        if terminal == crate::p1::parallel::StepTerminal::Paused {
+            // V110-03 FR-D R2: the upstream `pausedStepResult` projection —
+            // exit 0, `interrupted: true`, no error; the signal death that
+            // the ladder produced is the interrupt, not a child failure
+            // (subagent-runner.ts:3928-3929/4529-4531 @ v0.90.0).
+            step["exitCode"] = json!(0);
+            step["interrupted"] = json!(true);
+            if let Some(object) = step.as_object_mut() {
+                object.remove("error");
+                object.remove("stopped");
+            }
+        } else {
+            step["exitCode"] = json!(result.exit_code);
+            if let Some(error) = &result.error {
+                step["error"] = json!(error);
+            }
+        }
         if let Some(model) = &result.model {
             step["model"] = json!(model);
         }
         if let Some(thinking) = &result.thinking {
             step["thinking"] = json!(thinking);
-        }
-        if let Some(error) = &result.error {
-            step["error"] = json!(error);
         }
         // #2653 (9bc8f2d1): the recovered unfinished text is marked partial
         // on the terminal step.
@@ -2208,9 +2244,12 @@ fn resolve_notice(
     result_write: &std::io::Result<()>,
     result_path: &Path,
 ) -> (&'static str, String, Option<String>) {
+    // V110-03 FR-D: a paused run notifies as `paused` (the renderer already
+    // projects `paused` with the ■ warning family), never as a failure.
     let status: &'static str = match state {
         STATE_COMPLETE => "completed",
         STATE_STOPPED => "stopped",
+        STATE_PAUSED => "paused",
         _ => "failed",
     };
     match result_write {
@@ -2232,6 +2271,37 @@ async fn finish(handle: &Arc<AsyncRunHandle>, state: &str, output: &str, notify:
     finish_with_handoff(handle, state, output, None, notify).await;
 }
 
+/// V110-03 FR-D R2 (R5.4.1): the step/run output of an interrupted run —
+/// upstream `result.finalOutput = "Interrupted. Waiting for explicit next
+/// action."` (execution.ts:1445 @ v0.90.0). Replaces whatever the killed
+/// child produced; the child's partial text is not a paused result.
+pub const INTERRUPTED_OUTPUT: &str = "Interrupted. Waiting for explicit next action.";
+
+/// V110-03 FR-D R2: the run document of an interrupted run — `state=paused`,
+/// `interrupted=true`, every unfinished step `paused` (exit 0, no error),
+/// live-activity fields dropped (upstream `interruptRunner()` sets
+/// `statusPayload.state = "paused"` and rewrites running steps to `paused`).
+fn pause_unfinished_steps(status: &mut Value) {
+    let Some(steps) = status["steps"].as_array_mut() else {
+        return;
+    };
+    for step in steps {
+        let current = step["status"].as_str().unwrap_or("");
+        // A step the interrupt already flipped to `paused` is re-projected
+        // idempotently (exit 0, `interrupted`, no error).
+        if matches!(current, "pending" | "queued" | "running" | STATE_PAUSED) {
+            step["status"] = json!(STATE_PAUSED);
+            step["terminal"] = json!(STATE_PAUSED);
+            step["exitCode"] = json!(0);
+            step["interrupted"] = json!(true);
+            if let Some(object) = step.as_object_mut() {
+                object.remove("error");
+            }
+            clear_step_live_fields(step);
+        }
+    }
+}
+
 async fn finish_with_handoff(
     handle: &Arc<AsyncRunHandle>,
     state: &str,
@@ -2241,7 +2311,22 @@ async fn finish_with_handoff(
 ) {
     let drained = handle.control.drain_requested();
     let stopped = handle.control.stop_requested() || drained;
-    let state = if stopped { STATE_STOPPED } else { state };
+    // V110-03 FR-D R2/R3: an interrupt pauses the run (`paused`, resumable);
+    // a stop requested alongside it wins — upstream `stopRunner` sets
+    // `interrupted = false` and rewrites paused results to stopped.
+    let interrupted = !stopped && handle.control.interrupt_requested();
+    let state = if stopped {
+        STATE_STOPPED
+    } else if interrupted {
+        STATE_PAUSED
+    } else {
+        state
+    };
+    let output = if interrupted {
+        INTERRUPTED_OUTPUT
+    } else {
+        output
+    };
     update_status(handle, |status| {
         status["state"] = json!(state);
         status["processTerminal"] = json!({
@@ -2256,27 +2341,46 @@ async fn finish_with_handoff(
                 "stop-request"
             });
         }
+        if interrupted {
+            status["interrupted"] = json!(true);
+            if let Some(object) = status.as_object_mut() {
+                // A pause is not a failure: drop any error an earlier
+                // update recorded (upstream paused results carry no error).
+                object.remove("error");
+            }
+        }
         if let Some(object) = status.as_object_mut() {
             object.remove("activityState");
             object.remove("lastActivityAt");
         }
-        let (unfinished_state, unfinished_error) = if stopped {
-            ("stopped", "Stopped before completion.")
-        } else if state == STATE_COMPLETE {
-            ("failed", "Run finished before this step settled.")
+        if interrupted {
+            pause_unfinished_steps(status);
         } else {
-            ("failed", "Run failed before this step settled.")
-        };
-        settle_unfinished_steps(status, unfinished_state, unfinished_error);
+            let (unfinished_state, unfinished_error) = if stopped {
+                ("stopped", "Stopped before completion.")
+            } else if state == STATE_COMPLETE {
+                ("failed", "Run finished before this step settled.")
+            } else {
+                ("failed", "Run failed before this step settled.")
+            };
+            settle_unfinished_steps(status, unfinished_state, unfinished_error);
+        }
         clear_steps_terminal(status);
     });
     crate::recovery::finish_record(&handle.run_id, state);
     crate::p1::supervisor::clear_progress_for_run(&handle.run_id);
-    append_event(
-        handle.run_dir.as_path(),
-        "run.finished",
-        json!({ "runId": handle.run_id, "state": state }),
-    );
+    // Upstream has no `subagent.run.finished` for a paused run — the
+    // lifecycle line is the single `subagent.run.paused` that
+    // `interrupt_run_for_session` appends at the interrupt moment; rpi keeps
+    // the same single `run.paused` (the terminal status write, result file
+    // and completion notice below still happen because the runner task ends).
+    if !interrupted {
+        append_event(
+            handle.run_dir.as_path(),
+            "run.finished",
+            json!({ "runId": handle.run_id, "state": state }),
+        );
+    }
     // Terminal status-write failures surface after the terminal event line
     // (TE17 R7.1.7.1: state first, diagnostic second).
     flush_pending_status_write_failure(handle);
@@ -2284,8 +2388,10 @@ async fn finish_with_handoff(
     // they do not keep a later wait/drain yielding on a dead run.
     crate::p1::supervisor::close_requests_for_run_with_kind(
         &handle.run_id,
-        if state == STATE_STOPPED {
+        if stopped {
             "stopped"
+        } else if interrupted {
+            "interrupted"
         } else {
             "closed"
         },
@@ -2299,6 +2405,13 @@ async fn finish_with_handoff(
 async fn finish_failed(handle: &Arc<AsyncRunHandle>, error: &str, notify: &AsyncNotify) {
     if handle.control.stop_requested() || handle.control.drain_requested() {
         finish(handle, STATE_STOPPED, error, notify).await;
+        return;
+    }
+    // V110-03 FR-D R2: an interrupted child dies by signal (the ladder),
+    // which reads as a launch/child failure here — the interrupt owns that
+    // exit, so the run pauses instead of failing.
+    if handle.control.interrupt_requested() {
+        finish(handle, STATE_PAUSED, error, notify).await;
         return;
     }
     // A stop/drain request already routed to `finish` above; this path is
@@ -2546,8 +2659,13 @@ pub fn read_run_status(run_id: &str) -> Result<Option<Value>, String> {
     Ok(Some(status))
 }
 
-/// `requestAsyncInterrupt`: pause marker; the run becomes `paused` between
-/// children and can be `resume`d.
+/// `requestAsyncInterrupt`: pause marker; the run becomes `paused` and can
+/// be `resume`d. V110-03 FR-D (R5.4.1–R5.4.3): the interrupt is immediate —
+/// the status document flips to `paused` (running steps `paused`) and the
+/// live child's process group receives the TERM→3 s→KILL ladder, so the
+/// child aborts its current turn instead of running to natural completion.
+/// Upstream `interruptRunner()` (subagent-runner.ts:3412-3439 @ v0.90.0):
+/// state/steps first, then `interruptActiveChildren()`.
 #[allow(dead_code)]
 pub fn interrupt_run(query: &str) -> Result<Value, String> {
     interrupt_run_for_session(query, None)
@@ -2577,6 +2695,34 @@ pub fn interrupt_run_for_session(
     append_event(
         handle.run_dir.as_path(),
         "control.interrupt",
+        json!({ "runId": handle.run_id }),
+    );
+    // The run is paused from this moment (upstream writes `state: "paused"`
+    // and marks running steps before aborting the child); the run task's
+    // exit classification keeps it paused (`interrupt_requested`, never
+    // `stopped`) and `finish` re-asserts the terminal projection.
+    update_status(&handle, |status| {
+        status["state"] = json!(STATE_PAUSED);
+        status["interrupted"] = json!(true);
+        if let Some(object) = status.as_object_mut() {
+            object.remove("activityState");
+            object.remove("lastActivityAt");
+        }
+        if let Some(steps) = status["steps"].as_array_mut() {
+            for step in steps {
+                if step["status"].as_str() == Some("running") {
+                    step["status"] = json!(STATE_PAUSED);
+                    step["terminal"] = json!(STATE_PAUSED);
+                    step["interrupted"] = json!(true);
+                    clear_step_live_fields(step);
+                }
+            }
+        }
+    });
+    crate::runner::foreground::interrupt_children_for_run(&handle.run_id);
+    append_event(
+        handle.run_dir.as_path(),
+        "run.paused",
         json!({ "runId": handle.run_id }),
     );
     Ok(status_snapshot(&handle))
@@ -4906,6 +5052,218 @@ pub(crate) mod tests {
             .remove(&run_id);
         let _ = std::fs::remove_dir_all(async_runs_dir().join(&run_id));
         let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+    }
+
+    // ===== V110-03 FR-D (R5.4): interrupt pauses the run, never stops it =====
+
+    fn v1103_single_run(run_id: &str) -> Arc<AsyncRunHandle> {
+        let body = AsyncBody::Single {
+            spec: Box::new(crate::p1::launch_child::ChildSpec {
+                agent_name: "scout".into(),
+                task: "t".into(),
+                ..Default::default()
+            }),
+        };
+        let handle = start_run(run_id, Some("s"), &body);
+        update_status(&handle, |status| {
+            status["steps"][0]["status"] = json!("running");
+            status["steps"][0]["currentTool"] = json!("bash");
+        });
+        handle
+    }
+
+    fn v1103_cleanup(run_id: &str) {
+        ASYNC_RUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
+        remove_status_gate(run_id);
+        let _ = std::fs::remove_dir_all(async_runs_dir().join(run_id));
+        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(run_id));
+    }
+
+    /// `interrupt` flips the status document to `paused` immediately (upstream
+    /// `interruptRunner` writes `state: "paused"` and marks running steps
+    /// `paused` before aborting the child), latches the control flag, and the
+    /// trusted record follows so `resume` is admitted.
+    #[test]
+    fn interrupt_pauses_the_status_document_and_the_record() {
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = format!("v1103-interrupt-{}", std::process::id());
+        let handle = v1103_single_run(&run_id);
+        let snapshot = interrupt_run_for_session(&run_id, Some("s")).expect("interrupt");
+        assert_eq!(snapshot["state"], json!(STATE_PAUSED));
+        assert_eq!(snapshot["interrupted"], json!(true));
+        assert_eq!(snapshot["steps"][0]["status"], json!("paused"));
+        assert!(snapshot.get("stopped").is_none(), "{snapshot}");
+        assert!(handle.control.interrupt_requested());
+        assert!(!handle.control.stop_requested());
+        assert!(
+            handle
+                .run_dir
+                .join("control")
+                .join("interrupt.json")
+                .is_file(),
+            "control/interrupt.json written"
+        );
+        let record = crate::recovery::read_record(&run_id)
+            .expect("read")
+            .expect("record");
+        assert_eq!(record.state, STATE_PAUSED);
+        let events =
+            std::fs::read_to_string(handle.run_dir.join("events.jsonl")).unwrap_or_default();
+        assert!(events.contains("control.interrupt"), "{events}");
+        // A second interrupt finds no active run: the run is already paused.
+        let again = interrupt_run_for_session(&run_id, Some("s"));
+        assert_eq!(
+            again,
+            Err(format!("No active async run matches '{run_id}'."))
+        );
+        v1103_cleanup(&run_id);
+    }
+
+    /// The run task observes the interrupted exit and finishes the run as
+    /// `paused` (interrupted=true, step `paused`), never as `stopped`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn finish_projects_an_interrupted_run_as_paused() {
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = format!("v1103-finish-paused-{}", std::process::id());
+        let handle = v1103_single_run(&run_id);
+        interrupt_run_for_session(&run_id, Some("s")).expect("interrupt");
+        finish(
+            &handle,
+            STATE_FAILED,
+            "Interrupted. Waiting for explicit next action.",
+            &AsyncNotify {
+                calls: None,
+                session_id: None,
+            },
+        )
+        .await;
+        let status = status_snapshot(&handle);
+        assert_eq!(status["state"], json!(STATE_PAUSED));
+        assert_eq!(status["interrupted"], json!(true));
+        assert_eq!(status["steps"][0]["status"], json!("paused"));
+        assert_eq!(status["steps"][0]["terminal"], json!("paused"));
+        assert!(status.get("stopped").is_none(), "{status}");
+        assert!(status.get("stoppedReason").is_none(), "{status}");
+        assert!(status["steps"][0].get("currentTool").is_none());
+        let events =
+            std::fs::read_to_string(handle.run_dir.join("events.jsonl")).unwrap_or_default();
+        // Exactly one lifecycle line for the pause (the interrupt moment),
+        // and never a finished/stopped line for a paused run.
+        assert_eq!(events.matches("run.paused").count(), 1, "{events}");
+        assert!(!events.contains("run.finished"), "{events}");
+        assert!(!events.contains("run.stopped"), "{events}");
+        let record = crate::recovery::read_record(&run_id)
+            .expect("read")
+            .expect("record");
+        assert_eq!(record.state, STATE_PAUSED);
+        v1103_cleanup(&run_id);
+    }
+
+    /// A child/launch failure after an interrupt is still a pause, not a
+    /// failure (the interrupt owns the exit, like a stop owns `finish_failed`).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn finish_failed_routes_an_interrupted_run_to_paused() {
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = format!("v1103-finish-failed-paused-{}", std::process::id());
+        let handle = v1103_single_run(&run_id);
+        interrupt_run_for_session(&run_id, Some("s")).expect("interrupt");
+        finish_failed(
+            &handle,
+            "Subagent process terminated by signal SIGTERM.",
+            &AsyncNotify {
+                calls: None,
+                session_id: None,
+            },
+        )
+        .await;
+        let status = status_snapshot(&handle);
+        assert_eq!(status["state"], json!(STATE_PAUSED));
+        assert_eq!(status["interrupted"], json!(true));
+        assert!(status.get("error").is_none(), "{status}");
+        assert_eq!(status["steps"][0]["status"], json!("paused"));
+        v1103_cleanup(&run_id);
+    }
+
+    /// FR-D R3: with both flags latched the stop wins (upstream `stopRunner`
+    /// sets `interrupted = false` and rewrites paused results to stopped).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn stop_wins_when_stop_and_interrupt_are_both_requested() {
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = format!("v1103-stop-wins-{}", std::process::id());
+        let handle = v1103_single_run(&run_id);
+        handle.control.request_interrupt();
+        handle.control.request_stop();
+        finish(
+            &handle,
+            STATE_FAILED,
+            "child died",
+            &AsyncNotify {
+                calls: None,
+                session_id: None,
+            },
+        )
+        .await;
+        let status = status_snapshot(&handle);
+        assert_eq!(status["state"], json!(STATE_STOPPED));
+        assert_eq!(status["stopped"], json!(true));
+        assert_eq!(status["stoppedReason"], json!("stop-request"));
+        assert!(status.get("interrupted").is_none(), "{status}");
+        assert_eq!(status["steps"][0]["status"], json!("stopped"));
+        v1103_cleanup(&run_id);
+    }
+
+    /// The interrupted child's exit (SIGTERM ladder: 143 or a signal death)
+    /// records as a paused step — exit 0, `interrupted: true`, no error — the
+    /// upstream `pausedStepResult` projection.
+    #[test]
+    fn interrupted_child_exit_records_as_a_paused_step() {
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = format!("v1103-step-paused-{}", std::process::id());
+        let handle = v1103_single_run(&run_id);
+        handle.control.request_interrupt();
+        let result = crate::runner::foreground::ForegroundRunResult {
+            exit_code: 1,
+            error: Some("Subagent process terminated by signal SIGTERM.".into()),
+            process_signal: Some("SIGTERM".into()),
+            ..Default::default()
+        };
+        record_step_result(&handle, 0, &result);
+        let step = status_snapshot(&handle)["steps"][0].clone();
+        assert_eq!(step["status"], json!("paused"));
+        assert_eq!(step["terminal"], json!("paused"));
+        assert_eq!(step["exitCode"], json!(0));
+        assert_eq!(step["interrupted"], json!(true));
+        assert!(step.get("error").is_none(), "{step}");
+        assert!(step.get("stopped").is_none(), "{step}");
+        // A 143 cooperative exit (the real rpi child) classifies the same way.
+        handle.control.request_interrupt();
+        let result = crate::runner::foreground::ForegroundRunResult {
+            exit_code: 143,
+            error: None,
+            process_signal: None,
+            ..Default::default()
+        };
+        record_step_result(&handle, 0, &result);
+        let step = status_snapshot(&handle)["steps"][0].clone();
+        assert_eq!(step["status"], json!("paused"));
+        assert_eq!(step["exitCode"], json!(0));
+        v1103_cleanup(&run_id);
     }
 
     #[test]
