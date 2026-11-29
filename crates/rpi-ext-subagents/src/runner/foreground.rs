@@ -1013,6 +1013,17 @@ pub async fn run_foreground(input: &ForegroundRunInput) -> ForegroundRunResult {
     // a host crash orphans these children (independent process group, full
     // stdout pipe), and the next plugin init reaps them by recorded pid.
     crate::runner::background::record_child_pid(&input.run_id, child_pid);
+    // V110-03: a stop/interrupt that landed in the spawn window — after the
+    // run task's early control check, before this registration — found no
+    // live child to signal. Apply it now (one SIGTERM, the ladder's first
+    // step; the exit classification below reads the same control flags) so
+    // the child cannot outlive the request. Foreground runs are not in the
+    // registry and are unaffected.
+    if let Some(handle) = crate::runner::background::find_run(&input.run_id)
+        && (handle.control.stop_requested() || handle.control.interrupt_requested())
+    {
+        signal_pid(child_pid, Signal::Term);
+    }
     // Take the pipes under a short lock; the run must NOT hold the child lock
     // while streams are open (the wait below re-acquires it).
     let (stdout, stderr) = {

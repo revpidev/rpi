@@ -155,28 +155,45 @@ fn execute(params: Value) -> Value {
     rpi_ext_subagents::execute_for_test(&params)
 }
 
-/// Live fixed-child pids (the plugin's own children; the real child would be
-/// `rpi --mode json -p`).
+/// Live fixed-child pids spawned by THIS test process (direct children whose
+/// cmdline names the fixed child; the real child would be `rpi --mode json
+/// -p`). Scoped to our own children so a concurrently running test binary
+/// cannot make the "no child left" assertions flake.
 fn fixed_child_pids() -> Vec<u32> {
     let mut pids = Vec::new();
+    let me = std::process::id();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return pids;
     };
     for entry in entries.flatten() {
-        let name = entry
-            .path()
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string);
-        let Some(name) = name.filter(|n| n.chars().all(|c| c.is_ascii_digit())) else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
             continue;
         };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...` — comm may contain spaces/parens.
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let Some(ppid) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
+            continue;
+        };
+        if ppid != me || state.starts_with('Z') {
+            continue;
+        }
         let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) else {
             continue;
         };
-        if cmdline.contains("rpi-subagents-fixed-child")
-            && let Ok(pid) = name.parse::<u32>()
-        {
+        if cmdline.contains("rpi-subagents-fixed-child") {
             pids.push(pid);
         }
     }
@@ -511,26 +528,34 @@ fn e2e_stop_and_interrupt_fix() {
         "{}",
         text_of(&stop_paused)
     );
-    // The completion notice for the pause reached the parent session.
-    let notices: Vec<Value> = sent_messages()
-        .into_iter()
-        .filter(|m| m["customType"] == json!("subagent-notify"))
-        .collect();
-    let paused_notice = notices
-        .iter()
-        .find(|m| m["content"].as_str().unwrap_or("").contains(&run_id));
+    // The completion notice for the pause reached the parent session (sent
+    // by the run task once the child exit is settled; the status document
+    // flips to `paused` at the interrupt moment, so wait for the notice).
     assert!(
-        paused_notice.is_some(),
-        "paused notify for {run_id}: {notes:?}",
-        notes = notices
+        wait_until(
+            "the paused completion notice",
+            Duration::from_secs(10),
+            || {
+                sent_messages().iter().any(|m| {
+                    m["customType"] == json!("subagent-notify")
+                        && m["content"].as_str().unwrap_or("").contains(&run_id)
+                })
+            }
+        ),
+        "notices: {:?}",
+        sent_messages()
             .iter()
             .map(|m| m["content"].as_str().unwrap_or("").to_string())
             .collect::<Vec<_>>()
     );
-    let notice_text = paused_notice.unwrap()["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let paused_notice = sent_messages()
+        .into_iter()
+        .find(|m| {
+            m["customType"] == json!("subagent-notify")
+                && m["content"].as_str().unwrap_or("").contains(&run_id)
+        })
+        .unwrap_or(Value::Null);
+    let notice_text = paused_notice["content"].as_str().unwrap_or("").to_string();
     eprintln!("[scenario 2] paused notify: {notice_text}");
     assert!(
         notice_text.contains("Interrupted. Waiting for explicit next action."),
@@ -563,6 +588,58 @@ fn e2e_stop_and_interrupt_fix() {
     );
     // The paused run stays paused (resume never rewrites it).
     assert_eq!(read_status(&status_file)["state"], json!("paused"));
+
+    // ---- Scenario 2b (FR-D): interrupt right after the receipt -----------
+    // No spawn wait: the interrupt may land before the first spawn (the
+    // runner pauses without launching) or just after it (the ladder kills
+    // the child); either way the run settles paused with no child left.
+    let dump = sandbox.root.join("dumps").join("interrupt-immediate");
+    let _ = std::fs::remove_dir_all(&dump);
+    std::fs::create_dir_all(&dump).unwrap();
+    rpi_test_env::set_var("RPI_E2E_DUMP_DIR", &dump);
+    rpi_test_env::set_var("RPI_E2E_MODE", "slow");
+    rpi_test_env::set_var("RPI_E2E_SLOW_MS", "30000");
+    let receipt = execute(
+        json!({ "agent": "scout", "task": "immediate interrupt", "async": true, "artifacts": false }),
+    );
+    assert_eq!(receipt["isError"], Value::Bool(false), "{receipt}");
+    let run_id = receipt["details"]["runId"].as_str().unwrap().to_string();
+    let status_file = receipt["details"]["statusFile"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let interrupt = execute(json!({ "action": "interrupt", "id": run_id }));
+    assert_eq!(interrupt["isError"], Value::Bool(false), "{interrupt}");
+    assert_eq!(
+        text_of(&interrupt),
+        format!("Background run {run_id} interrupted: state=paused"),
+        "{}",
+        text_of(&interrupt)
+    );
+    assert!(
+        wait_until(
+            "the immediately interrupted run to settle",
+            Duration::from_secs(10),
+            || {
+                let status = read_status(&status_file);
+                status["state"] == json!("paused")
+                    && status["steps"][0]["status"] == json!("paused")
+            }
+        ),
+        "{}",
+        serde_json::to_string_pretty(&read_status(&status_file)).unwrap()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        wait_until(
+            "no child after the immediate interrupt",
+            Duration::from_secs(3),
+            || { fixed_child_pids().is_empty() }
+        ),
+        "{:?}",
+        fixed_child_pids()
+    );
+    assert!(spawn_count(&dump) <= 1, "{:?}", spawn_count(&dump));
 
     // ---- Scenario 3 (FR-D, chain): no further child after an interrupt --
     let (run_id, status_file) = start_slow_run(

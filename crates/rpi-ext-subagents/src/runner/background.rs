@@ -1118,6 +1118,14 @@ pub async fn drive_run(
         finish_stopped(&handle, &notify).await;
         return;
     }
+    // V110-03 FR-D: an interrupt that landed before the first spawn (the
+    // receipt-to-spawn window, where the action's ladder found no live child)
+    // pauses the run without launching anything — the same early exit the
+    // stop above takes.
+    if handle.control.interrupt_requested() {
+        finish(&handle, STATE_PAUSED, INTERRUPTED_OUTPUT, &notify).await;
+        return;
+    }
     // TE09 FR-C: single/chain runs mirror each child's currentTool/currentPath
     // into their status steps so `subagent_wait` shows live tool lines
     // (upstream asyncWaitUpdate reads step.currentTool, subagent-wait.ts:327).
