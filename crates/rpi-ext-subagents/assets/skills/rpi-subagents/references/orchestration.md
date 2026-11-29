@@ -61,11 +61,14 @@ Lifecycle (`queued`, `running`, `paused`, `complete`, `stopped`, `failed`,
 threshold, `paused` means interrupted or awaiting direction, not failed. Silence
 during long tools is normal; intervene on clear signals.
 
-- `stop` — cancel a top-level async run, or one child via `childId`
-  (`step:<index>` or child run id).
-- `interrupt` (requires `id`) — request a soft interrupt of an active run: the
-  current child turn is cancelled and the run stops at that point, so follow with
-  `resume` with clearer instructions, or `stop`.
+- `stop` (requires `id`) — cancel a top-level async run with
+  `{ action: "stop", id: "<runId from the async receipt>" }`, or one child via
+  `childId` (`step:<index>` or child run id); a stop without `id` is rejected
+  and stops nothing.
+- `interrupt` (requires `id`) — pause an active run now: the current child
+  turn is aborted (SIGTERM, SIGKILL after 3 s) and the run settles as `paused`
+  (`interrupted: true`), so follow with `resume` with clearer instructions, or
+  `stop` is refused on a paused run — start a new run instead.
 - `steer` — deliver a message to a live run's steer inbox, optionally scoped with
   `targetIndex`/`childId`; terminal runs and single-child runs with a pending
   supervisor ask refuse it. Returns the request id and target.

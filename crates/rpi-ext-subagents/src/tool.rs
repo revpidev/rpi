@@ -83,7 +83,10 @@ impl ToolOutcome {
 }
 
 /// Parameter schema (schemas.ts:257-378 P0 subset; all optional, no
-/// additionalProperties restriction — upstream TypeBox behavior).
+/// additionalProperties restriction — upstream TypeBox behavior). The
+/// management id surface (`id`/`runId`) follows pi-subagents v0.88.1
+/// `schemas.ts:164-169` (identical in v0.90.0); the `action` description
+/// wording is rpi-own (V110-03 FR-A, R5.1.1).
 pub fn tool_parameters_schema() -> Value {
     let mut schema = json!({
         "type": "object",
@@ -99,7 +102,7 @@ pub fn tool_parameters_schema() -> Value {
             "action": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Management/control action (list, get, status, doctor). Presence switches to management mode."
+                "description": "Management/control action: list, get, status, doctor, interrupt, stop, steer, resume, refine, refine.show, refine.rollback, grant-spawn-budget. status, interrupt, stop, steer, resume, refine and status view:transcript require id (the run id from the async receipt). Presence switches to management mode."
             },
             "context": {
                 "type": "string",
@@ -218,22 +221,22 @@ pub fn tool_parameters_schema() -> Value {
             "index": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Child index for status view:transcript, steer targetIndex alias, and async resume selection (required when the run has multiple children)."
+                "description": "Child index for status view:transcript, steer targetIndex alias, and async resume selection (required when the run has multiple children); requires id."
             },
             "lines": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 500,
-                "description": "Line bound for status view:transcript (default 80)."
+                "description": "Line bound for status view:transcript (default 80); requires id."
             },
             "childId": {
                 "type": "string",
                 "minLength": 1,
-                "description": "With action stop (#1603): stop one child of a multi-child run (`step:<index>` or the child's run id) instead of the whole run."
+                "description": "With action stop (#1603): stop one child of a multi-child run (`step:<index>` or the child's run id) instead of the whole run; requires id."
             },
             "drain": {
                 "type": "boolean",
-                "description": "With action stop (#3202): stop admitting new workflow children and let already-started children finish; the run ends stopped."
+                "description": "With action stop (#3202): stop admitting new workflow children and let already-started children finish; the run ends stopped; requires id."
             },
             "workflowScript": {
                 "type": "string",
@@ -254,6 +257,37 @@ pub fn tool_parameters_schema() -> Value {
             }
         }
     });
+    // V110-03 FR-A: the management id pair, declared right after `action`
+    // like upstream `SubagentParamProperties` (schemas.ts:158-169 @ v0.88.1,
+    // unchanged in v0.90.0). Built outside the `json!` macro (recursion
+    // limit, same reason as `control`) and re-seated so the emitted order
+    // follows the declaration order.
+    {
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            let mut ordered = serde_json::Map::new();
+            for (key, value) in properties.iter_mut() {
+                let is_action = key == "action";
+                ordered.insert(key.clone(), value.take());
+                if is_action {
+                    ordered.insert(
+                        "id".to_string(),
+                        json!({
+                            "type": "string",
+                            "description": "Run id/prefix for status/control."
+                        }),
+                    );
+                    ordered.insert(
+                        "runId".to_string(),
+                        json!({
+                            "type": "string",
+                            "description": "Target run ID; prefer id."
+                        }),
+                    );
+                }
+            }
+            *properties = ordered;
+        }
+    }
     schema["properties"]["control"] = control_schema();
     schema["properties"]["search"] = json!({
         "type": "string",
@@ -2071,5 +2105,66 @@ mod tests {
         assert_eq!(events.len(), 64);
         assert_eq!(events.first().unwrap()["ts"], json!(36));
         assert_eq!(events.last().unwrap()["ts"], json!(99));
+    }
+
+    // ===== V110-03 FR-A (R5.1.1): management id surface in the schema =====
+
+    /// Snapshot: the schema declares `id`/`runId` with the upstream wording
+    /// (pi-subagents v0.88.1/v0.90.0 `schemas.ts:164-169`) and the `action`
+    /// description enumerates every action, naming the ones that need `id`.
+    #[test]
+    fn schema_declares_id_and_run_id_with_the_upstream_wording() {
+        let schema = tool_parameters_schema();
+        let props = schema["properties"].as_object().expect("properties");
+        assert_eq!(
+            props["id"],
+            json!({"type": "string", "description": "Run id/prefix for status/control."})
+        );
+        assert_eq!(
+            props["runId"],
+            json!({"type": "string", "description": "Target run ID; prefer id."})
+        );
+        let action = props["action"]["description"].as_str().unwrap();
+        for action_name in [
+            "list",
+            "get",
+            "status",
+            "doctor",
+            "interrupt",
+            "stop",
+            "steer",
+            "resume",
+            "refine",
+            "refine.show",
+            "refine.rollback",
+            "grant-spawn-budget",
+        ] {
+            assert!(action.contains(action_name), "{action_name}: {action}");
+        }
+        for needing_id in [
+            "status",
+            "interrupt",
+            "stop",
+            "steer",
+            "resume",
+            "refine",
+            "status view:transcript",
+        ] {
+            assert!(action.contains(needing_id), "{needing_id}: {action}");
+        }
+        assert!(
+            action.contains("require id"),
+            "the action description must say which actions require id: {action}"
+        );
+        // Every id-scoped helper property says so with one consistent phrase.
+        for key in ["view", "index", "lines", "childId", "drain"] {
+            let description = props[key]["description"].as_str().unwrap();
+            assert!(
+                description.contains("requires id"),
+                "{key} description must state `requires id`: {description}"
+            );
+        }
+        // No `additionalProperties` restriction (upstream TypeBox behavior).
+        assert!(schema.get("additionalProperties").is_none());
     }
 }

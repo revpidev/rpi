@@ -38,7 +38,7 @@ EXECUTION:
 • model overrides the agent's model for this run; agentScope (user|project|both) scopes discovery.
 
 MANAGEMENT / CONTROL (use action; omit execution fields):
-• list, get, status, interrupt, stop, steer, resume, refine, refine.show, refine.rollback, grant-spawn-budget, doctor. Use { action: \"list\" } to enumerate agents; { action: \"get\", agent: \"...\" } for full definition detail; { action: \"status\" } for active runs; { action: \"doctor\" } for configuration self-diagnostics.
+• list, get, status, doctor, interrupt, stop, steer, resume, refine, refine.show, refine.rollback, grant-spawn-budget. status, interrupt, stop, steer, resume, refine and status view:transcript need the run id (id, or runId as the alias) that the async receipt returns. Use { action: \"list\" } to enumerate agents; { action: \"get\", agent: \"...\" } for full definition detail; { action: \"status\" } for active runs (add id for one run). Stop a background run with { action: \"stop\", id: \"<runId from the async receipt>\" } (optional childId to stop one child of a multi-child run, or drain to let started workflow children finish); a stop without id is rejected and stops nothing. { action: \"interrupt\", id } pauses a run so it can be resumed; { action: \"doctor\" } for configuration self-diagnostics.
 
 ";
 
@@ -53,6 +53,7 @@ EXECUTE:
 
 MANAGE / CONTROL:
 • Use action for list/get/status/interrupt/stop/steer/resume/refine/grant-spawn-budget/doctor. get takes agent; status lists active runs; doctor reports binary/config/discovery/directory diagnostics.
+• status/interrupt/stop/steer/resume/refine need the run id from the async receipt. Stop a background run with { action: \"stop\", id: \"<runId from the async receipt>\" } (optional childId/drain); a stop without id is rejected and stops nothing. interrupt pauses a run so resume can continue it.
 
 ASYNC / SAFETY:
 • Ordinary children are not orchestrators. Keep one writer per cwd/worktree and use fresh read-only reviewers for independent checks.";
@@ -531,5 +532,47 @@ mod tests {
             "embedded safety copy deduped, one appended"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== V110-03 FR-A (R5.1.2): the stop shape in the tool description =====
+
+    /// Snapshot: both built-in descriptions give the stop call shape, name
+    /// the id source (the async receipt), and say an id-less stop is rejected.
+    #[test]
+    fn descriptions_state_the_stop_shape_and_the_id_requirement() {
+        for (mode, text) in [
+            (ToolDescriptionMode::Full, FULL_SUBAGENT_TOOL_DESCRIPTION),
+            (
+                ToolDescriptionMode::Compact,
+                COMPACT_SUBAGENT_TOOL_DESCRIPTION,
+            ),
+        ] {
+            assert!(
+                text.contains("{ action: \"stop\", id: \"<runId from the async receipt>\" }"),
+                "{mode:?} must give the stop call shape: {text}"
+            );
+            assert!(
+                text.contains("without id is rejected"),
+                "{mode:?} must say an id-less stop is rejected: {text}"
+            );
+            assert!(
+                text.contains("stops nothing"),
+                "{mode:?} must say an id-less stop stops nothing: {text}"
+            );
+            assert!(
+                text.contains("childId") && text.contains("drain"),
+                "{mode:?} must mention the optional childId/drain: {text}"
+            );
+            for action_name in [
+                "interrupt",
+                "stop",
+                "steer",
+                "resume",
+                "refine",
+                "grant-spawn-budget",
+            ] {
+                assert!(text.contains(action_name), "{mode:?} lists {action_name}");
+            }
+        }
     }
 }
