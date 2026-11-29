@@ -5624,8 +5624,15 @@ mod build_and_stream_tests {
         // `thinking.type` instead of `reasoning.effort`.
         let ant_ling = make_model(json!({
             "provider": "ant-ling", "thinkingLevelMap": {"high": "HIGH"},
-            "baseUrl": "https://api.ant-ling.com/v1"
+            "baseUrl": "https://api.ant-ling.com/v1",
+            // Explicit deprecated alias: exercises the `get_compat`
+            // normalization, not only the URL detection.
+            "compat": {"thinkingFormat": "ant-ling"}
         }));
+        assert_eq!(
+            get_compat(&ant_ling).thinking_format,
+            ThinkingFormat::Deepseek
+        );
         let params = params_for(
             &ant_ling,
             &ctx,
