@@ -243,7 +243,7 @@ fn remove_status_gate(run_id: &str) {
 
 /// The non-active terminal states (upstream status.model.raw.states
 /// terminal set): complete/failed/stopped/paused/rejected.
-fn is_terminal_state(state: &str) -> bool {
+pub(crate) fn is_terminal_state(state: &str) -> bool {
     matches!(
         state,
         STATE_COMPLETE
@@ -2726,6 +2726,24 @@ pub fn interrupt_run_for_session(
         json!({ "runId": handle.run_id }),
     );
     Ok(status_snapshot(&handle))
+}
+
+/// V110-03 FR-A R4 ([RPI-OWN]): the active (non-terminal) runs owned by
+/// `current_session`, newest first, for the id-less control-action error.
+/// `None` keeps the single-window default (every run).
+pub fn list_active_run_ids_for_session(current_session: Option<&str>, limit: usize) -> Vec<String> {
+    let runs = ASYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active: Vec<(u64, String)> = runs
+        .values()
+        .filter(|handle| run_owned_by(handle, current_session))
+        .filter(|handle| {
+            let status = handle.status.read().unwrap_or_else(|e| e.into_inner());
+            !is_terminal_state(status["state"].as_str().unwrap_or(""))
+        })
+        .map(|handle| (handle.started_ms, handle.run_id.clone()))
+        .collect();
+    active.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    active.into_iter().take(limit).map(|(_, id)| id).collect()
 }
 
 /// V19-03 S24: run ownership is the parent session id recorded at launch

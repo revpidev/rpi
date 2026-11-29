@@ -989,8 +989,16 @@ fn handle_management_action_inner(
                 lines.push("- (none)".to_string());
             }
             for run in &async_runs {
+                // V110-03 FR-E: a foreground child detached for intercom
+                // coordination (#55) continues as a background run — say so,
+                // so `stop`/`interrupt`/`resume` are aimed at it deliberately.
+                let detached = if run["detached"].as_bool() == Some(true) {
+                    " detached"
+                } else {
+                    ""
+                };
                 lines.push(format!(
-                    "- {} mode={} state={}{}",
+                    "- {} mode={} state={}{detached}{}",
                     run["runId"].as_str().unwrap_or("?"),
                     run["mode"].as_str().unwrap_or("?"),
                     run["state"].as_str().unwrap_or("?"),
@@ -1045,9 +1053,10 @@ fn handle_management_action_inner(
                 Ok(status) => ToolOutcome::text(format_async_status("interrupted", &status)),
                 Err(message) => ToolOutcome::error(message),
             },
-            None => ToolOutcome::error(
-                "action \"interrupt\" requires the background run id (use { id }).".to_string(),
-            ),
+            None => ToolOutcome::error(missing_run_id_error(
+                "interrupt",
+                &active_run_ids_hint(deps, settings),
+            )),
         },
         "stop" => match id_param(&raw_params) {
             Some(id) => {
@@ -1193,6 +1202,21 @@ fn handle_management_action_inner(
                             })
                             .to_string(),
                         );
+                        // V110-03 FR-C R1 (R5.3.1): the synchronous ladder
+                        // (TERM → 3 s → KILL) usually leaves the run
+                        // terminal already — read the snapshot directly and
+                        // answer with it. The bounded wait below only serves
+                        // a run that is still settling: `wait_for_runs`
+                        // takes non-terminal candidates only, so a terminal
+                        // run made it return `Err`, which the old code
+                        // turned into the "Stop requested…" fallback even
+                        // though the run had stopped.
+                        let snapshot = crate::runner::background::status_snapshot(&handle);
+                        if crate::runner::background::is_terminal_state(
+                            snapshot["state"].as_str().unwrap_or(""),
+                        ) {
+                            return ToolOutcome::text(format_async_status("stopped", &snapshot));
+                        }
                         let snapshot = runtime.block_on(async {
                             match crate::runner::background::wait_for_runs(
                                 Some(handle.run_id.as_str()),
@@ -1222,9 +1246,10 @@ fn handle_management_action_inner(
                     None => ToolOutcome::error(format!("No active background run matches '{id}'.")),
                 }
             }
-            None => ToolOutcome::error(
-                "action \"stop\" requires the background run id (use { id }).".to_string(),
-            ),
+            None => ToolOutcome::error(missing_run_id_error(
+                "stop",
+                &active_run_ids_hint(deps, settings),
+            )),
         },
         "steer" => {
             let id = id_param(&raw_params).unwrap_or_default();
@@ -2211,6 +2236,39 @@ fn id_param(params: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// V110-03 FR-A R4 (R5.1.3): the id-less control-action error. The leading
+/// sentence is the existing wording (test anchor); the [RPI-OWN] enhancement
+/// appends the active background runs of the current session (newest first,
+/// at most five) so the model retries with `{ id }` instead of repeating the
+/// rejected call — the 2026-11-29 live loop (`subagent · stop` →
+/// `⠋ subagent · running` → `stop` again).
+fn missing_run_id_error(action: &str, active_run_ids: &[String]) -> String {
+    let mut text = format!("action \"{action}\" requires the background run id (use {{ id }}).");
+    let listed: Vec<&str> = active_run_ids
+        .iter()
+        .take(MISSING_RUN_ID_HINT_LIMIT)
+        .map(String::as_str)
+        .collect();
+    if !listed.is_empty() {
+        text.push_str(&format!(
+            " Active background runs in this session: {}.",
+            listed.join(", ")
+        ));
+    }
+    text
+}
+
+/// Cap on the run ids named by [`missing_run_id_error`].
+const MISSING_RUN_ID_HINT_LIMIT: usize = 5;
+
+/// Active run ids for [`missing_run_id_error`] (up to five).
+fn active_run_ids_hint(deps: &ActionDeps<'_>, settings: &SettingsPair) -> Vec<String> {
+    crate::runner::background::list_active_run_ids_for_session(
+        parent_session_id(deps, settings).as_deref(),
+        MISSING_RUN_ID_HINT_LIMIT,
+    )
 }
 
 fn format_async_status(verb: &str, status: &Value) -> String {
@@ -3721,6 +3779,111 @@ mod tests {
             outcome.text
         );
         cleanup_run(&run_id);
+    }
+
+    // ===== V110-03 FR-A R4 (R5.1.3): the id-less control-action error =====
+
+    fn management_action(action: &str, params: Value) -> ToolOutcome {
+        handle_management_action_with(
+            action,
+            None,
+            Path::new("/tmp"),
+            &SettingsPair::default(),
+            &crate::config::ExtensionConfig::new(),
+            &ActionDeps {
+                host: None,
+                runtime: None,
+                params: Some(params),
+            },
+        )
+    }
+
+    /// The id-less error keeps the existing leading sentence (test anchor)
+    /// and, as the [RPI-OWN] enhancement, names up to five active runs.
+    #[test]
+    fn missing_run_id_error_keeps_the_anchor_and_lists_active_runs() {
+        let base = "action \"stop\" requires the background run id (use { id }).";
+        assert_eq!(missing_run_id_error("stop", &[]), base);
+        let ids: Vec<String> = (0..7).map(|i| format!("run{i}")).collect();
+        let text = missing_run_id_error("stop", &ids);
+        assert!(text.starts_with(base), "{text}");
+        let listed = text.trim_start_matches(base).trim();
+        assert!(
+            listed.starts_with("Active background runs in this session:"),
+            "{text}"
+        );
+        let ids_listed = listed
+            .trim_start_matches("Active background runs in this session:")
+            .trim()
+            .trim_end_matches('.')
+            .split(", ")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids_listed,
+            vec!["run0", "run1", "run2", "run3", "run4"],
+            "{text}"
+        );
+        assert_eq!(
+            missing_run_id_error("interrupt", &[]),
+            "action \"interrupt\" requires the background run id (use { id })."
+        );
+    }
+
+    #[test]
+    fn id_less_stop_and_interrupt_name_the_active_runs() {
+        let _guard = crate::runner::background::tests::REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_a = format!("idless-a-{}", std::process::id());
+        let run_b = format!("idless-b-{}", std::process::id());
+        let run_done = format!("idless-done-{}", std::process::id());
+        action_test_run(
+            &run_a,
+            "running",
+            json!([{"agent": "w", "status": "running"}]),
+        );
+        action_test_run(
+            &run_b,
+            "running",
+            json!([{"agent": "w", "status": "running"}]),
+        );
+        action_test_run(
+            &run_done,
+            "complete",
+            json!([{"agent": "w", "status": "complete"}]),
+        );
+        for action in ["stop", "interrupt"] {
+            let outcome = management_action(action, json!({ "action": action }));
+            assert!(outcome.is_error, "{action}: {:?}", outcome.text);
+            assert!(
+                outcome.text.starts_with(&format!(
+                    "action \"{action}\" requires the background run id (use {{ id }})."
+                )),
+                "{action}: {}",
+                outcome.text
+            );
+            assert!(
+                outcome.text.contains(&run_a) && outcome.text.contains(&run_b),
+                "{action}: {}",
+                outcome.text
+            );
+            assert!(
+                !outcome.text.contains(&run_done),
+                "terminal runs are not offered: {}",
+                outcome.text
+            );
+            // Nothing was signalled: an id-less call stops/interrupts no run.
+            let runs = crate::runner::background::ASYNC_RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in [&run_a, &run_b] {
+                let handle = runs.get(id).expect("registered");
+                assert!(!handle.control.stop_requested() && !handle.control.interrupt_requested());
+            }
+        }
+        for id in [&run_a, &run_b, &run_done] {
+            cleanup_run(id);
+        }
     }
 
     #[test]
