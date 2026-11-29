@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### v0.1.10 draft — V110-03
+
+This section covers the V110-03 implementation work (subagent stop and interrupt fix). V110-01, V110-02 and V110-04–V110-10 are still pending; the V110-09 release gate owns the final synchronization.
+
+### Fixed
+
+- **Subagent stop and interrupt** (ADR-0052): the `subagent` tool schema declares `id` (`Run id/prefix for status/control.`) and `runId` (`Target run ID; prefer id.`) like upstream, its `action` description enumerates every action and names the ones that need `id`, and the tool description gives the stop call shape `{ action: "stop", id: "<runId from the async receipt>" }` (optional `childId`/`drain`) and says that an id-less stop is rejected. A `stop`/`interrupt` without `id` keeps the existing rejection sentence and now also lists the active background runs of the session (up to five), so the model retries with the right id instead of looping on the rejected call. Completed management actions and single-mode errors no longer render as `⠋ subagent · running`: the run card shows `✗ <agent> · <error first line>` or `✓ <agent> · <result first line>` (Ctrl+O shows the full text) and only partial frames spin. A successful `stop` answers with the real terminal snapshot — `Background run <id> stopped: state=stopped` — instead of the "Stop requested…" fallback. `interrupt` now aborts the running child's current turn immediately (one SIGTERM to its process group, SIGKILL after 3 s; the rpi child aborts cooperatively and exits 143 with `agent_settled{aborted:true}`) and settles the run as `paused` (`interrupted: true`, step `paused` with exit 0, `Interrupted. Waiting for explicit next action.`), which `resume` continues; a stop requested together with the interrupt still wins (`stopped`). Chain and task batches launch no further child after an interrupt. A foreground child detached for intercom coordination is listed by `status` (marked `detached`) and can be stopped or interrupted by id. Resuming an interrupted run that was launched with a built-in agent no longer fails with "agent definition … no longer exists".
+
+### Internal
+
+- The seven first-party extensions remain on `rpiAbi: 1`; the interrupt path adds no host-call and changes no frozen contract. The SIGTERM choice for `interrupt` is the [VARIANT] registered by ADR-0052 decision 8; no packaging, registry, endpoint, tag, release or issue-closing action is implied by this section.
+
 ## [0.1.9] - 2026-11-28
 
 This release moves the behavioral gold standard to Pi v1.5.2 (ADR-0048), re-bases `rpi-subagents` and `rpi-smart-fetch`, and makes streaming performance and Linux memory the main line (ADR-0049): the main long-history + long-code-answer + fullscreen scenario runs at 38.3% of the v0.1.8 process CPU with pure-compute frame p95 at 44.1%, an empty Linux GNU session uses 60% less resident and 82% less virtual memory, and the statusline gains the `estimate` calculation mode. Every v0.1.9 host-call is additive and `rpiAbi` stays 1.
