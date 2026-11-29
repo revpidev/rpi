@@ -708,6 +708,67 @@ mod tests {
         );
     }
 
+    /// v1.6.0 (#12049): OpenAI strict mode rejects nodes without a `type`;
+    /// a bare `enum` counts as typed, a bare `const` does not. `prefer` falls
+    /// back to non-strict, `require` fails locally with the tool wrapper.
+    #[test]
+    fn test_make_strict_json_schema_requires_a_type_or_enum() {
+        // `items: {}` has no type.
+        assert_eq!(
+            make_strict_json_schema(&json!({
+                "type": "object",
+                "properties": {"a": {"type": "array", "items": {}}}
+            })),
+            Err("schemas without a type are unsupported".to_owned())
+        );
+        // A bare `const` has no type.
+        assert_eq!(
+            make_strict_json_schema(&json!({
+                "type": "object",
+                "properties": {"a": {"const": "fast"}}
+            })),
+            Err("schemas without a type are unsupported".to_owned())
+        );
+        // A bare `enum` counts as typed and stays strict without a synthesized type.
+        let strict = make_strict_json_schema(&json!({
+            "type": "object",
+            "properties": {"mode": {"enum": ["fast", "slow"]}}
+        }))
+        .expect("enum-only node stays strict");
+        let mode = &strict["properties"]["mode"];
+        // Not required and not nullable: wrapped in `anyOf` with null.
+        assert_eq!(mode["anyOf"][0]["enum"], json!(["fast", "slow"]));
+        assert!(mode["anyOf"][0].get("type").is_none());
+        assert_eq!(mode["anyOf"][1], json!({"type": "null"}));
+        // A root `$defs` is an unsupported keyword.
+        assert_eq!(
+            make_strict_json_schema(&json!({
+                "type": "object",
+                "$defs": {"a": {"type": "string"}}
+            })),
+            Err("$defs schemas are unsupported".to_owned())
+        );
+
+        // `prefer` falls back to non-strict; `require` fails locally.
+        let prefer = serde_json::from_value::<Tool>(json!({
+            "name": "t", "description": "d",
+            "parameters": {"type": "object", "properties": {"a": {"const": "fast"}}},
+            "constrainedSampling": {"type": "json_schema", "strict": "prefer"},
+        }))
+        .expect("tool");
+        assert_eq!(resolve_json_schema_strict_sampling(&prefer, true), Ok(None));
+        let require = serde_json::from_value::<Tool>(json!({
+            "name": "t", "description": "d",
+            "parameters": {"type": "object", "properties": {"a": {"const": "fast"}}},
+            "constrainedSampling": {"type": "json_schema", "strict": "require"},
+        }))
+        .expect("tool");
+        assert_eq!(
+            resolve_json_schema_strict_sampling(&require, true),
+            Err("Tool \"t\" requires JSON-schema constrained sampling, but schemas without a type are unsupported.".to_owned())
+        );
+    }
+
     /// `getJsonSchemaToolParameters`: pass-through unless strict.
     #[test]
     fn test_get_json_schema_tool_parameters() {

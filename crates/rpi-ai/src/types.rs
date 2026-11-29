@@ -3893,6 +3893,22 @@ mod tests {
         );
     }
 
+    /// v1.7.0 (#11800): `"ant-ling"` stays decodable as the deprecated
+    /// alias and round-trips unchanged; the adapter normalizes it to
+    /// `Deepseek` in `get_compat`.
+    #[test]
+    fn test_thinking_format_ant_ling_alias_round_trips() {
+        let compat: ModelCompat = serde_json::from_value(serde_json::json!({
+            "thinkingFormat": "ant-ling"
+        }))
+        .expect("compat");
+        assert_eq!(compat.thinking_format, Some(ThinkingFormat::AntLing));
+        assert_eq!(
+            serde_json::to_value(&compat).expect("serialize")["thinkingFormat"],
+            serde_json::json!("ant-ling")
+        );
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn test_model_compat_boxing_compacts_model_types() {
