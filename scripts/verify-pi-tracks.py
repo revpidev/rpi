@@ -49,6 +49,13 @@ def verify_range(repository: Path, regression: str, target: str, expected: dict[
     )
     commits = int(git(repository, "rev-list", "--count", f"{regression}..{target}"))
     require_equal("range commits", commits, expected["commits"])
+    # ADR-0051 records both the total and the first-parent counts; the
+    # first-parent chain is the release-line view that excludes merged
+    # branch commits.
+    first_parent = int(
+        git(repository, "rev-list", "--count", "--first-parent", f"{regression}..{target}")
+    )
+    require_equal("range first-parent commits", first_parent, expected["firstParentCommits"])
 
     rows = git(repository, "diff", "--numstat", regression, target, "--").splitlines()
     insertions = 0
@@ -63,7 +70,7 @@ def verify_range(repository: Path, regression: str, target: str, expected: dict[
     require_equal("range insertions", insertions, expected["insertions"])
     require_equal("range deletions", deletions, expected["deletions"])
     print(
-        f"range: commits={commits} files={len(rows)} "
+        f"range: commits={commits} (first-parent {first_parent}) files={len(rows)} "
         f"insertions={insertions} deletions={deletions}"
     )
 
@@ -71,7 +78,7 @@ def verify_range(repository: Path, regression: str, target: str, expected: dict[
 def main() -> int:
     try:
         config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        require_equal("config schema", config["schema"], 1)
+        require_equal("config schema", config["schema"], 2)
         repository = ROOT / config["repository"]
         require_equal("repository path", config["repository"], "external/pi")
         regression = config["regression"]

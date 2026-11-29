@@ -478,7 +478,7 @@ fn spill_output(text: &str) -> Result<std::path::PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `truncateOutput` (execute.ts:449-479).
+/// `truncateOutput` (execute.ts:483-506 at Pi v1.7.0).
 fn truncate_output(
     items: Vec<ToolResultContent>,
     max_tokens: usize,
@@ -641,7 +641,7 @@ fn format_output(output: Vec<CodemodeOutputItem>) -> Vec<ToolResultContent> {
 }
 
 /// Join adjacent text items into one, each part starting on its own line
-/// (`joinAdjacentText`, execute.ts:341-374). The separator check looks at the
+/// (`joinAdjacentText`, execute.ts:382-406 at Pi v1.7.0). The separator check looks at the
 /// last non-empty part, not the joined text: reading the end of a growing
 /// concatenation copies it on every item, which is quadratic (#10678).
 fn join_adjacent_text(items: Vec<ToolResultContent>) -> Vec<ToolResultContent> {
@@ -704,7 +704,7 @@ fn save_images(items: Vec<ToolResultContent>) -> Vec<ToolResultContent> {
 }
 
 /// Values of `load()`: the `codemode-store` entries on the branch, applied
-/// from the root (execute.ts:293-305).
+/// from the root (execute.ts:327-337 at Pi v1.7.0).
 fn read_codemode_store(entries: &[SessionEntryInfo]) -> Value {
     let mut store: serde_json::Map<String, Value> = serde_json::Map::new();
     for entry in entries {
@@ -728,7 +728,7 @@ fn read_codemode_store(entries: &[SessionEntryInfo]) -> Value {
     Value::Object(store)
 }
 
-/// `isNamespaceName` (execute.ts:658-668).
+/// `isNamespaceName` (execute.ts:692-697 at Pi v1.7.0).
 fn namespace_suffix(name: &str) -> Option<&str> {
     name.rfind("__")
         .map(|index| &name[index + 2..])
@@ -1347,7 +1347,7 @@ pub async fn execute_codemode(
     };
 
     // Show the script as running before its first nested call, so the row's
-    // timer starts (execute.ts:515-517).
+    // timer starts (execute.ts:549-551 at Pi v1.7.0).
     publish();
 
     let callable = callable_tools(&options.api);

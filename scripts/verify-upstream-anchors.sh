@@ -5,8 +5,12 @@
 # Earlier pin bumps moved these lines repeatedly. The v1.4.0 -> v1.5.2 bump
 # (V19-00, ADR-0048) moved them again; the table below was relocated by symbol
 # against the b4afdddf checkout. V18-03 removed MCP_TYPESCRIPT_PREAMBLE and
-# mcpStructuredContentSchema with their upstream counterparts; the table now
-# binds the v1.5.2 declaration, worker-admission and MCP result-schema symbols.
+# mcpStructuredContentSchema with their upstream counterparts. The v1.5.2 ->
+# v1.7.0 bump (V110-00, ADR-0051) moved eight anchors: six relocated by symbol
+# inside the same files, and the two MCP result-schema symbols
+# (createMcpResultSchema, relocateSchema) moved upstream into
+# packages/mcp/src/result-schema.ts (commit 1acc72acd), so their rows now bind
+# that file. No row was fabricated for a vanished symbol.
 # This check binds each
 # comment to the pinned checkout in both directions:
 #   1. the rpi source still cites the expected `(<basename>:<range>)`, and
@@ -62,9 +66,9 @@ crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensio
 crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:146-152@function toModelInfo
 crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:176-237@function checkClassifierContext
 crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:238-258@function checkImagesContext
-crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:449-479@function truncateOutput
-crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:293-305@function readCodemodeStore
-crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:658-668@function isNamespaceName
+crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:483-506@function truncateOutput
+crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:327-337@function readCodemodeStore
+crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:692-697@function isNamespaceName
 crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:669-741@function createDiscoveryGlobals
 crates/rpi-codemode/src/source.rs@packages/codemode/src/source.ts@source.ts:11@CODEMODE_OPTIONS_PREFIX
 crates/rpi-codemode/src/source.rs@packages/codemode/src/source.ts@source.ts:18-30@CODEMODE_SOURCE_GRAMMAR
@@ -119,7 +123,7 @@ crates/rpi/src/extensions/codemode/description.rs@packages/coding-agent/src/exte
 crates/rpi/src/extensions/codemode/description.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:228-276@export function createCodemodeDescription
 crates/rpi/src/extensions/codemode/description.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:308-318@function describeOutput
 crates/rpi/src/extensions/codemode/description.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:354-357@function describeScriptCall
-crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/core/settings-schema.ts@settings-schema.ts:482@export interface CodemodeSettings
+crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/core/settings-schema.ts@settings-schema.ts:505@export interface CodemodeSettings
 crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/extensions/codemode/index.ts@index.ts:20-30@function readMode
 crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/core/agent-session.ts@agent-session.ts:1579-1592@getAllTools
 crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:78-83@export const codemodeSchema
@@ -136,13 +140,13 @@ crates/rpi-codemode/src/source.rs@packages/codemode/src/source.ts@source.ts:101-
 crates/rpi-codemode/src/runtime/host.rs@packages/codemode/src/runtime/host.ts@host.ts:20-46@acquireWorker
 crates/rpi-codemode/src/types.rs@packages/codemode/src/types.ts@types.ts:149-155@acquireWorker
 crates/rpi/src/extensions/codemode/workers.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:55-110@function reserveCodemodeWorker
-crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:341-374@function joinAdjacentText
-crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:515-517@publish\(\);
+crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:382-406@function joinAdjacentText
+crates/rpi/src/extensions/codemode/execute.rs@packages/coding-agent/src/extensions/codemode/execute.ts@execute.ts:549-551@publish\(\);
 crates/rpi/src/extensions/mcp/ui.rs@packages/coding-agent/src/extensions/mcp/index.ts@index.ts:1191-1209@await waitForServers
 crates/rpi-mcp/src/types.rs@packages/mcp/src/client.ts@client.ts:143-150@function validateCallToolResult
 crates/rpi/src/modes/interactive/tool_renderers/render_utils.rs@packages/coding-agent/src/core/tools/render-utils.ts@render-utils.ts:146-170@export function toolTimerText
-crates/rpi/src/extensions/mcp/tools.rs@packages/coding-agent/src/extensions/mcp/tools.ts@tools.ts:135-152@export function createMcpResultSchema
-crates/rpi/src/extensions/mcp/tools.rs@packages/coding-agent/src/extensions/mcp/tools.ts@tools.ts:111-130@function relocateSchema
+crates/rpi/src/extensions/mcp/tools.rs@packages/mcp/src/result-schema.ts@result-schema.ts:26-42@export function createMcpResultSchema
+crates/rpi/src/extensions/mcp/tools.rs@packages/mcp/src/result-schema.ts@result-schema.ts:62-81@function relocateSchema
 crates/rpi/src/extensions/codemode/tool.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:416-419@function getScriptReach
 ANCHORS
 

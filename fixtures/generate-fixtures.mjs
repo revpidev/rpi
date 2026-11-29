@@ -2,8 +2,8 @@
 /**
  * Rpi fixtures generator (runbook step: see fixtures/README.md §2).
  *
- * Runs the pinned upstream Pi from UPSTREAM.md (currently Pi v1.5.2,
- * external/pi @ b4afdddf) with the faux provider and fixed prompt scripts over
+ * Runs the pinned upstream Pi from UPSTREAM.md (currently Pi v1.7.0,
+ * external/pi @ fb0fe823) with the faux provider and fixed prompt scripts over
  * the SDK (`createAgentSession`),
  * then exports, per scenario:
  *   - `session.jsonl`  — the real on-disk session file (file-backed SessionManager)

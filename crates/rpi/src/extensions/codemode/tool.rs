@@ -29,7 +29,7 @@ pub const CODEMODE_STORE_ENTRY_TYPE: &str = "codemode-store";
 /// Default for `inlineBudget`, in estimated tokens.
 pub const DEFAULT_CODEMODE_INLINE_BUDGET: usize = 3000;
 
-/// `codemode.mode` / `codemode.inlineBudget` types (settings-schema.ts:482).
+/// `codemode.mode` / `codemode.inlineBudget` types (settings-schema.ts:505 at Pi v1.7.0).
 /// The key registration/validation lives in the settings manager (V16-13
 /// FR-D R1/R2); these re-exports keep the codemode consumer surface stable.
 pub use crate::core::settings_manager::{CodemodeMode, CodemodeSettings};

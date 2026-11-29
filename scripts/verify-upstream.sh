@@ -39,8 +39,9 @@ if [[ -z "$EXPECTED" ]]; then
 fi
 check_pin external/pi "$EXPECTED"
 
-# V19-00: verify both the retired regression track and the current target
-# track, including their immutable source trees and the reviewed range.
+# V110-00: verify both the retired regression track (v1.5.2) and the current
+# target track (v1.7.0), including their immutable source trees and the
+# reviewed range.
 python3 scripts/verify-pi-tracks.py
 
 # Plugin reference pins: one `| \`external/<name>\` | \`<sha>\` |` row per
