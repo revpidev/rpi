@@ -210,14 +210,27 @@ pub fn render_subagent_tool_result(result: &Value, options: &Value, call_args: &
             }
         }
         _ => {
-            // Single: everything merged onto the main lines. No rows yet
-            // (management actions, pre-first-frame partials) → the fallback
-            // running view named after the delegated agent, not a bare
-            // "subagent".
+            // Single: everything merged onto the main lines. No rows yet →
+            // the fallback view named after the delegated agent, not a bare
+            // "subagent". V110-03 FR-B (R5.2.1): only a partial frame is
+            // running; a settled row-less result (management action,
+            // single-mode error/success via ToolOutcome::text/error, whose
+            // details are always `{mode, results: []}`) projects its result
+            // text — the 2026-11-29 live defect rendered a rejected `stop`
+            // as `⠋ subagent · running` with the error nowhere in sight.
+            let result_text = result_text(result);
             let child = results
                 .first()
                 .map(|entry| child_view(entry, progress.first(), is_partial))
-                .unwrap_or_else(|| ChildView::running(fallback_agent, 0));
+                .unwrap_or_else(|| {
+                    if is_partial {
+                        ChildView::running(fallback_agent, 0)
+                    } else if is_error {
+                        ChildView::terminal_error(fallback_agent, &result_text)
+                    } else {
+                        ChildView::terminal_done(fallback_agent, &result_text)
+                    }
+                });
             lines.push((
                 format!("{} {} · {}", child.glyph, child.agent, child.status_text),
                 child.tone,
@@ -241,15 +254,33 @@ pub fn render_subagent_tool_result(result: &Value, options: &Value, call_args: &
         }
     }
 
-    // Expanded: the recent-output tail window.
+    // Expanded: the recent-output tail window (or, V110-03 FR-B R2, the
+    // full result text of a row-less settled card).
     if expanded {
-        let tail = expanded_tail(result, &results, is_partial);
+        let tail = if results.is_empty() && !is_partial {
+            result_text(result).trim_end().to_string()
+        } else {
+            expanded_tail(result, &results, is_partial)
+        };
         if !tail.is_empty() {
             lines.push((tail, "toolOutput"));
         }
     }
 
     card_tree(lines)
+}
+
+/// The tool result's text: `content[0].text` (upstream `content` is a
+/// one-element text array for every `subagent` outcome).
+fn result_text(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Wrap `(text, fg)` rows into the card's column tree (every row truncates).
@@ -320,6 +351,33 @@ impl ChildView {
             agent: agent.to_string(),
             status_text: "running".to_string(),
             tone: "accent",
+            stats: None,
+            activity: None,
+        }
+    }
+
+    /// V110-03 FR-B (R5.2.1): a settled row-less result (management action,
+    /// single-mode error) projected as a terminal error — `✗ <agent> ·
+    /// <first line of the text, 256-byte bound>` in the error tone.
+    fn terminal_error(agent: &str, text: &str) -> Self {
+        ChildView {
+            glyph: "✗".to_string(),
+            agent: agent.to_string(),
+            status_text: truncate_utf8_bytes(first_line(text.trim()), 256),
+            tone: "error",
+            stats: None,
+            activity: None,
+        }
+    }
+
+    /// V110-03 FR-B (R5.2.1): a settled row-less success — `✓ <agent> ·
+    /// <first line of the text>` in the success tone.
+    fn terminal_done(agent: &str, text: &str) -> Self {
+        ChildView {
+            glyph: "✓".to_string(),
+            agent: agent.to_string(),
+            status_text: truncate_utf8_bytes(first_line(text.trim()), 256),
+            tone: "success",
             stats: None,
             activity: None,
         }
@@ -1108,5 +1166,152 @@ mod tests {
                 .any(|(text, fg)| text.contains("l3") && fg == "toolOutput"),
             "{lines:?}"
         );
+    }
+
+    // ===== V110-03 FR-B (R5.2): management / row-less terminal cards =====
+
+    /// The 2026-11-29 live-session defect: a completed management action
+    /// carries no result rows, and the card unconditionally fell back to the
+    /// running projection — a rejected `stop` (no `id`) rendered as
+    /// `⠋ subagent · running` with the error text nowhere in sight.
+    #[test]
+    fn row_less_terminal_error_card_is_visible_not_running() {
+        let text = "action \"stop\" requires the background run id (use { id }).";
+        let result = json!({
+            "content": [{ "type": "text", "text": text }],
+            "details": { "mode": "single", "results": [] },
+            "isError": true,
+        });
+        let tree = render_subagent_tool_result(&result, &json!({}), &json!({ "action": "stop" }));
+        let lines = card_lines(&tree);
+        assert_eq!(
+            lines[0],
+            (format!("✗ subagent · {text}"), "error".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|(text, _)| text.contains("running")),
+            "a terminal error must not render a spinner: {lines:?}"
+        );
+        // Expanded carries the full result text.
+        let tree = render_subagent_tool_result(
+            &result,
+            &json!({ "expanded": true }),
+            &json!({ "action": "stop" }),
+        );
+        let lines = card_lines(&tree);
+        assert!(
+            lines
+                .iter()
+                .any(|(line, fg)| line == text && fg == "toolOutput"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn row_less_terminal_success_card_is_done_with_the_first_line() {
+        let result = json!({
+            "content": [{
+                "type": "text",
+                "text": "Background runs:\n- 11fb4870 mode=single state=stopped\n- 72ec93a4 mode=chain state=stopped",
+            }],
+            "details": { "mode": "management", "results": [] },
+        });
+        let tree = render_subagent_tool_result(&result, &json!({}), &json!({ "action": "status" }));
+        let lines = card_lines(&tree);
+        assert_eq!(
+            lines[0],
+            (
+                "✓ subagent · Background runs:".to_string(),
+                "success".to_string()
+            ),
+            "{lines:?}"
+        );
+        // Expanded shows every result line, not just the head.
+        let tree = render_subagent_tool_result(
+            &result,
+            &json!({ "expanded": true }),
+            &json!({ "action": "status" }),
+        );
+        let lines = card_lines(&tree);
+        let expanded = lines
+            .iter()
+            .filter(|(_, fg)| fg == "toolOutput")
+            .map(|(text, _)| text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            expanded.contains("- 11fb4870 mode=single state=stopped")
+                && expanded.contains("- 72ec93a4 mode=chain state=stopped"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn row_less_error_first_line_is_bounded_to_256_bytes() {
+        let over = format!("{}é", "e".repeat(255));
+        let result = json!({
+            "content": [{ "type": "text", "text": format!("{over}\nsecond line") }],
+            "details": { "mode": "single", "results": [] },
+            "isError": true,
+        });
+        let tree = render_subagent_tool_result(&result, &json!({}), &json!({ "action": "stop" }));
+        let lines = card_lines(&tree);
+        let status = lines[0].0.trim_start_matches("✗ subagent · ");
+        assert!(status.len() <= 256, "{} bytes: {status}", status.len());
+        assert!(status.ends_with('…'), "{status}");
+        assert!(!status.contains("second"), "first line only: {status}");
+    }
+
+    #[test]
+    fn row_less_partial_frame_keeps_the_spinner() {
+        // Only a partial frame may show running; the args' agent names it.
+        let result = json!({
+            "content": [],
+            "details": { "mode": "single", "results": [] },
+        });
+        let tree = render_subagent_tool_result(
+            &result,
+            &json!({ "isPartial": true }),
+            &json!({ "agent": "scout" }),
+        );
+        let lines = card_lines(&tree);
+        assert!(lines[0].0.contains("scout · running"), "{lines:?}");
+        assert_eq!(lines[0].1, "accent");
+        assert!(SPINNER_FRAMES.contains(&lines[0].0.split(' ').next().unwrap()));
+    }
+
+    #[test]
+    fn row_less_single_mode_error_card_is_visible() {
+        // `mode:"single"` (ToolOutcome::error default details) shares the branch.
+        let result = json!({
+            "content": [{ "type": "text", "text": "No active background run matches 'nope'." }],
+            "details": { "mode": "single", "results": [] },
+            "isError": true,
+        });
+        let tree =
+            render_subagent_tool_result(&result, &json!({}), &json!({ "action": "interrupt" }));
+        let lines = card_lines(&tree);
+        assert_eq!(
+            lines[0],
+            (
+                "✗ subagent · No active background run matches 'nope'.".to_string(),
+                "error".to_string()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn rows_still_win_over_the_row_less_projection() {
+        // Composite and single cards with rows are unchanged by FR-B.
+        let details = json!({
+            "mode": "single",
+            "results": [{ "agent": "researcher", "exitCode": 0, "finalOutput": "ok" }],
+        });
+        let tree =
+            render_subagent_tool_result(&json!({"details": details}), &json!({}), &json!({}));
+        let lines = card_lines(&tree);
+        assert!(lines[0].0.starts_with("✓ researcher · Done"), "{lines:?}");
     }
 }
