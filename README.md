@@ -214,8 +214,6 @@ Configuration lives in `~/.rpi/agent/` (or `RPI_CODING_AGENT_DIR`); project-loca
 | `RPI_VERSION_CHECK_URL` | `https://revpi.dev/api/latest-version` | Update probe endpoint; literal `off` disables |
 | `RPI_MODEL_CATALOG_URL` | `https://revpi.dev` | Remote model catalog base URL; literal `off` disables |
 | `RPI_REGISTRY_URL` | `https://revpi.dev` | Extension registry base URL; literal `off` disables |
-| `RPI_TELEMETRY_URL` | `https://revpi.dev/api/report-install` | Install-count telemetry endpoint; literal `off` disables |
-| `RPI_TELEMETRY` | — | Force telemetry on/off (`1/true/yes` or `0/false/no`) |
 | `RPI_SHARE_VIEWER_URL` | `https://revpi.dev/session` | Session share viewer; literal `off` disables |
 | `RPI_CODEMODE_MAX_WORKERS` | `2` | Maximum codemode workers alive at once in this process; further scripts wait for a free worker |
 | `RPI_CODING_AGENT_DIR` | `~/.rpi/agent` | Config/state directory |
@@ -227,7 +225,7 @@ Configuration lives in `~/.rpi/agent/` (or `RPI_CODING_AGENT_DIR`); project-loca
 | `RPI_HYPERLINKS` / `RPI_IMAGE_PROTOCOL` / `RPI_TRUE_COLOR` | auto-detect | Terminal capability overrides |
 | `MALLOC_ARENA_MAX` | `1` on Linux GNU; libc default elsewhere | Positive 32-bit integer override for glibc malloc arenas; invalid values warn and fall back to `1`. The default is applied with `mallopt` and is not exported to child processes |
 
-The same URLs can be set as `versionCheckUrl`, `modelCatalogUrl`, `telemetryUrl`, and `registryUrl` in `settings.json`; environment variables take precedence.
+The same URLs can be set as `versionCheckUrl`, `modelCatalogUrl`, and `registryUrl` in `settings.json`; environment variables take precedence. Install telemetry (`RPI_TELEMETRY`, `RPI_TELEMETRY_URL`, `enableInstallTelemetry`, `telemetryUrl` and the `/api/report-install` ping) was removed in v0.1.10; old settings that still carry those keys load unchanged and drop them on the next save.
 
 Add `$schema` to a configuration file for editor completion and validation. The schemas are generated from the same pinned models the loader uses and served from `revpi.dev`:
 
@@ -244,7 +242,6 @@ Add `$schema` to a configuration file for editor completion and validation. The 
 | `GET /api/models/providers/{id}` | Per-provider model catalog overlay (`{"models":[...]}`); 404 means "no overlay, use built-in data" |
 | `GET /api/latest-version` / `GET /api/latest-rc-version.json` | Stable / RC version check (`{"version","packageName","note"}`) — powers the update banner and `--rc` |
 | `GET /schemas/{settings,models,keybindings,theme}.schema.json` | Configuration JSON Schemas referenced by `$schema` (served as `application/json`) |
-| `POST /api/report-install` | Optional install-count telemetry (204) |
 | `GET /api/extensions/index.json` | Extension index used by the directory page and `rpi install` |
 | `GET /api/extensions/{name}.json` | Per-extension version matrix used by `rpi install` |
 | `GET /api/extensions/allowlist.json` | Repository allowlist for the extension download proxy |

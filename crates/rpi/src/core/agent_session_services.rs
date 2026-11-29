@@ -145,11 +145,11 @@ pub async fn create_agent_session_services(
                 .settings_manager
                 .as_ref()
                 .and_then(|manager| manager.get_model_catalog_url());
-            let identity = options.settings_manager.as_ref().map(|settings| {
-                rpi_ai::utils::identity::ClientIdentity::new(
-                    crate::config::VERSION,
-                    crate::core::telemetry::is_install_telemetry_enabled(settings),
-                )
+            // `getClientIdentity()` (client-identity.ts @ fb0fe823): the CLI
+            // agent attribution is unconditional now that install telemetry
+            // is gone (V110-02 FR-A).
+            let identity = options.settings_manager.as_ref().map(|_| {
+                rpi_ai::utils::identity::ClientIdentity::new(crate::config::VERSION, true)
             });
             ModelRuntime::create(CreateModelRuntimeOptions {
                 catalog_base_url,

@@ -214,8 +214,6 @@ rpi auth logout <provider>   # 删除 provider 凭据
 | `RPI_VERSION_CHECK_URL` | `https://revpi.dev/api/latest-version` | 更新探测端点；字面量 `off` 关闭 |
 | `RPI_MODEL_CATALOG_URL` | `https://revpi.dev` | 远程模型目录基址；字面量 `off` 关闭 |
 | `RPI_REGISTRY_URL` | `https://revpi.dev` | 扩展 registry 基址；字面量 `off` 关闭 |
-| `RPI_TELEMETRY_URL` | `https://revpi.dev/api/report-install` | 安装计数遥测端点；字面量 `off` 关闭 |
-| `RPI_TELEMETRY` | — | 强制开启/关闭遥测（`1/true/yes` 或 `0/false/no`） |
 | `RPI_SHARE_VIEWER_URL` | `https://revpi.dev/session` | 会话分享查看页；字面量 `off` 关闭 |
 | `RPI_CODEMODE_MAX_WORKERS` | `2` | 本进程内同时存活的 codemode worker 上限；超出的脚本等待空闲 worker |
 | `RPI_CODING_AGENT_DIR` | `~/.rpi/agent` | 配置与状态目录 |
@@ -227,7 +225,7 @@ rpi auth logout <provider>   # 删除 provider 凭据
 | `RPI_HYPERLINKS` / `RPI_IMAGE_PROTOCOL` / `RPI_TRUE_COLOR` | 自动探测 | 终端能力覆盖 |
 | `MALLOC_ARENA_MAX` | Linux GNU 为 `1`；其他平台沿用 libc 默认值 | 以 32 位正整数覆盖 glibc malloc arena 上限；非法值会警告并回退为 `1`。默认值通过 `mallopt` 设置，不会导出给子进程 |
 
-同样的 URL 也可在 `settings.json` 中以 `versionCheckUrl`、`modelCatalogUrl`、`telemetryUrl`、`registryUrl` 设置；环境变量优先。
+同样的 URL 也可在 `settings.json` 中以 `versionCheckUrl`、`modelCatalogUrl`、`registryUrl` 设置；环境变量优先。安装遥测（`RPI_TELEMETRY`、`RPI_TELEMETRY_URL`、`enableInstallTelemetry`、`telemetryUrl` 与 `/api/report-install` 上报）已在 v0.1.10 移除；旧 settings 中残留的这些键照常加载，并在下次保存时丢弃。
 
 在配置文件里加上 `$schema` 即可获得编辑器补全与校验。四份 schema 与加载器使用同一份生成定义，统一发布在 `revpi.dev`：
 
@@ -244,7 +242,6 @@ rpi auth logout <provider>   # 删除 provider 凭据
 | `GET /api/models/providers/{id}` | 各服务商的模型目录 overlay（`{"models":[...]}`）；404 表示"无 overlay，用内置数据" |
 | `GET /api/latest-version` / `GET /api/latest-rc-version.json` | 稳定 / RC 版本检查（`{"version","packageName","note"}`）——驱动更新横幅与 `--rc` |
 | `GET /schemas/{settings,models,keybindings,theme}.schema.json` | `$schema` 引用的配置 JSON Schema（以 `application/json` 提供） |
-| `POST /api/report-install` | 可选的安装计数遥测（204） |
 | `GET /api/extensions/index.json` | 扩展索引，供目录页与 `rpi install` 使用 |
 | `GET /api/extensions/{name}.json` | 单扩展版本矩阵，供 `rpi install` 解析版本 |
 | `GET /api/extensions/allowlist.json` | 扩展下载代理的仓库白名单 |

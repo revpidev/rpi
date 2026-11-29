@@ -48,7 +48,6 @@ pub mod share;
 pub mod skills;
 pub mod slash_commands;
 pub mod system_prompt;
-pub mod telemetry;
 pub mod themes;
 pub mod tool_names;
 pub mod tool_paths;

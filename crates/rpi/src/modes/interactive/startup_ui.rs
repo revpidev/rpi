@@ -1,6 +1,6 @@
-//! Port of `cli/startup-ui.ts` @ pi 0.82.1 (2efa728): the first-time setup
-//! dialog shown before the interactive mode when no settings file exists yet
-//! (main.ts:563-565, startup-ui.ts:115-132, 166-205).
+//! Port of `cli/startup-ui.ts` @ pi v1.7.0 (`fb0fe823`): the first-time
+//! setup dialog shown before the interactive mode when no settings file
+//! exists yet (main.ts:732-734, startup-ui.ts:151-227).
 //!
 //! Intentional differences:
 //! - `isOfficialDistribution` (startup-ui.ts:36-42) is trivially true: the
@@ -11,11 +11,17 @@
 //!   of resolved packages.
 //! - The terminal used by the dialog is injectable for tests (the
 //!   `with_terminal` variant); production uses a `ProcessTerminal`.
-//! - Upstream 0.82.1 has no analytics sender: `enableAnalytics` (opt-in,
-//!   default false) and the generated `trackingId` are persisted only, so
-//!   there is nothing to send here (verified against the pinned tree —
+//! - Upstream has no analytics sender: `enableAnalytics` (opt-in, default
+//!   false) and the generated `trackingId` are persisted only, so there is
+//!   nothing to send here (verified against the pinned tree —
 //!   `getEnableAnalytics` has no consumer outside settings/first-time
-//!   setup). The install ping is `core::telemetry` (T14-W6a).
+//!   setup). Install telemetry (the `/api/report-install` ping) was removed
+//!   upstream in v1.7.0 (`484da3a86`) and in rpi with V110-02 FR-A.
+//! - `f8149d1ab` (v1.7.0): first-time setup asks only about analytics; the
+//!   theme defaults to the system theme. The dialog is rendered with the
+//!   detected terminal appearance (dark/light built-in) instead of the
+//!   upstream system-theme object, which rpi's interactive mode resolves
+//!   after startup.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +34,7 @@ use rpi_tui::tui_handle::TuiHandle;
 use rpi_tui::tui_main_screen::TuiMainScreen;
 
 use crate::core::agent_session_runtime::AgentSessionRuntime;
-use crate::core::themes::{get_available_themes, load_theme};
+use crate::core::themes::load_theme;
 use crate::error::RpiError;
 
 use super::components::extension_selector::ExtensionSelectorComponent;
@@ -41,7 +47,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// `shouldRunFirstTimeSetup` (startup-ui.ts:115-132): the setup runs when
+/// `shouldRunFirstTimeSetup` (startup-ui.ts:151-170 @ fb0fe823): the setup runs when
 /// this is an official distribution (always true for the rpi binary), the
 /// experimental flag is set, no agent-dir env override is in effect, and the
 /// global `settings.json` does not exist yet. Mirrors upstream's
@@ -93,12 +99,12 @@ impl Focusable for SetupRegion {
     }
 }
 
-/// `showFirstTimeSetup` (startup-ui.ts:166-205) on the process terminal.
+/// `showFirstTimeSetup` (startup-ui.ts:202-227 @ fb0fe823) on the process terminal.
 pub(crate) async fn run_first_time_setup(runtime: &AgentSessionRuntime) -> Result<bool, RpiError> {
     run_first_time_setup_with_terminal(runtime, Box::new(ProcessTerminal::new())).await
 }
 
-/// `showFirstTimeSetup` (startup-ui.ts:166-205) on an injected terminal
+/// `showFirstTimeSetup` (startup-ui.ts:202-227 @ fb0fe823) on an injected terminal
 /// (test injection point). Returns `Ok(true)` when the user completed the
 /// setup (settings persisted), `Ok(false)` when it was skipped or cancelled.
 pub(crate) async fn run_first_time_setup_with_terminal(
@@ -174,11 +180,6 @@ pub(crate) async fn run_first_time_setup_with_terminal(
     let mut cancel_tx = Some(cancel_tx);
     let component = Arc::new(Mutex::new(FirstTimeSetupComponent::new(
         setup_theme,
-        get_available_themes()
-            .into_iter()
-            .map(|info| info.name)
-            .collect(),
-        Some(detected_name.to_string()),
         Box::new(move |result: FirstTimeSetupResult| {
             if let Some(tx) = submit_tx.take() {
                 let _ = tx.send(Some(result));
@@ -190,18 +191,6 @@ pub(crate) async fn run_first_time_setup_with_terminal(
             }
         }),
     )));
-
-    // Theme preview (startup-ui.ts:191-194): swap the dialog's render theme
-    // and repaint.
-    let preview_component = Arc::clone(&component);
-    let preview_ui = ui.clone();
-    lock(&component).on_theme_preview = Some(Box::new(move |name: &str| {
-        if let Ok(theme) = load_theme(name, Some(crate::core::themes::terminal_color_mode())) {
-            lock(&preview_component).set_theme(Arc::new(theme));
-        }
-        preview_ui.invalidate();
-        preview_ui.request_render(false);
-    }));
 
     let entry = shared_component_from_boxed(Box::new(SetupRegion(Arc::clone(&component))));
     ui.add_child(entry.clone());
@@ -218,11 +207,9 @@ pub(crate) async fn run_first_time_setup_with_terminal(
     ui.stop(TuiStopOptions::default());
 
     if let Some(result) = completed {
-        // Persist the result (startup-ui.ts:176-179).
-        session.settings_manager(|settings| {
-            settings.set_theme(&result.theme);
-            settings.set_enable_analytics(result.analytics);
-        });
+        // Persist the result (startup-ui.ts:211-214 @ fb0fe823): only the
+        // analytics opt-in; the theme keeps its default (system).
+        session.settings_manager(|settings| settings.set_enable_analytics(result.analytics));
         Ok(true)
     } else {
         Ok(false)
@@ -449,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // test env-guard held across awaits
-    async fn first_time_setup_submit_persists_theme_and_analytics() {
+    async fn first_time_setup_submit_persists_analytics_and_leaves_the_theme_default() {
         let _env_guard = lock(&crate::modes::interactive::test_support::TEST_ENV_LOCK);
         let _experimental = EnvGuard::set(crate::core::environment::ENV_EXPERIMENTAL, "1");
         let _agent_dir = EnvGuard::remove(crate::config::ENV_AGENT_DIR);
@@ -464,13 +451,12 @@ mod tests {
 
         // Wait for the TUI to start and the detection timeout to elapse
         // (the test terminal never replies to OSC/DSR queries, so detection
-        // resolves via the Tui's query deadline after ~100ms), then walk the
-        // two-step dialog: theme → analytics → submit.
+        // resolves via the Tui's query deadline after ~100ms), then submit
+        // the single-step analytics dialog.
         while !terminal.is_started() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
-        terminal.feed("\r");
         terminal.feed("\r");
 
         let completed = setup.await.expect("setup task").expect("no setup error");
@@ -479,13 +465,9 @@ mod tests {
         let (theme, analytics) = harness
             .session
             .settings_manager(|settings| (settings.get_theme(), settings.get_enable_analytics()));
-        // The submitted theme follows the detected terminal appearance
-        // (built-in themes only; the harness terminal can't answer queries,
-        // so it's the env/fallback branch — either built-in is valid).
-        assert!(
-            matches!(theme.as_deref(), Some("dark" | "light")),
-            "theme persisted, got {theme:?}"
-        );
+        // f8149d1ab: the dialog no longer picks a theme; the setting stays
+        // unset so the system theme (the default) applies.
+        assert_eq!(theme, None, "no theme persisted by first-time setup");
         assert!(analytics, "analytics opt-in persisted (default selection)");
     }
 

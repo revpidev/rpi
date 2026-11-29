@@ -123,12 +123,6 @@
       ],
       "default": null
     },
-    "showCacheMissNotices": {
-      "type": [
-        "boolean"
-      ],
-      "default": null
-    },
     "externalEditor": {
       "type": [
         "string"
@@ -173,12 +167,6 @@
       "default": null
     },
     "collapseChangelog": {
-      "type": [
-        "boolean"
-      ],
-      "default": null
-    },
-    "enableInstallTelemetry": {
       "type": [
         "boolean"
       ],
@@ -351,6 +339,15 @@
       ],
       "default": null
     },
+    "notices": {
+      "description": "Which transcript notices to show (replaces the legacy `showCacheMissNotices` setting).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NoticeSettings"
+        }
+      ],
+      "default": null
+    },
     "codemode": {
       "anyOf": [
         {
@@ -464,12 +461,6 @@
       "default": null
     },
     "versionCheckUrl": {
-      "type": [
-        "string"
-      ],
-      "default": null
-    },
-    "telemetryUrl": {
       "type": [
         "string"
       ],
@@ -995,6 +986,40 @@
       "properties": {
         "anthropicExtraUsage": {
           "description": "default: true",
+          "type": [
+            "boolean"
+          ],
+          "default": null
+        }
+      }
+    },
+    "NoticeSettings": {
+      "description": "`NoticeSettings` (settings-schema.ts:148-174 @ fb0fe823): one boolean per\ntranscript notice kind — file shape. `None` means \"follow the default\"\n(all four default to `false`, settings-defaults.ts:55-60).",
+      "type": "object",
+      "properties": {
+        "cacheMisses": {
+          "description": "Show a notice when a response re-bills a significant part of the prompt cache.",
+          "type": [
+            "boolean"
+          ],
+          "default": null
+        },
+        "cacheWarming": {
+          "description": "Show the cost of cache warming requests.",
+          "type": [
+            "boolean"
+          ],
+          "default": null
+        },
+        "compactionCosts": {
+          "description": "Show the cost of compactions and branch summaries.",
+          "type": [
+            "boolean"
+          ],
+          "default": null
+        },
+        "reasoningDrops": {
+          "description": "Show a notice when a provider drops reasoning items from a request.",
           "type": [
             "boolean"
           ],

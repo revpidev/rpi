@@ -117,20 +117,6 @@ struct ReplayArgs {
 }
 
 #[derive(Default)]
-struct NoopReportInstallTransport;
-
-impl crate::core::telemetry::ReportInstallTransport for NoopReportInstallTransport {
-    fn get<'a>(
-        &'a self,
-        _url: &'a str,
-        _user_agent: &'a str,
-        _timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-#[derive(Default)]
 struct NoopLatestVersionTransport;
 
 impl crate::core::version_check::LatestVersionTransport for NoopLatestVersionTransport {
@@ -402,8 +388,6 @@ async fn build_mode(
         },
         Box::new(terminal.clone()),
     );
-    mode.ui_state
-        .set_report_install_transport(Arc::new(NoopReportInstallTransport));
     mode.ui_state
         .set_latest_version_transport(Arc::new(NoopLatestVersionTransport));
     mode.ui_state

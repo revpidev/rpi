@@ -146,10 +146,11 @@ pub async fn create_agent_session(
                 Some(&agent_dir),
                 SettingsManagerCreateOptions::default(),
             );
-            let identity = rpi_ai::utils::identity::ClientIdentity::new(
-                crate::config::VERSION,
-                crate::core::telemetry::is_install_telemetry_enabled(&settings_manager),
-            );
+            // `getClientIdentity()` (client-identity.ts @ fb0fe823): the CLI
+            // agent attribution is unconditional now that install telemetry
+            // is gone (V110-02 FR-A).
+            let identity =
+                rpi_ai::utils::identity::ClientIdentity::new(crate::config::VERSION, true);
             let runtime = match explicit_runtime {
                 Some(runtime) => runtime,
                 None => {

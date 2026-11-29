@@ -135,7 +135,7 @@ fn settings_schema_accepts_rpi_own_keys_and_share_destination() {
         "statusLine": {"type": "command", "command": "python3 statusline.py"},
         "usage": {"providers": {"deepseek": {"script": "deepseek.py"}}},
         "modelCatalogUrl": "https://revpi.dev/api/models",
-        "telemetryUrl": "",
+        "notices": {"cacheMisses": true, "reasoningDrops": false},
         "versionCheckUrl": "https://revpi.dev/api/latest-version.json"
     });
     assert!(
@@ -145,6 +145,61 @@ fn settings_schema_accepts_rpi_own_keys_and_share_destination() {
     );
     let bad = serde_json::json!({"sessionShareDestination": "elsewhere"});
     assert!(!validator.is_valid(&bad), "unknown destination rejected");
+}
+
+/// V110-02 FR-A (Pi v1.7.0 BREAKING, ADR-0051 decision 3): install telemetry
+/// is gone — the schema no longer declares `enableInstallTelemetry` or the
+/// rpi-specific `telemetryUrl`, and `notices` replaces `showCacheMissNotices`.
+/// Old settings that still carry the removed keys stay loadable through the
+/// unknown-key policy (the loader migrates `showCacheMissNotices` to
+/// `notices.*` and drops the telemetry keys on the next save).
+#[test]
+fn settings_schema_drops_install_telemetry_and_keeps_legacy_keys_loadable() {
+    let (schema, validator) = schema("settings.schema.json");
+    let properties = schema["properties"]
+        .as_object()
+        .expect("settings properties");
+    assert!(
+        !properties.contains_key("enableInstallTelemetry"),
+        "install telemetry setting removed"
+    );
+    assert!(
+        !properties.contains_key("telemetryUrl"),
+        "rpi-specific telemetry endpoint removed"
+    );
+    assert!(
+        !properties.contains_key("showCacheMissNotices"),
+        "legacy notice switch replaced by notices.*"
+    );
+    // `notices` is an optional object: `anyOf [NoticeSettings, null]` with
+    // the typed shape under `$defs`.
+    let notices = properties.get("notices").expect("notices object");
+    assert_eq!(
+        notices["anyOf"][0]["$ref"], "#/$defs/NoticeSettings",
+        "notices references the typed NoticeSettings definition"
+    );
+    let notice_keys = schema["$defs"]["NoticeSettings"]["properties"]
+        .as_object()
+        .expect("notices properties");
+    for key in [
+        "cacheMisses",
+        "cacheWarming",
+        "compactionCosts",
+        "reasoningDrops",
+    ] {
+        assert!(notice_keys.contains_key(key), "notices.{key} declared");
+    }
+
+    let legacy = serde_json::json!({
+        "enableInstallTelemetry": false,
+        "telemetryUrl": "off",
+        "showCacheMissNotices": true
+    });
+    assert!(
+        validator.is_valid(&legacy),
+        "legacy keys load through the unknown-key policy: {:?}",
+        validator.iter_errors(&legacy).collect::<Vec<_>>()
+    );
 }
 
 #[test]

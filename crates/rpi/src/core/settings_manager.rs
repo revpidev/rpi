@@ -275,6 +275,86 @@ pub struct WarningSettings {
     pub anthropic_extra_usage: Option<bool>,
 }
 
+/// `NoticeSettings` (settings-schema.ts:148-174 @ fb0fe823): one boolean per
+/// transcript notice kind — file shape. `None` means "follow the default"
+/// (all four default to `false`, settings-defaults.ts:55-60).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NoticeSettings {
+    /// Show a notice when a response re-bills a significant part of the prompt cache.
+    pub cache_misses: Option<bool>,
+    /// Show the cost of cache warming requests.
+    pub cache_warming: Option<bool>,
+    /// Show the cost of compactions and branch summaries.
+    pub compaction_costs: Option<bool>,
+    /// Show a notice when a provider drops reasoning items from a request.
+    pub reasoning_drops: Option<bool>,
+}
+
+/// The notice kinds of [`NoticeSettings`] (upstream `keyof NoticeSettings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoticeKey {
+    CacheMisses,
+    CacheWarming,
+    CompactionCosts,
+    ReasoningDrops,
+}
+
+impl NoticeKey {
+    /// The settings key as stored under `notices` (`cacheMisses` etc.).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeKey::CacheMisses => "cacheMisses",
+            NoticeKey::CacheWarming => "cacheWarming",
+            NoticeKey::CompactionCosts => "compactionCosts",
+            NoticeKey::ReasoningDrops => "reasoningDrops",
+        }
+    }
+}
+
+/// `NoticeSettings` with the defaults filled in (upstream
+/// `Required<NoticeSettings>`, the result of `getNotices()`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Notices {
+    pub cache_misses: bool,
+    pub cache_warming: bool,
+    pub compaction_costs: bool,
+    pub reasoning_drops: bool,
+}
+
+impl NoticeSettings {
+    /// `{ ...SETTINGS_DEFAULTS.notices, ...settings.notices }`: the stored
+    /// keys override the all-`false` defaults.
+    pub fn resolve(&self) -> Notices {
+        Notices {
+            cache_misses: self.cache_misses.unwrap_or(false),
+            cache_warming: self.cache_warming.unwrap_or(false),
+            compaction_costs: self.compaction_costs.unwrap_or(false),
+            reasoning_drops: self.reasoning_drops.unwrap_or(false),
+        }
+    }
+
+    /// The stored value of one key; `None` when it follows the default.
+    pub(crate) fn get(&self, key: NoticeKey) -> Option<bool> {
+        match key {
+            NoticeKey::CacheMisses => self.cache_misses,
+            NoticeKey::CacheWarming => self.cache_warming,
+            NoticeKey::CompactionCosts => self.compaction_costs,
+            NoticeKey::ReasoningDrops => self.reasoning_drops,
+        }
+    }
+
+    /// Store one key, leaving the others as they are.
+    pub(crate) fn set(&mut self, key: NoticeKey, shown: bool) {
+        match key {
+            NoticeKey::CacheMisses => self.cache_misses = Some(shown),
+            NoticeKey::CacheWarming => self.cache_warming = Some(shown),
+            NoticeKey::CompactionCosts => self.compaction_costs = Some(shown),
+            NoticeKey::ReasoningDrops => self.reasoning_drops = Some(shown),
+        }
+    }
+}
+
 /// `CodemodeMode = "on" | "only"` (settings-manager.ts:95-103 @ 8562bcf66):
 /// how the codemode tool presents tools while it is active. The key
 /// registers here (V16-13 FR-D R1); its presentation behavior is consumed
@@ -1214,6 +1294,31 @@ fn migrate_settings(fields: &mut Map<String, Value>) {
             Value::String(if websockets { "websocket" } else { "sse" }.to_string()),
         );
     }
+
+    // Migrate showCacheMissNotices -> notices.* (settings-manager.ts:412-424
+    // @ fb0fe823): a boolean legacy value seeds all four notice keys; keys
+    // already set under `notices` win. The legacy key is always removed.
+    if let Some(Value::Bool(shown)) = fields.get("showCacheMissNotices").cloned() {
+        let notices = fields
+            .get("notices")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut migrated = Map::new();
+        for key in [
+            "cacheMisses",
+            "cacheWarming",
+            "compactionCosts",
+            "reasoningDrops",
+        ] {
+            migrated.insert(key.to_string(), Value::Bool(shown));
+        }
+        for (key, value) in notices {
+            migrated.insert(key, value);
+        }
+        fields.insert("notices".to_string(), Value::Object(migrated));
+    }
+    fields.shift_remove("showCacheMissNotices");
 
     // Migrate old skills object format to new array format
     // (settings-manager.ts:394-413).
@@ -2283,13 +2388,33 @@ impl SettingsManager {
         self.settings.get_bool("hideThinkingBlock").unwrap_or(false)
     }
 
-    /// `getShowCacheMissNotices` (settings-manager.ts:850-852) —
-    /// default false ("show cache cost and provider recovery notices",
-    /// settings-manager.ts:108).
-    pub fn get_show_cache_miss_notices(&self) -> bool {
+    /// `getNotices()` (settings-manager.ts:1454-1456 @ fb0fe823): which
+    /// transcript notices to show, with the all-`false` defaults filled in.
+    pub fn get_notices(&self) -> Notices {
+        self.notice_settings().resolve()
+    }
+
+    /// The raw `notices` object as stored (keys not set are `None`).
+    pub fn notice_settings(&self) -> NoticeSettings {
         self.settings
-            .get_bool("showCacheMissNotices")
-            .unwrap_or(false)
+            .get("notices")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// `setNotice()` (settings-manager.ts:1458-1462 @ fb0fe823): show or
+    /// hide one transcript notice. Writes only that key, so the other
+    /// notices keep following their defaults.
+    pub fn set_notice(&mut self, key: NoticeKey, shown: bool) {
+        let mut notices: NoticeSettings = self
+            .global_settings
+            .get("notices")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        notices.set(key, shown);
+        self.global_settings.set("notices", json_value(&notices));
+        self.mark_modified("notices", Some(key.as_str()));
+        self.save();
     }
 
     /// `getExternalEditorCommand` (settings-manager.ts:854-864): non-blank
@@ -2316,14 +2441,6 @@ impl SettingsManager {
         self.global_settings
             .set("hideThinkingBlock", Value::Bool(hide));
         self.mark_modified("hideThinkingBlock", None);
-        self.save();
-    }
-
-    /// `setShowCacheMissNotices` (settings-manager.ts:872-876).
-    pub fn set_show_cache_miss_notices(&mut self, show: bool) {
-        self.global_settings
-            .set("showCacheMissNotices", Value::Bool(show));
-        self.mark_modified("showCacheMissNotices", None);
         self.save();
     }
 
@@ -2443,14 +2560,6 @@ impl SettingsManager {
         self.save();
     }
 
-    /// `getEnableInstallTelemetry` (settings-manager.ts:940-942) —
-    /// default true.
-    pub fn get_enable_install_telemetry(&self) -> bool {
-        self.settings
-            .get_bool("enableInstallTelemetry")
-            .unwrap_or(true)
-    }
-
     /// `versionCheckUrl` setting — rpi-specific (ADR-0002 §8, no upstream
     /// counterpart): overrides the version-check endpoint; `off` disables
     /// it. Resolution lives in [`crate::core::version_check`].
@@ -2458,26 +2567,11 @@ impl SettingsManager {
         self.settings.get_str("versionCheckUrl").map(str::to_string)
     }
 
-    /// `telemetryUrl` setting — rpi-specific (ADR-0002 §8): overrides the
-    /// install-telemetry endpoint; `off` disables it. Resolution lives in
-    /// [`crate::core::telemetry`].
-    pub fn get_telemetry_url(&self) -> Option<String> {
-        self.settings.get_str("telemetryUrl").map(str::to_string)
-    }
-
     /// `modelCatalogUrl` setting — rpi-specific (ADR-0002 §8): overrides the
     /// remote model catalog base URL; `off` disables it. Resolution lives in
     /// [`crate::core::remote_catalog_provider`].
     pub fn get_model_catalog_url(&self) -> Option<String> {
         self.settings.get_str("modelCatalogUrl").map(str::to_string)
-    }
-
-    /// `setEnableInstallTelemetry` (settings-manager.ts:944-948).
-    pub fn set_enable_install_telemetry(&mut self, enabled: bool) {
-        self.global_settings
-            .set("enableInstallTelemetry", Value::Bool(enabled));
-        self.mark_modified("enableInstallTelemetry", None);
-        self.save();
     }
 
     /// `getEnableAnalytics` (settings-manager.ts:950-952) — default false.
@@ -4760,6 +4854,64 @@ mod tests {
         assert_eq!(map["queueMode"], json!("all"));
     }
 
+    /// `migrateSettings` showCacheMissNotices → notices.* (settings-manager
+    /// ts:412-424 @ fb0fe823, Pi v1.6.1 BREAKING): a boolean legacy value seeds
+    /// all four keys, keys already set under `notices` win, and the legacy
+    /// key is always removed (also when it is not a boolean or absent).
+    #[test]
+    fn test_migrate_show_cache_miss_notices_to_notices() {
+        let mut map = json!({"showCacheMissNotices": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        migrate_settings(&mut map);
+        assert_eq!(
+            map["notices"],
+            json!({
+                "cacheMisses": true,
+                "cacheWarming": true,
+                "compactionCosts": true,
+                "reasoningDrops": true,
+            })
+        );
+        assert!(!map.contains_key("showCacheMissNotices"));
+
+        // Keys already set under `notices` win over the legacy value.
+        let mut map = json!({
+            "showCacheMissNotices": true,
+            "notices": {"cacheMisses": false, "reasoningDrops": false},
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        migrate_settings(&mut map);
+        assert_eq!(
+            map["notices"],
+            json!({
+                "cacheMisses": false,
+                "cacheWarming": true,
+                "compactionCosts": true,
+                "reasoningDrops": false,
+            })
+        );
+        assert!(!map.contains_key("showCacheMissNotices"));
+
+        // A non-boolean legacy value is dropped without seeding.
+        let mut map = json!({"showCacheMissNotices": "yes", "notices": {"cacheMisses": true}})
+            .as_object()
+            .unwrap()
+            .clone();
+        migrate_settings(&mut map);
+        assert_eq!(map["notices"], json!({"cacheMisses": true}));
+        assert!(!map.contains_key("showCacheMissNotices"));
+
+        // Nothing to migrate: the legacy key is simply absent afterwards.
+        let mut map = json!({"theme": "dark"}).as_object().unwrap().clone();
+        migrate_settings(&mut map);
+        assert!(!map.contains_key("notices"));
+        assert!(!map.contains_key("showCacheMissNotices"));
+    }
+
     #[test]
     fn test_migrate_websockets_bool_to_transport() {
         let mut map = json!({"websockets": true}).as_object().unwrap().clone();
@@ -5130,6 +5282,70 @@ mod tests {
         assert_eq!(manager.get_tracking_id().as_deref(), Some(first.as_str()));
     }
 
+    /// `getNotices()` / `setNotice()` (settings-manager.ts:1454-1462 @
+    /// fb0fe823): defaults are all `false`, `setNotice` writes only its own
+    /// key, and a migrated legacy value shows through as four enabled
+    /// notices.
+    #[test]
+    fn test_notices_defaults_set_single_key_and_migration() {
+        let dirs = test_dirs();
+        let mut manager = create(&dirs);
+        assert_eq!(manager.get_notices(), Notices::default());
+
+        manager.set_notice(NoticeKey::CompactionCosts, true);
+        assert_eq!(
+            manager.get_notices(),
+            Notices {
+                cache_misses: false,
+                cache_warming: false,
+                compaction_costs: true,
+                reasoning_drops: false,
+            }
+        );
+        let saved = read_json(&global_path(&dirs));
+        assert_eq!(
+            saved["notices"],
+            json!({"compactionCosts": true}),
+            "only the written key is persisted"
+        );
+
+        manager.set_notice(NoticeKey::CompactionCosts, false);
+        assert_eq!(saved["notices"]["cacheMisses"], Value::Null);
+        assert_eq!(
+            manager.get_notices(),
+            Notices {
+                compaction_costs: false,
+                ..Notices::default()
+            }
+        );
+
+        // Legacy file: migrated on load, legacy key gone after the next save.
+        let dirs = test_dirs();
+        write_json(
+            &global_path(&dirs),
+            json!({"showCacheMissNotices": true, "theme": "dark"}),
+        );
+        let mut manager = create(&dirs);
+        assert_eq!(
+            manager.get_notices(),
+            Notices {
+                cache_misses: true,
+                cache_warming: true,
+                compaction_costs: true,
+                reasoning_drops: true,
+            }
+        );
+        manager.set_theme("light");
+        let saved = read_json(&global_path(&dirs));
+        assert!(
+            !saved
+                .as_object()
+                .unwrap()
+                .contains_key("showCacheMissNotices")
+        );
+        assert_eq!(saved["notices"]["cacheMisses"], json!(true));
+    }
+
     /// The rpi-specific endpoint URL settings (ADR-0002 §8): absent by
     /// default, read as raw camelCase strings when present (disable/off
     /// semantics live in [`crate::config::resolve_endpoint`]).
@@ -5138,7 +5354,6 @@ mod tests {
         let dirs = test_dirs();
         let manager = create(&dirs);
         assert_eq!(manager.get_version_check_url(), None);
-        assert_eq!(manager.get_telemetry_url(), None);
         assert_eq!(manager.get_model_catalog_url(), None);
 
         let dirs = test_dirs();
@@ -5146,7 +5361,6 @@ mod tests {
             &global_path(&dirs),
             json!({
                 "versionCheckUrl": "https://mirror.test/latest",
-                "telemetryUrl": "off",
                 "modelCatalogUrl": "https://mirror.test",
             }),
         );
@@ -5155,7 +5369,6 @@ mod tests {
             manager.get_version_check_url().as_deref(),
             Some("https://mirror.test/latest")
         );
-        assert_eq!(manager.get_telemetry_url().as_deref(), Some("off"));
         assert_eq!(
             manager.get_model_catalog_url().as_deref(),
             Some("https://mirror.test")
@@ -5273,14 +5486,13 @@ mod tests {
             }
         );
         assert!(!manager.get_hide_thinking_block());
-        assert!(!manager.get_show_cache_miss_notices());
+        assert_eq!(manager.get_notices(), Notices::default());
         assert_eq!(manager.get_quiet_startup(), QuietStartup::False);
         assert_eq!(
             manager.get_default_project_trust(),
             DefaultProjectTrust::Ask
         );
         assert!(!manager.get_collapse_changelog());
-        assert!(manager.get_enable_install_telemetry());
         assert!(!manager.get_enable_analytics());
         assert_eq!(manager.get_tracking_id(), None);
         assert!(manager.get_enable_skill_commands());

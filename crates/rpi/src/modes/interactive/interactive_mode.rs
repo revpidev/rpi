@@ -1288,6 +1288,92 @@ enum CompactionCostKind {
     BranchSummary,
 }
 
+/// `ReasoningDropDiagnostic` (interactive-mode.ts:500-524 @ fb0fe823): one
+/// assistant diagnostic type that lists reasoning a provider withheld from
+/// the model — the provider name for the notice, the transformation `type`
+/// of a withheld block, and its singular/plural nouns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReasoningDropDiagnostic {
+    provider: &'static str,
+    dropped_type: &'static str,
+    noun: [&'static str; 2],
+}
+
+/// `REASONING_DROP_DIAGNOSTICS` (interactive-mode.ts:515-524 @ fb0fe823).
+const REASONING_DROP_DIAGNOSTICS: [(&str, ReasoningDropDiagnostic); 2] = [
+    (
+        "anthropic_input_transformations",
+        ReasoningDropDiagnostic {
+            provider: "Anthropic",
+            dropped_type: "thinking_dropped",
+            noun: ["thinking block", "thinking blocks"],
+        },
+    ),
+    (
+        "openai_input_transformations",
+        ReasoningDropDiagnostic {
+            provider: "OpenAI",
+            dropped_type: "reasoning",
+            noun: ["reasoning item", "reasoning items"],
+        },
+    ),
+];
+
+/// `DroppedReasoning` (interactive-mode.ts:526-530 @ fb0fe823).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DroppedReasoning {
+    diagnostic: ReasoningDropDiagnostic,
+    count: usize,
+    reasons: Vec<String>,
+}
+
+/// `getDroppedReasoning` (interactive-mode.ts:533-554 @ fb0fe823): count the
+/// reasoning blocks a provider reported as withheld from the request that
+/// produced `message`. Session data: diagnostic details are untyped JSON.
+fn dropped_reasoning(message: &rpi_ai::types::AssistantMessage) -> Option<DroppedReasoning> {
+    for diagnostic in message.diagnostics.as_deref().unwrap_or(&[]) {
+        let Some((_, kind)) = REASONING_DROP_DIAGNOSTICS
+            .iter()
+            .find(|(kind_name, _)| *kind_name == diagnostic.kind)
+        else {
+            continue;
+        };
+        let transformations = diagnostic
+            .details
+            .as_ref()
+            .and_then(|details| details.get("transformations"))
+            .and_then(serde_json::Value::as_array)?;
+        let dropped: Vec<&serde_json::Value> = transformations
+            .iter()
+            .filter(|transformation| {
+                transformation
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(kind.dropped_type)
+            })
+            .collect();
+        if dropped.is_empty() {
+            continue;
+        }
+        let mut reasons: Vec<String> = Vec::new();
+        for transformation in &dropped {
+            if let Some(reason) = transformation
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                && !reasons.iter().any(|known| known == reason)
+            {
+                reasons.push(reason.to_owned());
+            }
+        }
+        return Some(DroppedReasoning {
+            diagnostic: *kind,
+            count: dropped.len(),
+            reasons,
+        });
+    }
+    None
+}
+
 /// `sessionEntryToContextMessages` (session-manager.ts:383-405): project one
 /// selected session entry into renderable messages. Plain custom entries are
 /// display/state entries handled separately by the caller.
@@ -1787,13 +1873,6 @@ pub(crate) struct InteractiveUi {
     /// `PackageCommandRunner` pattern). `SystemShareRunner` in production;
     /// tests swap a mock via [`InteractiveUi::set_share_runner`].
     pub(crate) share_runner: Mutex<Arc<dyn crate::core::share::ShareRunner>>,
-    /// Injectable install-telemetry transport (core/telemetry.rs; the
-    /// `PackageCommandRunner` pattern). `ReqwestReportInstallTransport` in
-    /// production; tests swap a no-op via
-    /// [`InteractiveUi::set_report_install_transport`] so `cargo test` never
-    /// touches product endpoints (T14 review M1).
-    pub(crate) report_install_transport:
-        Mutex<Arc<dyn crate::core::telemetry::ReportInstallTransport>>,
     /// Injectable version-check transport (core/version_check.rs).
     /// `ReqwestLatestVersionTransport` in production; tests swap a no-op via
     /// [`InteractiveUi::set_latest_version_transport`] (same M1 discipline).
@@ -2444,16 +2523,6 @@ impl InteractiveUi {
         *lock(&self.share_runner) = runner;
     }
 
-    /// Swap the install-telemetry transport (tests inject a no-op; T14
-    /// review M1 — unit tests must never reach product endpoints).
-    #[allow(dead_code)] // test hook (lib builds never swap the transport)
-    pub(crate) fn set_report_install_transport(
-        &self,
-        transport: Arc<dyn crate::core::telemetry::ReportInstallTransport>,
-    ) {
-        *lock(&self.report_install_transport) = transport;
-    }
-
     /// Swap the version-check transport (tests inject a no-op; T14 review
     /// M1).
     #[allow(dead_code)] // test hook (lib builds never swap the transport)
@@ -2862,12 +2931,13 @@ impl InteractiveUi {
                         }
                         let fallback_error_message = assistant.error_message.clone();
                         let stop_is_error = self.streaming_stop_reason_is_error(&assistant);
-                        // `maybeShowAssistantDiagnostics` (:3310) and
-                        // `maybeShowCacheMissNotice` (interactive-mode.ts:2994)
-                        // run in the non-error branch; they only borrow the
-                        // message, so it can be moved into the component below.
+                        // `maybeShowThinkingDropNotice` and
+                        // `maybeShowCacheMissNotice` (interactive-mode.ts
+                        // @ fb0fe823) run in the non-error branch; they only
+                        // borrow the message, so it can be moved into the
+                        // component below.
                         if !stop_is_error {
-                            self.maybe_show_assistant_diagnostics(&assistant);
+                            self.maybe_show_thinking_drop_notice(&assistant);
                             self.maybe_show_cache_miss_notice(&assistant);
                         }
                         // interactive-mode.ts:3193: message_end updates with
@@ -4504,15 +4574,15 @@ impl InteractiveUi {
         }
     }
 
-    /// `maybeShowCacheMissNotice` (interactive-mode.ts:4185-4191 @
-    /// b4afdddf): behind the `showCacheMissNotices` gate, detect a cache
-    /// miss on the just-completed assistant message and render the notice.
-    /// rpi's session listener may have already persisted the message before
-    /// the UI drain; the detector skips the message itself either way.
+    /// `maybeShowCacheMissNotice` (interactive-mode.ts:4450-4457 @
+    /// fb0fe823): behind the `notices.cacheMisses` gate, detect a cache miss
+    /// on the just-completed assistant message and render the notice. rpi's
+    /// session listener may have already persisted the message before the
+    /// UI drain; the detector skips the message itself either way.
     pub(crate) fn maybe_show_cache_miss_notice(&self, assistant: &rpi_ai::types::AssistantMessage) {
         if !self
             .session()
-            .settings_manager(|settings| settings.get_show_cache_miss_notices())
+            .settings_manager(|settings| settings.get_notices().cache_misses)
         {
             return;
         }
@@ -4564,87 +4634,82 @@ impl InteractiveUi {
         ));
     }
 
-    /// `maybeShowAssistantDiagnostics` (interactive-mode.ts:3816-3839 @
-    /// 9841914, 4e69b0c28): render `anthropic_input_transformations`
-    /// diagnostics as transcript warnings behind the same
-    /// `showCacheMissNotices` gate — only `thinking_dropped` entries with a
-    /// renderable reason produce output.
-    pub(crate) fn maybe_show_assistant_diagnostics(
+    /// `maybeShowThinkingDropNotice` (interactive-mode.ts:4413-4445 @
+    /// fb0fe823, Pi v1.6.0/v1.6.1): behind the `notices.reasoningDrops`
+    /// gate, render a transcript warning when the provider withheld
+    /// reasoning blocks from the request that produced `message` — Anthropic
+    /// thinking blocks (`anthropic_input_transformations`, `thinking_dropped`)
+    /// or OpenAI reasoning items (`openai_input_transformations`, type
+    /// `reasoning`). Providers report a withheld block again on every later
+    /// request that replays it, so only a count above the previous response's
+    /// means new losses; `message_end` reaches the UI before the current
+    /// message is persisted, so the branch's last assistant message is the
+    /// previous response. Both notices name the reasons.
+    pub(crate) fn maybe_show_thinking_drop_notice(
         &self,
         message: &rpi_ai::types::AssistantMessage,
     ) {
         if !self
             .session()
-            .settings_manager(|settings| settings.get_show_cache_miss_notices())
+            .settings_manager(|settings| settings.get_notices().reasoning_drops)
         {
             return;
         }
-        for diagnostic in message.diagnostics.as_deref().unwrap_or(&[]) {
-            if diagnostic.kind != "anthropic_input_transformations" {
-                continue;
+        let Some(dropped) = dropped_reasoning(message) else {
+            return;
+        };
+        let entries = lock(&self.session().session_manager()).get_entries();
+        for entry in entries.iter().rev() {
+            if let crate::core::session_manager::StoredEntry::Known { typed, .. } = entry
+                && let rpi_agent::session::SessionEntry::Message(message_entry) = typed.as_ref()
+                && let AgentMessage::Assistant(previous_message) = &message_entry.message
+            {
+                let previous = dropped_reasoning(previous_message);
+                if let Some(previous) = previous
+                    && previous.diagnostic == dropped.diagnostic
+                    && dropped.count <= previous.count
+                {
+                    return;
+                }
+                break;
             }
-            let Some(transformations) = diagnostic
-                .details
-                .as_ref()
-                .and_then(|details| details.get("transformations"))
-                .and_then(serde_json::Value::as_array)
-            else {
-                continue;
-            };
-            let dropped: Vec<String> = transformations
-                .iter()
-                .filter_map(|transformation| {
-                    if transformation
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        != Some("thinking_dropped")
-                    {
-                        return None;
-                    }
-                    let reason = transformation
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown reason");
-                    let location = transformation
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|path| format!(" at {path}"))
-                        .unwrap_or_default();
-                    Some(format!("{reason}{location}"))
-                })
-                .collect();
-            if dropped.is_empty() {
-                continue;
-            }
-            let noun = if dropped.len() == 1 {
-                "thinking block".to_owned()
-            } else {
-                format!("{} thinking blocks", dropped.len())
-            };
-            let message = format!("Anthropic dropped {noun}: {}", dropped.join("; "));
-            self.add_chat_child(Box::new(rpi_tui::components::spacer::Spacer::new(1)));
-            self.add_chat_child(Box::new(
-                crate::modes::interactive::components::ThemedText::new(
-                    Arc::clone(&self.theme),
-                    move |theme| theme.fg("warning", &message),
-                    1,
-                    0,
-                ),
-            ));
         }
+        let noun = if dropped.count == 1 {
+            dropped.diagnostic.noun[0]
+        } else {
+            dropped.diagnostic.noun[1]
+        };
+        let reasons = if dropped.reasons.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", dropped.reasons.join(", "))
+        };
+        let text = format!(
+            "{} dropped {} {noun}{reasons} (details in session)",
+            dropped.diagnostic.provider, dropped.count
+        );
+        self.add_chat_child(Box::new(rpi_tui::components::spacer::Spacer::new(1)));
+        self.add_chat_child(Box::new(
+            crate::modes::interactive::components::ThemedText::new(
+                Arc::clone(&self.theme),
+                move |theme| theme.fg("warning", &text),
+                1,
+                0,
+            ),
+        ));
     }
 
     /// `addCompactionCostNotice` (interactive-mode.ts:3750-3762 @
     /// 836aee6d3): render billing usage for a compaction or branch summary.
     /// The notice is derived from persisted summary usage and is not stored
     /// as a separate session entry.
-    /// `addCacheWarmingUsage` (interactive-mode.ts:3892-3896, #9668): one
-    /// dim transcript line per successful refresh, behind the same
-    /// `showCacheMissNotices` gate as compaction cost notices.
+    /// `addCacheWarmingUsage` (interactive-mode.ts:4380-4394 @ fb0fe823,
+    /// #9668): one dim transcript line per successful refresh, behind the
+    /// `notices.cacheWarming` gate.
     fn add_cache_warming_usage(&self, entry: &rpi_agent::session::UsageEntry) {
         if !self
             .session()
-            .settings_manager(|settings| settings.get_show_cache_miss_notices())
+            .settings_manager(|settings| settings.get_notices().cache_warming)
         {
             return;
         }
@@ -4663,7 +4728,7 @@ impl InteractiveUi {
     fn add_compaction_cost_notice(&self, kind: CompactionCostKind, usage: &rpi_ai::types::Usage) {
         if !self
             .session()
-            .settings_manager(|settings| settings.get_show_cache_miss_notices())
+            .settings_manager(|settings| settings.get_notices().compaction_costs)
         {
             return;
         }
@@ -5312,7 +5377,7 @@ impl InteractiveUi {
         // 4063-4064); the map is keyed by the paying `MessageEntry.id`.
         let cache_misses = if self
             .session()
-            .settings_manager(|settings| settings.get_show_cache_miss_notices())
+            .settings_manager(|settings| settings.get_notices().cache_misses)
         {
             let entries = lock(&self.session().session_manager()).get_entries();
             let price_source = Arc::clone(self.session().model_runtime());
@@ -6731,9 +6796,6 @@ impl InteractiveMode {
             bash_component: Mutex::new(None),
             pending_bash_components: Mutex::new(Vec::new()),
             share_runner: Mutex::new(Arc::new(crate::core::share::SystemShareRunner)),
-            report_install_transport: Mutex::new(Arc::new(
-                crate::core::telemetry::ReqwestReportInstallTransport,
-            )),
             latest_version_transport: Mutex::new(Arc::new(
                 crate::core::version_check::ReqwestLatestVersionTransport,
             )),
@@ -6882,18 +6944,19 @@ impl InteractiveMode {
             &self.session,
         );
 
-        // Install telemetry (interactive-mode.ts:685 →
-        // `getChangelogForDisplay` 991-1014 → `reportInstallTelemetry`
-        // 1017-1036): a fresh install or version change records
-        // `lastChangelogVersion` and fires the anonymous ping (gated by
-        // offline / `enableInstallTelemetry` / the endpoint, ADR-0002 §8).
-        // The ping is fire-and-forget.
+        // Changelog for display (interactive-mode.ts:1095 →
+        // `getChangelogForDisplay` 1462-1487 @ fb0fe823): a fresh install,
+        // a version change with new entries, or an unreadable saved version
+        // records `lastChangelogVersion`. Resumed/continued sessions
+        // (messages present) skip both, matching upstream's early return.
+        // Install telemetry (`reportInstallTelemetry`, the
+        // `/api/report-install` ping) was removed upstream in v1.7.0
+        // (484da3a86) and with it in rpi (V110-02 FR-A, ADR-0051 decision 3).
         let has_messages = self.session.has_messages();
-        // The DISPLAY half of `getChangelogForDisplay` runs first: it needs
-        // the PREVIOUS `lastChangelogVersion`, which
-        // `prepare_install_report` overwrites as its recording side effect.
-        // Resumed/continued sessions (messages present) skip both, matching
-        // upstream's early return (interactive-mode.ts:1172-1175).
+        // The DISPLAY half runs first: it needs the PREVIOUS
+        // `lastChangelogVersion`, which the recording half overwrites as its
+        // side effect. Version inequality stands in for "new entries" (the
+        // embedded CHANGELOG.md gains a section with every release).
         *lock(&self.ui_state.changelog_markdown) = if has_messages {
             None
         } else {
@@ -6906,20 +6969,11 @@ impl InteractiveMode {
         };
         *lock(&self.ui_state.extension_changelog_updates) =
             self.ui_state.get_extension_changelog_updates(has_messages);
-        let report = self.session.settings_manager(|settings| {
-            crate::core::telemetry::prepare_install_report(settings, VERSION, has_messages)
-        });
-        if let Some((enabled, endpoint)) = report {
-            let transport = lock(&self.ui_state.report_install_transport).clone();
-            tokio::spawn(async move {
-                crate::core::telemetry::report_install(
-                    VERSION,
-                    enabled,
-                    endpoint.as_deref(),
-                    crate::core::environment::is_offline(),
-                    &*transport,
-                )
-                .await;
+        if !has_messages {
+            self.session.settings_manager(|settings| {
+                if settings.get_last_changelog_version().as_deref() != Some(VERSION) {
+                    settings.set_last_changelog_version(VERSION);
+                }
             });
         }
 
@@ -8793,13 +8847,12 @@ mod tests {
         );
     }
 
-    /// M1 anchor: `init()` (install telemetry) and `run()` (startup version
-    /// check) must go through the injectable transports — with the no-op
-    /// transports installed, a full init + run sequence performs zero real
-    /// product requests (previously every test run emitted real anonymous
-    /// pings to revpi.dev). Counters are 0 when the env gates the ping closed
-    /// (e.g. `RPI_OFFLINE`/`RPI_SKIP_VERSION_CHECK` in the dev env) and 1
-    /// when armed — either way no network is touched.
+    /// M1 anchor: `init()` (changelog recording — install telemetry was
+    /// removed with the Pi v1.7.0 alignment, V110-02 FR-A) and `run()`
+    /// (startup version check) perform zero real product requests with the
+    /// no-op transport installed. `init()` must not record a changelog
+    /// version for a session that already has messages and must not touch
+    /// the version-check transport at all.
     #[tokio::test]
     async fn init_and_run_make_no_product_network_requests() {
         let harness = build_test_session().await;
@@ -8809,17 +8862,12 @@ mod tests {
             InteractiveModeOptions::default(),
             Box::new(TestTerminal::clone(&terminal)),
         );
-        let (telemetry, version_check) = install_noop_product_transports(&mode);
+        let version_check = install_noop_product_transports(&mode);
 
         let mut mode = mode;
         mode.init().await;
         // Let the fire-and-forget spawns run to completion (no-op: instant).
         tokio::task::yield_now().await;
-        let telemetry_calls = telemetry.0.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            telemetry_calls <= 1,
-            "init must go through the injected no-op transport, got {telemetry_calls} calls"
-        );
         assert_eq!(
             version_check.0.load(std::sync::atomic::Ordering::Relaxed),
             0,
@@ -10144,8 +10192,12 @@ mod tests {
         // branch-summary entry notice render.
         let (mode, _terminal, session) = mode_harness().await;
         let ui = &mode.ui_state;
-        ui.session()
-            .settings_manager(|settings| settings.set_show_cache_miss_notices(true));
+        ui.session().settings_manager(|settings| {
+            settings.set_notice(
+                crate::core::settings_manager::NoticeKey::CompactionCosts,
+                true,
+            )
+        });
         {
             let manager = session.session_manager();
             let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -12049,17 +12101,21 @@ mod tests {
     // Cache-miss notice hook (`maybeShowCacheMissNotice`, interactive-mode.ts:3449-3455)
     // ---------------------------------------------------------------------
 
-    /// `maybeShowAssistantDiagnostics` (interactive-mode.ts:3816-3839 @
-    /// 9841914, 4e69b0c28 — V14-05 FR-K): `anthropic_input_transformations`
-    /// diagnostics render as a warning notice behind the
-    /// `showCacheMissNotices` gate; the gate off (or no thinking_dropped
+    /// `maybeShowThinkingDropNotice` (interactive-mode.ts:4413-4445 @
+    /// fb0fe823 — V14-05 FR-K, V110-02 FR-A R3): `anthropic_input_transformations`
+    /// diagnostics render as a warning notice naming the reasons behind the
+    /// `notices.reasoningDrops` gate; the gate off (or no thinking_dropped
     /// entries) renders nothing.
     #[tokio::test]
-    async fn assistant_diagnostics_render_behind_cache_miss_notice_gate() {
+    async fn assistant_diagnostics_render_behind_reasoning_drops_notice_gate() {
         let (mode, _terminal, _session) = mode_harness().await;
         let ui = &mode.ui_state;
-        ui.session()
-            .settings_manager(|settings| settings.set_show_cache_miss_notices(true));
+        ui.session().settings_manager(|settings| {
+            settings.set_notice(
+                crate::core::settings_manager::NoticeKey::ReasoningDrops,
+                true,
+            )
+        });
 
         let mut message = assistant_message_raw(vec![text_content("answer")], StopReason::Stop);
         message.diagnostics = Some(vec![rpi_ai::types::AssistantMessageDiagnostic {
@@ -12088,11 +12144,9 @@ mod tests {
         ui.drain_events();
         let rendered = lock(&ui.chat_container).render(100).join("\n");
         assert!(
-            rendered.contains("Anthropic dropped 2 thinking blocks"),
-            "rendered: {rendered}"
-        );
-        assert!(
-            rendered.contains("prefix mismatch at /content/0; stale signature"),
+            rendered.contains(
+                "Anthropic dropped 2 thinking blocks: prefix mismatch, stale signature (details in session)"
+            ),
             "rendered: {rendered}"
         );
 
@@ -12125,6 +12179,105 @@ mod tests {
         assert!(
             !rendered.contains("Anthropic dropped"),
             "gate off must not render: {rendered}"
+        );
+    }
+
+    /// V110-02 FR-A R3 (interactive-mode.ts:533-554, 4416-4432 @ fb0fe823):
+    /// the OpenAI reasoning-drop diagnostic renders with its own nouns and
+    /// reasons, and a count not above the previous response's is not
+    /// reported again (providers replay the withheld block on every request).
+    #[tokio::test]
+    async fn openai_reasoning_drop_notice_names_reasons_and_dedupes_against_previous_response() {
+        use crate::core::settings_manager::NoticeKey;
+        let (mode, _terminal, session) = mode_harness().await;
+        let ui = &mode.ui_state;
+        ui.session()
+            .settings_manager(|settings| settings.set_notice(NoticeKey::ReasoningDrops, true));
+
+        let diagnostic = |count: usize| {
+            let transformations: Vec<serde_json::Value> = (0..count)
+                .map(|index| serde_json::json!({"type": "reasoning", "action": "removed", "reason": if index == 0 { "prefix_mismatch" } else { "turn_boundary" }}))
+                .collect();
+            rpi_ai::types::AssistantMessageDiagnostic {
+                kind: "openai_input_transformations".to_owned(),
+                timestamp: 1,
+                error: None,
+                details: Some(
+                    serde_json::json!({ "transformations": transformations })
+                        .as_object()
+                        .cloned()
+                        .expect("details object"),
+                ),
+            }
+        };
+
+        // First response: one withheld reasoning item → notice.
+        let mut first = assistant_message_raw(vec![text_content("answer")], StopReason::Stop);
+        first.diagnostics = Some(vec![diagnostic(1)]);
+        ui.push(UiCommand::MessageStart(assistant_message(
+            vec![text_content("answer")],
+            StopReason::Stop,
+        )));
+        ui.push(UiCommand::MessageEnd(AgentMessage::Assistant(first)));
+        ui.drain_events();
+        let rendered = lock(&ui.chat_container).render(100).join(
+            "
+",
+        );
+        assert!(
+            rendered
+                .contains("OpenAI dropped 1 reasoning item: prefix_mismatch (details in session)"),
+            "rendered: {rendered}"
+        );
+
+        // Persist the first response as the branch's previous assistant
+        // message (message_end reaches the UI before persistence).
+        {
+            let manager = session.session_manager();
+            let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            let mut persisted =
+                assistant_message_raw(vec![text_content("answer")], StopReason::Stop);
+            persisted.diagnostics = Some(vec![diagnostic(1)]);
+            manager
+                .append_message(AgentMessage::Assistant(persisted))
+                .expect("append first");
+        }
+        // Same count again → deduplicated; two items → new loss, both
+        // reasons named.
+        let mut replayed = assistant_message_raw(vec![text_content("answer")], StopReason::Stop);
+        replayed.diagnostics = Some(vec![diagnostic(1)]);
+        ui.push(UiCommand::MessageStart(assistant_message(
+            vec![text_content("answer")],
+            StopReason::Stop,
+        )));
+        ui.push(UiCommand::MessageEnd(AgentMessage::Assistant(replayed)));
+        ui.drain_events();
+        let rendered = lock(&ui.chat_container).render(100).join(
+            "
+",
+        );
+        assert_eq!(
+            rendered.matches("OpenAI dropped").count(),
+            1,
+            "same count is not reported again: {rendered}"
+        );
+        let mut more = assistant_message_raw(vec![text_content("answer")], StopReason::Stop);
+        more.diagnostics = Some(vec![diagnostic(2)]);
+        ui.push(UiCommand::MessageStart(assistant_message(
+            vec![text_content("answer")],
+            StopReason::Stop,
+        )));
+        ui.push(UiCommand::MessageEnd(AgentMessage::Assistant(more)));
+        ui.drain_events();
+        let rendered = lock(&ui.chat_container).render(100).join(
+            "
+",
+        );
+        assert!(
+            rendered.contains(
+                "OpenAI dropped 2 reasoning items: prefix_mismatch, turn_boundary (details in session)"
+            ),
+            "rendered: {rendered}"
         );
     }
 
@@ -12189,8 +12342,9 @@ mod tests {
     async fn cache_miss_notice_renders_on_message_end() {
         let (mode, _terminal, session) = mode_harness().await;
         let ui = &mode.ui_state;
-        ui.session()
-            .settings_manager(|settings| settings.set_show_cache_miss_notices(true));
+        ui.session().settings_manager(|settings| {
+            settings.set_notice(crate::core::settings_manager::NoticeKey::CacheMisses, true)
+        });
         let miss = append_cache_fixture(&session);
 
         ui.push(UiCommand::MessageStart(assistant_message(
@@ -12218,8 +12372,9 @@ mod tests {
     async fn cache_miss_notice_skips_below_display_thresholds() {
         let (mode, _terminal, session) = mode_harness().await;
         let ui = &mode.ui_state;
-        ui.session()
-            .settings_manager(|settings| settings.set_show_cache_miss_notices(true));
+        ui.session().settings_manager(|settings| {
+            settings.set_notice(crate::core::settings_manager::NoticeKey::CacheMisses, true)
+        });
         {
             let session_manager = session.session_manager();
             let mut manager = lock(&session_manager);
@@ -12268,8 +12423,9 @@ mod tests {
     async fn render_session_entries_re_injects_cache_miss_notice() {
         let (mode, _terminal, session) = mode_harness().await;
         let ui = &mode.ui_state;
-        ui.session()
-            .settings_manager(|settings| settings.set_show_cache_miss_notices(true));
+        ui.session().settings_manager(|settings| {
+            settings.set_notice(crate::core::settings_manager::NoticeKey::CacheMisses, true)
+        });
         let miss = append_cache_fixture(&session);
         lock(&session.session_manager())
             .append_message(miss)

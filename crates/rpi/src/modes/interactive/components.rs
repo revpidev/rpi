@@ -5,6 +5,7 @@
 //! file names; each module header lists its upstream file and intentional
 //! differences. Line anchors in comments cite upstream `file.ts:start-end`.
 
+pub mod app_logo;
 pub mod assistant_message;
 pub mod bash_execution;
 pub mod bordered_loader;

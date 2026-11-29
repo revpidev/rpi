@@ -704,10 +704,8 @@ Extensions can register additional flags (e.g., --plan from plan-mode extension)
   RPI_PACKAGE_DIR                  - Override package directory (for Nix/Guix store paths)
   RPI_OFFLINE                      - Disable startup network operations when set to 1/true/yes
   RPI_SKIP_VERSION_CHECK           - Disable the version update check when set to any non-empty value
-  RPI_TELEMETRY                    - Override install telemetry when set to 1/true/yes or 0/false/no
   RPI_SHARE_VIEWER_URL             - Base URL for /share command (default: https://revpi.dev/session/)
   RPI_VERSION_CHECK_URL            - Version check endpoint (default: https://revpi.dev/api/latest-version; "off" disables)
-  RPI_TELEMETRY_URL                - Install telemetry endpoint (default: https://revpi.dev/api/report-install; "off" disables)
   RPI_MODEL_CATALOG_URL            - Remote model catalog base URL (default: https://revpi.dev; "off" disables)
   RPI_REGISTRY_URL                 - Extension registry base URL (default: https://revpi.dev; "off" disables)
 

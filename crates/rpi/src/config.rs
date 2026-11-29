@@ -466,23 +466,20 @@ pub fn get_uninstall_data_dir() -> PathBuf {
 
 // ===== T14-W6a: configurable product endpoints (ADR-0002 §8) =====
 //
-// The three product HTTP callbacks — version check, install telemetry, and
-// the remote model catalog — resolve their endpoint from the environment
-// first, then settings, then the built-in default (`https://revpi.dev`). Any
-// level set to the literal `off` (ASCII case-insensitive, trimmed) disables
-// the endpoint entirely: a disabled endpoint must produce **no** network
-// request. These env vars and the `versionCheckUrl` / `telemetryUrl` /
-// `modelCatalogUrl` settings keys are rpi-specific (ADR-0002 §8); upstream
-// hardcodes the URLs. The env-over-settings precedence mirrors the one
-// upstream override of this kind (`PI_TELEMETRY` over
-// `enableInstallTelemetry`, telemetry.ts:10-12).
+// The two product HTTP callbacks — version check and the remote model
+// catalog — resolve their endpoint from the environment first, then
+// settings, then the built-in default (`https://revpi.dev`). Any level set
+// to the literal `off` (ASCII case-insensitive, trimmed) disables the
+// endpoint entirely: a disabled endpoint must produce **no** network
+// request. These env vars and the `versionCheckUrl` / `modelCatalogUrl`
+// settings keys are rpi-specific (ADR-0002 §8); upstream hardcodes the URLs.
+// Install telemetry (the `/api/report-install` ping, `RPI_TELEMETRY`,
+// `RPI_TELEMETRY_URL` and `telemetryUrl`) was removed with the Pi v1.7.0
+// alignment (ADR-0051, V110-02 FR-A).
 
 /// Rpi-specific (ADR-0002 §8): override for the version-check endpoint
 /// (default `LATEST_VERSION_URL` in [`crate::core::version_check`]).
 pub const ENV_VERSION_CHECK_URL: &str = "RPI_VERSION_CHECK_URL";
-/// Rpi-specific (ADR-0002 §8): override for the install-telemetry endpoint
-/// (default `DEFAULT_REPORT_INSTALL_URL` in [`crate::core::telemetry`]).
-pub const ENV_TELEMETRY_URL: &str = "RPI_TELEMETRY_URL";
 /// Rpi-specific (ADR-0002 §8): override for the remote model catalog base
 /// URL (default `DEFAULT_CATALOG_BASE_URL` in
 /// [`crate::core::remote_catalog_provider`]).

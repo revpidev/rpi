@@ -341,27 +341,11 @@ pub(crate) struct TestSession {
 // ---------------------------------------------------------------------------
 //
 // Unit tests must never emit real requests to product endpoints (revpi.dev
-// install telemetry / version checks / extension updates). Every mode test
-// harness swaps the production transports and package checker for no-ops via
-// [`install_noop_product_transports`]; the optional counters let a test
-// assert the injection actually carries the calls.
-
-/// No-op [`ReportInstallTransport`]: records the invocation count, never
-/// touches the network.
-#[derive(Default)]
-pub(crate) struct NoopReportInstallTransport(pub(crate) Arc<AtomicUsize>);
-
-impl crate::core::telemetry::ReportInstallTransport for NoopReportInstallTransport {
-    fn get<'a>(
-        &'a self,
-        _url: &'a str,
-        _user_agent: &'a str,
-        _timeout: Duration,
-    ) -> Pin<Box<dyn futures::Future<Output = Result<(), String>> + Send + 'a>> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async move { Ok(()) })
-    }
-}
+// version checks / extension updates). Every mode test harness swaps the
+// production transports and package checker for no-ops via
+// [`install_noop_product_transports`]; the optional counter lets a test
+// assert the injection actually carries the calls. (Install telemetry was
+// removed with the Pi v1.7.0 alignment, V110-02 FR-A.)
 
 /// No-op [`LatestVersionTransport`]: records the invocation count, never
 /// touches the network.
@@ -381,25 +365,18 @@ impl crate::core::version_check::LatestVersionTransport for NoopLatestVersionTra
     }
 }
 
-/// Swap both product-endpoint transports on a mode for the no-ops. Returns
-/// the installed instances (their counters can be inspected by tests).
+/// Swap the product-endpoint transport on a mode for the no-op. Returns the
+/// installed instance (its counter can be inspected by tests).
 pub(crate) fn install_noop_product_transports(
     mode: &crate::modes::interactive::interactive_mode::InteractiveMode,
-) -> (
-    Arc<NoopReportInstallTransport>,
-    Arc<NoopLatestVersionTransport>,
-) {
-    let report_install = Arc::new(NoopReportInstallTransport::default());
+) -> Arc<NoopLatestVersionTransport> {
     let latest_version = Arc::new(NoopLatestVersionTransport::default());
-    mode.ui_state.set_report_install_transport(
-        Arc::clone(&report_install) as Arc<dyn crate::core::telemetry::ReportInstallTransport>
-    );
     mode.ui_state
         .set_latest_version_transport(Arc::clone(&latest_version)
             as Arc<dyn crate::core::version_check::LatestVersionTransport>);
     mode.ui_state
         .set_package_update_checker(Arc::new(|_| Vec::new()));
-    (report_install, latest_version)
+    latest_version
 }
 
 pub(crate) async fn build_test_session() -> TestSession {

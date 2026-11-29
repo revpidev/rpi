@@ -4,8 +4,7 @@
 //! `packages/coding-agent/docs/environment-variables.md` and its read/write
 //! points — `config.ts:369,494-496,505-508` (`PI_PACKAGE_DIR`,
 //! `PI_SHARE_VIEWER_URL`), `main.ts:95,476-479,805` (`isTruthyEnvFlag`,
-//! `--offline` linkage, `PI_STARTUP_BENCHMARK`), `core/telemetry.ts:3-12`
-//! (`PI_TELEMETRY`), `core/experimental.ts:2` (`PI_EXPERIMENTAL`),
+//! `--offline` linkage, `PI_STARTUP_BENCHMARK`), `core/experimental.ts:2` (`PI_EXPERIMENTAL`),
 //! `core/timings.ts:6` (`PI_TIMING`), `utils/version-check.ts:71`
 //! (`PI_SKIP_VERSION_CHECK`), `core/settings-manager.ts:1098,1182`
 //! (`PI_CLEAR_ON_SHRINK`, `PI_HARDWARE_CURSOR`), `tui/src/terminal.ts:112`
@@ -109,7 +108,7 @@ pub const ENV_OFFLINE: &str = "RPI_OFFLINE";
 /// (ADR-0001).
 pub const ENV_SKIP_VERSION_CHECK: &str = "RPI_SKIP_VERSION_CHECK";
 
-/// `isTruthyEnvFlag` (main.ts:95-98, telemetry.ts:3-6): `"1"`, `"true"`, or
+/// `isTruthyEnvFlag` (main.ts:95-98): `"1"`, `"true"`, or
 /// `"yes"` (case-insensitive); unset and empty are falsy.
 pub fn is_truthy_env_flag(value: Option<&str>) -> bool {
     match value {
@@ -349,7 +348,7 @@ mod tests {
     use super::test_env::EnvGuard;
     use super::*;
 
-    // Port of isTruthyEnvFlag (main.ts:95-98 / telemetry.ts:3-6).
+    // Port of isTruthyEnvFlag (main.ts:95-98).
     #[test]
     fn test_is_truthy_env_flag() {
         assert!(!is_truthy_env_flag(None));
@@ -401,20 +400,6 @@ mod tests {
         assert!(!skip_version_check());
         rpi_test_env::set_var(ENV_SKIP_VERSION_CHECK, "0");
         assert!(skip_version_check());
-    }
-
-    // Port of telemetry.ts:10-12 — set-but-empty overrides the setting with
-    // "disabled".
-    #[test]
-    fn test_telemetry_enabled_override() {
-        let (_lock, _guard) = EnvGuard::set(&[(ENV_TELEMETRY, None)]);
-        assert_eq!(telemetry_enabled_override(), None);
-        rpi_test_env::set_var(ENV_TELEMETRY, "1");
-        assert_eq!(telemetry_enabled_override(), Some(true));
-        rpi_test_env::set_var(ENV_TELEMETRY, "no");
-        assert_eq!(telemetry_enabled_override(), Some(false));
-        rpi_test_env::set_var(ENV_TELEMETRY, "");
-        assert_eq!(telemetry_enabled_override(), Some(false));
     }
 
     // Port of pi-messages.ts:342 — exact "long" match.

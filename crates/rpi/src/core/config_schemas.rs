@@ -13,9 +13,9 @@ use crate::core::keybindings::{self, KeyBindingValue};
 use crate::core::settings_manager::{
     BranchSummarySettings, CacheWarmingMode, CodemodeSettings, CompactionSettings,
     DefaultProjectTrust, DoubleEscapeAction, FullscreenExitOutput, ImageSettings, MarkdownSettings,
-    PackageSource, QuietStartupSetting, RetrySettings, SessionShareDestination, SkillsSetting,
-    TerminalSettings, ThinkingBudgetsSettings, TimeoutSetting, TreeFilterMode, UsageDocument,
-    WarningSettings, WheelScrollLinesSetting,
+    NoticeSettings, PackageSource, QuietStartupSetting, RetrySettings, SessionShareDestination,
+    SkillsSetting, TerminalSettings, ThinkingBudgetsSettings, TimeoutSetting, TreeFilterMode,
+    UsageDocument, WarningSettings, WheelScrollLinesSetting,
 };
 use crate::core::themes::{ALLOWED_COLOR_KEYS, REQUIRED_COLOR_KEYS, ThemeJson};
 
@@ -134,7 +134,6 @@ pub struct SettingsDocument {
     pub branch_summary: Option<BranchSummarySettings>,
     pub retry: Option<RetrySettings>,
     pub hide_thinking_block: Option<bool>,
-    pub show_cache_miss_notices: Option<bool>,
     pub external_editor: Option<String>,
     pub shell_path: Option<String>,
     pub quiet_startup: Option<QuietStartupSetting>,
@@ -142,7 +141,6 @@ pub struct SettingsDocument {
     pub shell_command_prefix: Option<String>,
     pub npm_command: Option<Vec<String>>,
     pub collapse_changelog: Option<bool>,
-    pub enable_install_telemetry: Option<bool>,
     pub enable_analytics: Option<bool>,
     pub tracking_id: Option<String>,
     pub packages: Option<Vec<PackageSource>>,
@@ -165,6 +163,8 @@ pub struct SettingsDocument {
     pub show_hardware_cursor: Option<bool>,
     pub markdown: Option<MarkdownSettings>,
     pub warnings: Option<WarningSettings>,
+    /// Which transcript notices to show (replaces the legacy `showCacheMissNotices` setting).
+    pub notices: Option<NoticeSettings>,
     pub codemode: Option<CodemodeSettings>,
     pub session_dir: Option<String>,
     pub http_proxy: Option<String>,
@@ -181,7 +181,6 @@ pub struct SettingsDocument {
     pub usage: Option<UsageDocument>,
     pub status_line: Option<StatusLineDocument>,
     pub version_check_url: Option<String>,
-    pub telemetry_url: Option<String>,
     pub model_catalog_url: Option<String>,
     pub subagents: Option<Map<String, Value>>,
 }

@@ -42,8 +42,8 @@ use rpi_tui::terminal_image::get_capabilities;
 use rpi_tui::tui::{Component, Focusable};
 
 use crate::core::settings_manager::{
-    DefaultProjectTrust, DoubleEscapeAction, MermaidRenderingMode, QuietStartup, TransportSetting,
-    TreeFilterMode, WarningSettings,
+    DefaultProjectTrust, DoubleEscapeAction, MermaidRenderingMode, NoticeKey, NoticeSettings,
+    QuietStartup, TransportSetting, TreeFilterMode, WarningSettings,
 };
 use crate::core::themes::Theme;
 use crate::modes::interactive::components::dynamic_border::DynamicBorder;
@@ -127,9 +127,7 @@ pub struct SettingsSelectorOptions {
     pub available_themes: Vec<String>,
     pub hide_thinking_block: bool,
     pub mermaid_rendering_mode: MermaidRenderingMode,
-    pub show_cache_miss_notices: bool,
     pub collapse_changelog: bool,
-    pub enable_install_telemetry: bool,
     pub double_escape_action: DoubleEscapeAction,
     pub tree_filter_mode: TreeFilterMode,
     pub show_hardware_cursor: bool,
@@ -148,6 +146,8 @@ pub struct SettingsSelectorOptions {
     pub fullscreen_copy_on_select: bool,
     pub fullscreen_wheel_scroll_lines: rpi_tui::wheel_scroll::WheelScrollLines,
     pub warnings: WarningSettings,
+    /// `SettingsConfig.notices` (settings-selector.ts:103 @ fb0fe823).
+    pub notices: NoticeSettings,
 }
 
 /// One event per upstream `SettingsCallbacks.on*Change` (settings-selector.ts:
@@ -182,9 +182,7 @@ pub enum SettingsChange {
     ThemePreview(String),
     HideThinkingBlock(bool),
     MermaidRenderingMode(MermaidRenderingMode),
-    ShowCacheMissNotices(bool),
     CollapseChangelog(bool),
-    EnableInstallTelemetry(bool),
     DoubleEscapeAction(DoubleEscapeAction),
     TreeFilterMode(TreeFilterMode),
     ShowHardwareCursor(bool),
@@ -205,6 +203,9 @@ pub enum SettingsChange {
     /// f1927c2d5, #9758).
     FullscreenWheelScrollLines(rpi_tui::wheel_scroll::WheelScrollLines),
     Warnings(WarningSettings),
+    /// `onNoticeChange` (settings-selector.ts:142 @ fb0fe823): one key of
+    /// `notices.*`.
+    Notice(NoticeKey, bool),
 }
 
 // ---------------------------------------------------------------------------
@@ -468,45 +469,96 @@ fn select_list_theme(theme: Arc<Theme>) -> Arc<SelectListTheme> {
 }
 
 // ---------------------------------------------------------------------------
-// Warning settings submenu (settings-selector.ts:117-160)
+// Toggle-settings submenu (settings-selector.ts:144-221 @ fb0fe823)
 // ---------------------------------------------------------------------------
 
-/// `WarningSettingsSubmenu` (settings-selector.ts:117-160).
-struct WarningSettingsSubmenu {
+/// `ToggleSetting<K>` (settings-selector.ts:144-148 @ fb0fe823): one
+/// true/false setting of a submenu whose settings are stored together in one
+/// settings object (`warnings`, `notices`). The item id is the settings key.
+struct ToggleSetting<K> {
+    key: K,
+    /// The settings key as stored (`anthropicExtraUsage`, `cacheMisses`).
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+}
+
+/// `WARNING_TOGGLES` (settings-selector.ts:150-158 @ fb0fe823).
+const WARNING_TOGGLES: [ToggleSetting<&'static str>; 1] = [ToggleSetting {
+    key: "anthropicExtraUsage",
+    id: "anthropicExtraUsage",
+    label: "Anthropic extra usage",
+    description: "Warn when Anthropic subscription auth may use paid extra usage",
+}];
+
+/// `NOTICE_TOGGLES` (settings-selector.ts:160-181 @ fb0fe823, Pi v1.6.1):
+/// one setting per transcript notice kind.
+const NOTICE_TOGGLES: [ToggleSetting<NoticeKey>; 4] = [
+    ToggleSetting {
+        key: NoticeKey::CacheMisses,
+        id: "cacheMisses",
+        label: "Cache misses",
+        description: "Show a notice when a response re-bills a significant part of the prompt cache",
+    },
+    ToggleSetting {
+        key: NoticeKey::CacheWarming,
+        id: "cacheWarming",
+        label: "Cache warming",
+        description: "Show the cost of cache warming requests",
+    },
+    ToggleSetting {
+        key: NoticeKey::CompactionCosts,
+        id: "compactionCosts",
+        label: "Compaction costs",
+        description: "Show the cost of compactions and branch summaries",
+    },
+    ToggleSetting {
+        key: NoticeKey::ReasoningDrops,
+        id: "reasoningDrops",
+        label: "Reasoning drops",
+        description: "Show a notice when a provider drops reasoning items from a request",
+    },
+];
+
+/// `ToggleSettingsSubmenu<K>` (settings-selector.ts:186-221 @ fb0fe823): a
+/// [`SettingsList`] of true/false items whose ids are the toggle keys. The
+/// current value is `values[key] ?? defaults[key]`; a change reports
+/// `onChange(key, newValue === "true")`, Escape calls `onCancel`.
+struct ToggleSettingsSubmenu {
     settings_list: SettingsList,
 }
 
-impl WarningSettingsSubmenu {
-    fn new(
-        warnings: WarningSettings,
+impl ToggleSettingsSubmenu {
+    fn new<K: Copy + Eq + Send + 'static>(
+        toggles: &[ToggleSetting<K>],
+        values: impl Fn(K) -> Option<bool>,
+        defaults: impl Fn(K) -> bool,
         theme: Arc<SettingsListTheme>,
-        on_change: Box<dyn FnMut(WarningSettings) + Send>,
+        mut on_change: Box<dyn FnMut(K, bool) + Send>,
         on_cancel: Box<dyn FnMut() + Send>,
     ) -> Self {
-        let mut state = warnings;
-        let items = vec![SettingItem {
-            id: "anthropic-extra-usage".to_string(),
-            label: "Anthropic extra usage".to_string(),
-            description: Some(
-                "Warn when Anthropic subscription auth may use paid extra usage".to_string(),
-            ),
-            current_value: if state.anthropic_extra_usage.unwrap_or(true) {
-                "true"
-            } else {
-                "false"
-            }
-            .to_string(),
-            values: Some(vec!["true".to_string(), "false".to_string()]),
-            submenu: None,
-        }];
-        let mut settings_list = SettingsList::new(items, 1, theme, None);
-        let mut on_change = Some(on_change);
-        settings_list.on_change = Some(Box::new(move |id, new_value| {
-            if id == "anthropic-extra-usage" {
-                state.anthropic_extra_usage = Some(new_value == "true");
-                if let Some(on_change) = on_change.as_mut() {
-                    on_change(state.clone());
+        let items: Vec<SettingItem> = toggles
+            .iter()
+            .map(|toggle| {
+                let current = values(toggle.key).unwrap_or_else(|| defaults(toggle.key));
+                SettingItem {
+                    id: toggle.id.to_string(),
+                    label: toggle.label.to_string(),
+                    description: Some(toggle.description.to_string()),
+                    current_value: if current { "true" } else { "false" }.to_string(),
+                    values: Some(vec!["true".to_string(), "false".to_string()]),
+                    submenu: None,
                 }
+            })
+            .collect();
+        // Item ids are the toggle keys (settings-selector.ts:210); at most
+        // ten rows show at once (settings-selector.ts:208).
+        let visible = items.len().min(10);
+        let lookup: Vec<(&'static str, K)> = toggles.iter().map(|t| (t.id, t.key)).collect();
+        let mut settings_list = SettingsList::new(items, visible, theme, None);
+        settings_list.on_change = Some(Box::new(move |id, new_value| {
+            if let Some((_, key)) = lookup.iter().find(|(toggle_id, _)| *toggle_id == id) {
+                on_change(*key, new_value == "true");
             }
         }));
         settings_list.on_cancel = Some(on_cancel);
@@ -514,7 +566,7 @@ impl WarningSettingsSubmenu {
     }
 }
 
-impl Component for WarningSettingsSubmenu {
+impl Component for ToggleSettingsSubmenu {
     fn render(&self, width: usize) -> Vec<String> {
         self.settings_list.render(width)
     }
@@ -1694,6 +1746,8 @@ impl SettingsSelectorComponent {
         // `currentWarnings` (settings-selector.ts:480): snapshot mutated by
         // the warnings submenu, shared through the submenu factory.
         let current_warnings = Arc::new(Mutex::new(options.warnings.clone()));
+        // `currentNotices` (settings-selector.ts:508 @ fb0fe823).
+        let current_notices = Arc::new(Mutex::new(options.notices.clone()));
         // Shared per-model thinking overrides (constructor-local mutable
         // copy, settings-selector.ts:463): updates survive submenu
         // re-entry and feed the summary written back to the item.
@@ -1798,17 +1852,6 @@ impl SettingsSelectorComponent {
                 submenu: None,
             },
             SettingItem {
-                id: "cache-miss-notices".to_string(),
-                label: "Cache miss notices".to_string(),
-                description: Some(
-                    "Show transcript notices for cache costs and provider recovery diagnostics"
-                        .to_string(),
-                ),
-                current_value: if options.show_cache_miss_notices { "true" } else { "false" }.to_string(),
-                values: Some(vec!["true".to_string(), "false".to_string()]),
-                submenu: None,
-            },
-            SettingItem {
                 id: "collapse-changelog".to_string(),
                 label: "Collapse changelog".to_string(),
                 description: Some("Show condensed changelog after updates".to_string()),
@@ -1834,17 +1877,6 @@ impl SettingsSelectorComponent {
                     "header".to_string(),
                     "false".to_string(),
                 ]),
-                submenu: None,
-            },
-            SettingItem {
-                id: "install-telemetry".to_string(),
-                label: "Install telemetry".to_string(),
-                description: Some(
-                    "Send an anonymous version/update ping after changelog-detected updates"
-                        .to_string(),
-                ),
-                current_value: if options.enable_install_telemetry { "true" } else { "false" }.to_string(),
-                values: Some(vec!["true".to_string(), "false".to_string()]),
                 submenu: None,
             },
             SettingItem {
@@ -1906,16 +1938,68 @@ impl SettingsSelectorComponent {
                         // outer captures out of this FnMut.
                         let current_warnings = Arc::clone(&current_warnings);
                         let on_change = Arc::clone(&on_change);
-                        let on_warnings_change = Box::new(move |new_warnings: WarningSettings| {
-                            *lock(&current_warnings) = new_warnings.clone();
-                            lock(&on_change)(SettingsChange::Warnings(new_warnings));
+                        // `values[key] ?? defaults[key]`: `anthropicExtraUsage`
+                        // defaults to true (settings-defaults.ts warnings).
+                        let on_toggle = Box::new(move |key: &'static str, value: bool| {
+                            debug_assert_eq!(key, "anthropicExtraUsage");
+                            let mut warnings = lock(&current_warnings).clone();
+                            warnings.anthropic_extra_usage = Some(value);
+                            *lock(&current_warnings) = warnings.clone();
+                            lock(&on_change)(SettingsChange::Warnings(warnings));
                         });
                         let on_cancel: Box<dyn FnMut() + Send> =
                             Box::new(move || call_done(&done, None));
-                        Box::new(WarningSettingsSubmenu::new(
-                            warnings,
+                        Box::new(ToggleSettingsSubmenu::new(
+                            &WARNING_TOGGLES,
+                            |key: &'static str| match key {
+                                "anthropicExtraUsage" => warnings.anthropic_extra_usage,
+                                _ => None,
+                            },
+                            |key: &'static str| matches!(key, "anthropicExtraUsage"),
                             Arc::clone(&settings_list_theme),
-                            on_warnings_change,
+                            on_toggle,
+                            on_cancel,
+                        ))
+                    })
+                }),
+            },
+            // "notices" (settings-selector.ts:636-651 @ fb0fe823, Pi v1.6.1):
+            // one setting per transcript notice, replacing the single
+            // `showCacheMissNotices` switch.
+            SettingItem {
+                id: "notices".to_string(),
+                label: "Notices".to_string(),
+                description: Some(
+                    "Notices about cache misses, cache warming, compaction costs and dropped reasoning"
+                        .to_string(),
+                ),
+                current_value: "configure".to_string(),
+                values: None,
+                submenu: Some({
+                    let on_change = Arc::clone(&on_change);
+                    let settings_list_theme = Arc::clone(&settings_list_theme);
+                    let current_notices = Arc::clone(&current_notices);
+                    Box::new(move |_current_value: &str, done: SubmenuDone| {
+                        let done = Arc::new(Mutex::new(Some(done)));
+                        let notices = lock(&current_notices).clone();
+                        let current_notices = Arc::clone(&current_notices);
+                        let on_change = Arc::clone(&on_change);
+                        // `SETTINGS_DEFAULTS.notices` are all false
+                        // (settings-defaults.ts:55-60).
+                        let on_toggle = Box::new(move |key: NoticeKey, shown: bool| {
+                            let mut notices = lock(&current_notices).clone();
+                            notices.set(key, shown);
+                            *lock(&current_notices) = notices;
+                            lock(&on_change)(SettingsChange::Notice(key, shown));
+                        });
+                        let on_cancel: Box<dyn FnMut() + Send> =
+                            Box::new(move || call_done(&done, None));
+                        Box::new(ToggleSettingsSubmenu::new(
+                            &NOTICE_TOGGLES,
+                            |key: NoticeKey| notices.get(key),
+                            |_key: NoticeKey| false,
+                            Arc::clone(&settings_list_theme),
+                            on_toggle,
                             on_cancel,
                         ))
                     })
@@ -2388,14 +2472,12 @@ impl SettingsSelectorComponent {
                 "mermaid-rendering" => {
                     SettingsChange::MermaidRenderingMode(parse_mermaid_rendering_mode(new_value))
                 }
-                "cache-miss-notices" => SettingsChange::ShowCacheMissNotices(new_value == "true"),
                 "collapse-changelog" => SettingsChange::CollapseChangelog(new_value == "true"),
                 "quiet-startup" => SettingsChange::QuietStartup(match new_value {
                     "header" => QuietStartup::Header,
                     "true" => QuietStartup::True,
                     _ => QuietStartup::False,
                 }),
-                "install-telemetry" => SettingsChange::EnableInstallTelemetry(new_value == "true"),
                 "default-project-trust" => match trust_from_label(new_value) {
                     Some(trust) => SettingsChange::DefaultProjectTrust(trust),
                     None => return,
@@ -2525,9 +2607,7 @@ mod tests {
             available_themes: vec!["dark".to_string(), "light".to_string()],
             hide_thinking_block: false,
             mermaid_rendering_mode: MermaidRenderingMode::Streaming,
-            show_cache_miss_notices: true,
             collapse_changelog: false,
-            enable_install_telemetry: true,
             double_escape_action: DoubleEscapeAction::Tree,
             tree_filter_mode: TreeFilterMode::Default,
             show_hardware_cursor: false,
@@ -2546,6 +2626,7 @@ mod tests {
             warnings: WarningSettings {
                 anthropic_extra_usage: Some(true),
             },
+            notices: NoticeSettings::default(),
         }
     }
 
@@ -2633,10 +2714,12 @@ mod tests {
         assert!(joined.contains("Autocomplete max items"));
         assert!(joined.contains("Enter/Space to change · Esc to cancel"));
         // Scroll hint shows the item count (31 items without image rows, 33
-        // with them; +fullscreen-copy-on-select, 4e4949299; +cache warming
-        // row #9668/V15-05; the 10-row window always scrolls).
+        // with them before V110-02; +fullscreen-copy-on-select, 4e4949299;
+        // +cache warming row #9668/V15-05; V110-02 FR-A removed
+        // cache-miss-notices and install-telemetry and added the notices
+        // submenu → 33/31; the 10-row window always scrolls).
         let supports_images = get_capabilities().images.is_some();
-        let item_count = if supports_images { 34 } else { 32 };
+        let item_count = if supports_images { 33 } else { 31 };
         assert!(
             lines
                 .iter()
@@ -2800,14 +2883,15 @@ mod tests {
         let on_cancel: Box<dyn FnMut() + Send> = Box::new(|| {});
         let mut component =
             SettingsSelectorComponent::new(options(), theme(), on_change, on_cancel);
-        // Move down to the Warnings item (index 26 with image rows, 24
+        // Move down to the Warnings item (index 24 with image rows, 22
         // without: the nine always-present rows inserted after autocompact /
         // auto-resize push the base items down; +1 cache-warming row
-        // #9668/V15-05).
+        // #9668/V15-05; -2 rows removed with the Pi v1.7.0 alignment,
+        // V110-02 FR-A: cache-miss-notices and install-telemetry).
         let target = if get_capabilities().images.is_some() {
-            26
-        } else {
             24
+        } else {
+            22
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -2832,6 +2916,76 @@ mod tests {
         assert!(!lines.join("\n").contains("Anthropic extra usage"));
     }
 
+    /// V110-02 FR-A R2 (`notices.*`, settings-selector.ts:636-651 @
+    /// fb0fe823): the Notices submenu lists the four transcript-notice
+    /// switches, each defaulting to false and toggling independently — a
+    /// change writes only its own key (`SettingsChange::Notice`), and the
+    /// removed `cache-miss-notices` / `install-telemetry` rows are gone.
+    #[test]
+    fn notices_submenu_lists_four_independent_switches() {
+        install_keybindings();
+        let (received, on_change) = changes();
+        let on_cancel: Box<dyn FnMut() + Send> = Box::new(|| {});
+        let mut component =
+            SettingsSelectorComponent::new(options(), theme(), on_change, on_cancel);
+        // Warnings is 24/22; Notices is the next row (the 10-row window
+        // scrolls, so the entry is only visible once selected).
+        let target = if get_capabilities().images.is_some() {
+            25
+        } else {
+            23
+        };
+        for _ in 0..target {
+            component.handle_input("\x1b[B");
+        }
+        let joined = render_plain(&component, 100).join("\n");
+        assert!(
+            joined.contains("→ Notices"),
+            "the Notices entry replaced the single switch: {joined}"
+        );
+        assert!(!joined.contains("Cache miss notices"), "{joined}");
+        assert!(!joined.contains("Install telemetry"), "{joined}");
+        component.handle_input("\r");
+        let joined = render_plain(&component, 100).join("\n");
+        for label in [
+            "Cache misses",
+            "Cache warming",
+            "Compaction costs",
+            "Reasoning drops",
+        ] {
+            assert!(joined.contains(label), "missing {label}: {joined}");
+        }
+        assert!(joined.contains(
+            "Show a notice when a response re-bills a significant part of the prompt cache"
+        ));
+        // Every switch starts at the default (false).
+        assert_eq!(joined.matches("false").count(), 4, "{joined}");
+        // Toggle the first two rows: cache misses on, then down + cache
+        // warming on — each writes only its own key.
+        component.handle_input("\r");
+        component.handle_input("\x1b[B");
+        component.handle_input("\r");
+        let events = received.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SettingsChange::Notice(_, _)))
+                .collect::<Vec<_>>(),
+            vec![
+                &SettingsChange::Notice(NoticeKey::CacheMisses, true),
+                &SettingsChange::Notice(NoticeKey::CacheWarming, true),
+            ]
+        );
+        let joined = render_plain(&component, 100).join("\n");
+        assert_eq!(joined.matches("true").count(), 2, "{joined}");
+        assert_eq!(joined.matches("false").count(), 2, "{joined}");
+        // Esc closes the submenu back to the main panel.
+        component.handle_input("\x1b");
+        let joined = render_plain(&component, 100).join("\n");
+        assert!(joined.contains("→ Notices"), "{joined}");
+        assert!(!joined.contains("Reasoning drops"));
+    }
+
     /// "model-thinking" per-model overrides submenu (2ff8ba622 +
     /// ee29aa118 + a669db3c3 + f2a622789). The old "thinking" entry test
     /// (session-level select via settings) is retired with the entry
@@ -2849,13 +3003,13 @@ mod tests {
         ];
         opts.current_model = Some(test_model("beta", "b1", true));
         let mut component = SettingsSelectorComponent::new(opts, theme(), on_change, on_cancel);
-        // Move to the model-thinking item (same index the old thinking
-        // entry occupied: 26 with image rows, 24 without; +1 cache-warming
-        // row #9668/V15-05 → 27/25).
+        // Move to the model-thinking item (26 with image rows, 24 without:
+        // 27/25 before V110-02 FR-A removed cache-miss-notices and
+        // install-telemetry and added the notices submenu → -2 +1).
         let target = if get_capabilities().images.is_some() {
-            27
+            26
         } else {
-            25
+            24
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -2926,10 +3080,11 @@ mod tests {
         let mut opts = options();
         opts.available_default_models = vec![test_model("alpha", "a1", true)];
         let mut component = SettingsSelectorComponent::new(opts, theme(), on_change, on_cancel);
+        // model-thinking: 26 with image rows, 24 without (V110-02 FR-A).
         let target = if get_capabilities().images.is_some() {
-            27
+            26
         } else {
-            25
+            24
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -2956,10 +3111,11 @@ mod tests {
         let mut opts = options();
         opts.available_default_models = vec![test_model("alpha", "a1", false)];
         let mut component = SettingsSelectorComponent::new(opts, theme(), on_change, on_cancel);
+        // model-thinking: 26 with image rows, 24 without (V110-02 FR-A).
         let target = if get_capabilities().images.is_some() {
-            27
+            26
         } else {
-            25
+            24
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -3006,13 +3162,14 @@ mod tests {
         let on_cancel: Box<dyn FnMut() + Send> = Box::new(|| {});
         let mut component =
             SettingsSelectorComponent::new(options(), theme(), on_change, on_cancel);
-        // Theme item index: 33 with image rows, 31 without (4 rows added
+        // Theme item index: 32 with image rows, 30 without (4 rows added
         // before theme: tui-mode, fullscreen-exit-output, fullscreen-scrollbar,
-        // fullscreen-wheel-scroll-lines).
+        // fullscreen-wheel-scroll-lines; V110-02 FR-A: -2 removed rows, +1
+        // notices submenu → net -1).
         let target = if get_capabilities().images.is_some() {
-            33
+            32
         } else {
-            31
+            30
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -3060,13 +3217,14 @@ mod tests {
         let on_cancel: Box<dyn FnMut() + Send> = Box::new(|| {});
         let mut component =
             SettingsSelectorComponent::new(options(), theme(), on_change, on_cancel);
-        // Theme item index: 33 with image rows, 31 without (4 rows added
+        // Theme item index: 32 with image rows, 30 without (4 rows added
         // before theme: tui-mode, fullscreen-exit-output, fullscreen-scrollbar,
-        // fullscreen-wheel-scroll-lines).
+        // fullscreen-wheel-scroll-lines; V110-02 FR-A: -2 removed rows, +1
+        // notices submenu → net -1).
         let target = if get_capabilities().images.is_some() {
-            33
+            32
         } else {
-            31
+            30
         };
         for _ in 0..target {
             component.handle_input("\x1b[B");
@@ -3114,9 +3272,10 @@ mod tests {
 
         // The full item count is now 31 (no images) or 33 (with images):
         // 26 base + 3 T32 items + fullscreen-copy-on-select (4e4949299) +
-        // cache warming (#9668/V15-05).
+        // cache warming (#9668/V15-05) - cache-miss-notices -
+        // install-telemetry + notices (V110-02 FR-A, Pi v1.7.0 alignment).
         let supports_images = get_capabilities().images.is_some();
-        let expected = if supports_images { 34 } else { 32 };
+        let expected = if supports_images { 33 } else { 31 };
         let lines = render_plain(&component, 100);
         let joined = lines.join("\n");
         // The scroll indicator shows the total count.

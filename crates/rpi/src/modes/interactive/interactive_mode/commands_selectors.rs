@@ -618,16 +618,8 @@ pub(crate) fn apply_settings_change(ui: &Arc<InteractiveUi>, change: SettingsCha
             // with the new mode; `requestRender()` is the common tail below.
             Component::invalidate(&mut *lock(&ui.chat_container));
         }
-        SettingsChange::ShowCacheMissNotices(shown) => {
-            session.settings_manager(|s| s.set_show_cache_miss_notices(shown));
-            // `rebuildChatFromMessages` (interactive-mode.ts:4237-4240).
-            ui.rebuild_chat_from_messages();
-        }
         SettingsChange::CollapseChangelog(collapsed) => {
             session.settings_manager(|s| s.set_collapse_changelog(collapsed));
-        }
-        SettingsChange::EnableInstallTelemetry(enabled) => {
-            session.settings_manager(|s| s.set_enable_install_telemetry(enabled));
         }
         SettingsChange::DoubleEscapeAction(action) => {
             session.settings_manager(|s| s.set_double_escape_action(action));
@@ -728,6 +720,13 @@ pub(crate) fn apply_settings_change(ui: &Arc<InteractiveUi>, change: SettingsCha
         }
         SettingsChange::Warnings(warnings) => {
             session.settings_manager(|s| s.set_warnings(&warnings));
+        }
+        // `onNoticeChange` (interactive-mode.ts:5238 @ fb0fe823): one key
+        // of `notices.*`; the chat is rebuilt so transcript notices follow
+        // the new switch (`rebuildChatFromMessages`).
+        SettingsChange::Notice(key, shown) => {
+            session.settings_manager(|s| s.set_notice(key, shown));
+            ui.rebuild_chat_from_messages();
         }
     }
     ui.render_handle.request_render();
@@ -1783,10 +1782,7 @@ impl InteractiveUi {
                 .collect(),
             hide_thinking_block: *lock(&ui.hide_thinking_block),
             mermaid_rendering_mode: session.settings_manager(|s| s.get_mermaid_rendering_mode()),
-            show_cache_miss_notices: session.settings_manager(|s| s.get_show_cache_miss_notices()),
             collapse_changelog: session.settings_manager(|s| s.get_collapse_changelog()),
-            enable_install_telemetry: session
-                .settings_manager(|s| s.get_enable_install_telemetry()),
             double_escape_action: session.settings_manager(|s| s.get_double_escape_action()),
             tree_filter_mode: session.settings_manager(|s| s.get_tree_filter_mode()),
             show_hardware_cursor: session.settings_manager(|s| s.get_show_hardware_cursor()),
@@ -1809,6 +1805,7 @@ impl InteractiveUi {
             fullscreen_wheel_scroll_lines: session
                 .settings_manager(|s| s.get_fullscreen_wheel_scroll_lines()),
             warnings: session.settings_manager(|s| s.get_warnings()),
+            notices: session.settings_manager(|s| s.notice_settings()),
         };
 
         let on_change = {
@@ -7171,8 +7168,12 @@ mod tests {
         );
     }
 
+    /// V110-02 FR-A R2 (`notices.*`, Pi v1.6.1): a notice switch change
+    /// persists only its own key and rebuilds the chat so transcript notices
+    /// follow the new setting.
     #[tokio::test]
-    async fn settings_show_cache_miss_notices_change_rebuilds_chat() {
+    async fn settings_notice_change_rebuilds_chat_and_writes_one_key() {
+        use crate::core::settings_manager::NoticeKey;
         let (mode, _terminal, session, _tmp) = mode_harness().await;
         let ui = &mode.ui_state;
         {
@@ -7185,8 +7186,14 @@ mod tests {
         ui.render_initial_messages();
         ui.show_status("rebuild-sentinel");
 
-        apply_settings_change(ui, SettingsChange::ShowCacheMissNotices(false));
-        assert!(!session.settings_manager(|s| s.get_show_cache_miss_notices()));
+        assert!(!session.settings_manager(|s| s.get_notices()).cache_misses);
+        apply_settings_change(ui, SettingsChange::Notice(NoticeKey::CacheMisses, true));
+        let notices = session.settings_manager(|s| s.get_notices());
+        assert!(notices.cache_misses, "the written key is on");
+        assert!(!notices.reasoning_drops, "other keys keep their defaults");
+        let raw = session.settings_manager(|s| s.notice_settings());
+        assert_eq!(raw.cache_misses, Some(true));
+        assert_eq!(raw.reasoning_drops, None, "only the written key is stored");
         let rendered = lock(&ui.chat_container).render(60).join("\n");
         assert!(!rendered.contains("rebuild-sentinel"), "chat rebuilt");
         assert!(rendered.contains("hello"), "content kept: {rendered}");
