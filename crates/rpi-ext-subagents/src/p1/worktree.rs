@@ -860,6 +860,10 @@ pub struct WorktreeCleanupTask {
     pub branch_removed: bool,
     pub preserved: bool,
     pub reason: Option<String>,
+    /// `keptBranchTip` (V110-04 R110-S06, #3274): set when cleanup kept the
+    /// branch because its commits are on no other ref.
+    pub kept_branch_tip: Option<String>,
+    pub errors: Vec<String>,
 }
 
 impl WorktreeCleanupTask {
@@ -874,18 +878,24 @@ impl WorktreeCleanupTask {
             branch_removed: false,
             preserved: true,
             reason: Some("cleanup pending durable handoff capture".to_string()),
+            kept_branch_tip: None,
+            errors: Vec::new(),
         }
     }
 
-    pub fn removed(index: usize, path: &Path, branch: &str) -> Self {
+    /// The normal cleanup record from a [`CleanupOutcome`]: the worktree is
+    /// removed, the branch only when it was not kept.
+    pub fn removed_with(index: usize, path: &Path, branch: &str, outcome: CleanupOutcome) -> Self {
         Self {
             index,
             path: path.to_path_buf(),
             branch: branch.to_string(),
             worktree_removed: true,
-            branch_removed: true,
+            branch_removed: outcome.kept_branch_tip.is_none(),
             preserved: false,
             reason: None,
+            kept_branch_tip: outcome.kept_branch_tip,
+            errors: outcome.errors,
         }
     }
 
@@ -898,6 +908,8 @@ impl WorktreeCleanupTask {
             branch_removed: false,
             preserved: true,
             reason: Some(reason.to_string()),
+            kept_branch_tip: None,
+            errors: Vec::new(),
         }
     }
 
@@ -913,6 +925,17 @@ impl WorktreeCleanupTask {
         if let Some(reason) = &self.reason {
             // Handoff artifacts never carry unbounded diagnostics.
             value["reason"] = json!(bounded_handoff_diagnostic(reason));
+        }
+        if let Some(tip) = &self.kept_branch_tip {
+            value["keptBranchTip"] = json!(tip);
+        }
+        if !self.errors.is_empty() {
+            value["errors"] = json!(
+                self.errors
+                    .iter()
+                    .map(|error| bounded_handoff_diagnostic(error))
+                    .collect::<Vec<_>>()
+            );
         }
         value
     }
@@ -1065,6 +1088,17 @@ fn handoff_records_patch(manifest_path: Option<&Path>, patch_path: &Path) -> boo
         })
 }
 
+/// Outcome of a successful cleanup (`cleanupSingleWorktree` return shape,
+/// worktree.ts:1335-1348 @ f8248a7d): the worktree is gone; `kept_branch_tip`
+/// is `Some` when the branch was kept because its commits are on no other
+/// ref (V110-04 R110-S06, #3274), and `errors` carries the best-effort
+/// branch check/removal failures the handoff records.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CleanupOutcome {
+    pub kept_branch_tip: Option<String>,
+    pub errors: Vec<String>,
+}
+
 /// `cleanupSingleWorktree` (worktree.ts:1122-1265) preserve form: synthetic
 /// paths removed first, then any residual work (porcelain status or diff
 /// against the base) must be represented by a handoff-journaled patch that
@@ -1075,7 +1109,7 @@ pub fn cleanup_worktree(
     base_commit: &str,
     patch_path: Option<&Path>,
     manifest_path: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<CleanupOutcome, String> {
     remove_synthetic_paths(worktree);
     let status = run_git(&worktree.path, &["status", "--porcelain"]).map_err(|e| {
         format!(
@@ -1133,12 +1167,221 @@ pub fn cleanup_worktree(
         ],
         "git worktree remove",
     )?;
-    run_git_checked(
+    // V110-04 R110-S06 (#3274, worktree.ts:1308-1333 @ f8248a7d): the handoff
+    // patch keeps the child's content but not its commits, so a branch
+    // holding the only copy of them stays. A branch whose tip is still the
+    // base commit, or whose commits are reachable from another branch, a
+    // remote branch or a tag, is deleted as before.
+    let mut outcome = CleanupOutcome::default();
+    let mut delete_branch = true;
+    match kept_branch_tip(toplevel, &worktree.branch, base_commit) {
+        Ok(tip) => {
+            if let Some(tip) = tip {
+                outcome.kept_branch_tip = Some(tip);
+                delete_branch = false;
+            }
+        }
+        Err(error) => {
+            delete_branch = false;
+            outcome.errors.push(format!("branch check failed: {error}"));
+        }
+    }
+    if delete_branch
+        && let Err(error) = run_git_checked(
+            toplevel,
+            &["branch", "-D", &worktree.branch],
+            "git branch -D",
+        )
+    {
+        outcome
+            .errors
+            .push(format!("branch removal failed: {error}"));
+    }
+    Ok(outcome)
+}
+
+/// `Some(tip)` when `branch` holds commits on no other ref: its tip differs
+/// from the base commit and `git for-each-ref --contains <tip>` over heads,
+/// remotes and tags lists only the branch itself.
+fn kept_branch_tip(
+    toplevel: &Path,
+    branch: &str,
+    base_commit: &str,
+) -> Result<Option<String>, String> {
+    let spec = format!("refs/heads/{branch}^{{commit}}");
+    let tip = run_git_checked(
         toplevel,
-        &["branch", "-D", &worktree.branch],
-        "git branch -D",
+        &["rev-parse", "--verify", &spec],
+        "git rev-parse --verify refs/heads/<branch>",
     )?;
-    Ok(())
+    let tip = tip.trim().to_string();
+    if tip == base_commit {
+        return Ok(None);
+    }
+    let containing = run_git_checked(
+        toplevel,
+        &[
+            "for-each-ref",
+            "--contains",
+            &tip,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+        "git for-each-ref --contains",
+    )?;
+    let own = format!("refs/heads/{branch}");
+    let on_other_ref = containing
+        .split('\n')
+        .any(|r| !r.trim().is_empty() && r.trim() != own);
+    Ok((!on_other_ref).then_some(tip))
+}
+
+/// Upstream `formatKeptBranchLines` (kept-branch-text.ts:11-13 @ f8248a7d).
+pub fn format_kept_branch_lines(kept: &[(String, String)]) -> Vec<String> {
+    kept.iter()
+        .map(|(branch, tip)| {
+            format!(
+                "Kept branch {branch} at {}: its commits are on no other branch.",
+                tip.chars().take(12).collect::<String>()
+            )
+        })
+        .collect()
+}
+
+/// The `KEPT_BRANCH_LINE` parser (kept-branch-text.ts:16-26 @ f8248a7d):
+/// reads the kept-branch lines that directly follow the handoff line; the
+/// first non-matching line ends the list.
+pub fn parse_kept_branch_lines(lines: &[&str]) -> Vec<(String, String)> {
+    let mut kept = Vec::new();
+    for line in lines {
+        let Some((branch, rest)) = line
+            .strip_prefix("Kept branch ")
+            .and_then(|rest| rest.split_once(" at "))
+        else {
+            break;
+        };
+        let Some((tip, tail)) = rest.split_once(": its commits are on no other branch.") else {
+            break;
+        };
+        if tail.is_empty() && !branch.is_empty() && !tip.is_empty() {
+            kept.push((branch.to_string(), tip.to_string()));
+        } else {
+            break;
+        }
+    }
+    kept
+}
+
+/// A kept branch read back from a saved handoff reference
+/// (upstream `KeptBranch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptBranch {
+    pub branch: String,
+    pub tip: String,
+}
+
+/// `ParallelHandoffReference` (types.ts:536-542 @ f8248a7d) as rpi needs it
+/// for the result suffix and the completion notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffReference {
+    pub path: String,
+    pub child_count: usize,
+    pub changed_patches: usize,
+    pub cleanup_state: String,
+    pub kept_branches: Vec<KeptBranch>,
+}
+
+/// Upstream `formatParallelHandoffReference` (parallel-handoff.ts:727-735 @
+/// f8248a7d, #3283): after cleanup a patch is the only copy of the work and
+/// nothing applies it to the parent's checkout; a partial cleanup points at
+/// the task entries that say what stayed behind. Kept-branch lines follow.
+pub fn format_parallel_handoff_reference(reference: &HandoffReference) -> String {
+    let patches = if reference.changed_patches > 0 {
+        "; the work is in groups[].children[].patch, not applied to this checkout"
+    } else {
+        ""
+    };
+    let kept = if reference.cleanup_state == "complete" {
+        ""
+    } else {
+        "; groups[].cleanup.tasks[] (reason, errors) says what stayed behind"
+    };
+    let mut lines = vec![format!(
+        "Worktree handoff: {} ({} children, {} changed patches, cleanup {}){patches}{kept}",
+        reference.path, reference.child_count, reference.changed_patches, reference.cleanup_state
+    )];
+    lines.extend(format_kept_branch_lines(
+        &reference
+            .kept_branches
+            .iter()
+            .map(|kept| (kept.branch.clone(), kept.tip.clone()))
+            .collect::<Vec<_>>(),
+    ));
+    lines.join("\n")
+}
+
+/// Read a written manifest back into the reference the result suffix and the
+/// completion notice render (upstream `buildParallelHandoffReference`).
+pub fn read_handoff_reference(path: &Path) -> Option<HandoffReference> {
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let groups = manifest.get("groups")?.as_array()?;
+    let child_count = groups
+        .iter()
+        .filter_map(|group| group.get("children")?.as_array())
+        .map(Vec::len)
+        .sum::<usize>();
+    let changed_patches = groups
+        .iter()
+        .filter_map(|group| group.get("children")?.as_array())
+        .flat_map(|children| children.iter())
+        .filter(|child| {
+            child
+                .get("patch")
+                .and_then(|patch| patch.get("changed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .count();
+    let cleanup_state = groups
+        .iter()
+        .map(|group| {
+            group
+                .get("cleanup")
+                .and_then(|cleanup| cleanup.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("partial")
+        })
+        .fold(None::<String>, |acc, state| match acc {
+            None => Some(state.to_string()),
+            Some(acc) if acc == state => Some(acc),
+            Some(_) => Some("partial".to_string()),
+        })
+        .unwrap_or_else(|| "partial".to_string());
+    let kept_branches = groups
+        .iter()
+        .filter_map(|group| {
+            group
+                .get("cleanup")
+                .and_then(|cleanup| cleanup.get("tasks"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        })
+        .flatten()
+        .filter_map(|task| {
+            let branch = task.get("branch")?.as_str()?.to_string();
+            let tip = task.get("keptBranchTip")?.as_str()?.to_string();
+            Some(KeptBranch { branch, tip })
+        })
+        .collect();
+    Some(HandoffReference {
+        path: path.to_string_lossy().to_string(),
+        child_count,
+        changed_patches,
+        cleanup_state,
+        kept_branches,
+    })
 }
 
 /// `resolveRepoState` (worktree.ts:342-366): toplevel + base commit resolved
@@ -1223,12 +1466,33 @@ pub fn probe_worktree_source(cwd: &Path) -> Result<PathBuf, String> {
         "git status --porcelain",
     )?;
     if !status.trim().is_empty() {
-        return Err(
-            "worktree isolation requires a clean git working tree. Commit or stash changes first."
-                .to_string(),
-        );
+        return Err(dirty_source_error(&toplevel, &status));
     }
     Ok(toplevel)
+}
+
+/// V110-04 R110-S06 (#3276, `probeWorktreeSource` worktree.ts:361-369 @
+/// f8248a7d): a refused dirty checkout names the checkout and lists its
+/// changes, at most ten lines plus an `… and N more` overflow line.
+pub fn dirty_source_error(toplevel: &Path, porcelain: &str) -> String {
+    let changes: Vec<&str> = porcelain
+        .split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let mut shown: Vec<String> = changes
+        .iter()
+        .take(10)
+        .map(|line| format!("  {line}"))
+        .collect();
+    if changes.len() > shown.len() {
+        shown.push(format!("  … and {} more", changes.len() - shown.len()));
+    }
+    format!(
+        "worktree isolation requires a clean git working tree: {} has {} uncommitted change(s):\n{}\nCommit or stash them first.",
+        toplevel.display(),
+        changes.len(),
+        shown.join("\n")
+    )
 }
 
 /// Resolve the repo toplevel + base commit for a run at the current HEAD.
@@ -1372,12 +1636,16 @@ mod tests {
         // Clean tree → toplevel.
         assert_eq!(probe_worktree_source(&toplevel).unwrap(), toplevel);
         assert_eq!(probe_worktree_source(&dir.join("repo")).unwrap(), toplevel);
-        // Untracked dirt rejects with the verbatim message.
+        // Untracked dirt rejects with the verbatim message: the checkout is
+        // named and the change is listed (R110-S06, #3276).
         std::fs::write(toplevel.join("untracked.txt"), "dirty").unwrap();
         let error = probe_worktree_source(&toplevel).unwrap_err();
         assert_eq!(
             error,
-            "worktree isolation requires a clean git working tree. Commit or stash changes first."
+            format!(
+                "worktree isolation requires a clean git working tree: {} has 1 uncommitted change(s):\n  ?? untracked.txt\nCommit or stash them first.",
+                toplevel.display()
+            )
         );
         std::fs::remove_file(toplevel.join("untracked.txt")).unwrap();
         // Tracked modifications reject too.
@@ -1413,10 +1681,284 @@ mod tests {
         let (dir, toplevel, _) = test_repo("probe-dirty");
         std::fs::write(toplevel.join("untracked.txt"), "dirty").unwrap();
         let error = resolve_repo_base_with_ref(&toplevel, None).unwrap_err();
-        assert_eq!(
-            error,
-            "worktree isolation requires a clean git working tree. Commit or stash changes first."
+        assert!(
+            error.starts_with(&format!(
+                "worktree isolation requires a clean git working tree: {}",
+                toplevel.display()
+            )) && error.ends_with("Commit or stash them first."),
+            "{error}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V110-04 R110-S06 (#3276): the refusal names the checkout, lists at
+    /// most ten porcelain lines and counts the overflow.
+    #[test]
+    fn dirty_source_error_names_checkout_and_caps_at_ten_files() {
+        // Porcelain lines are printed verbatim after a two-space indent.
+        let porcelain: String = (1..=12)
+            .map(|i| format!("M  file{i}.txt"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = dirty_source_error(Path::new("/repo"), &porcelain);
+        let lines: Vec<&str> = error.split('\n').collect();
+        assert!(
+            lines[0].starts_with(
+                "worktree isolation requires a clean git working tree: /repo has 12 uncommitted change(s):"
+            ),
+            "{error}"
+        );
+        assert_eq!(lines.len(), 13, "{error}");
+        assert_eq!(lines[1], "  M  file1.txt");
+        assert_eq!(lines[10], "  M  file10.txt");
+        assert_eq!(lines[11], "  … and 2 more");
+        assert_eq!(lines[12], "Commit or stash them first.");
+        // Ten or fewer changes: no overflow line; blank lines are ignored.
+        let error = dirty_source_error(Path::new("/repo"), " M a.txt\n\n?? b.txt\n");
+        assert!(
+            error.contains("has 2 uncommitted change(s):\n   M a.txt\n  ?? b.txt\nCommit"),
+            "{error}"
+        );
+        assert!(!error.contains("… and"), "{error}");
+    }
+
+    /// V110-04 R110-S06 (#3274): after a worktree commit, cleanup keeps the
+    /// branch when its commits are on no other ref and reports the tip; a
+    /// branch whose commits another ref already contains is still deleted.
+    #[test]
+    fn cleanup_keeps_a_branch_whose_commits_are_on_no_other_ref() {
+        if !git_available() {
+            return;
+        }
+        let (dir, toplevel, base_commit) = test_repo("keepbranch");
+        let config = test_config(&dir);
+        let base_dir = resolve_worktree_base_dir(&config, &toplevel).unwrap();
+        let worktree = create_worktree(
+            &toplevel,
+            "",
+            "runkeepbranch",
+            0,
+            &base_commit,
+            &base_dir,
+            Some("worker"),
+            &config,
+        )
+        .unwrap();
+        std::fs::write(worktree.path.join("feature.txt"), "committed work").unwrap();
+        run_git_checked(&worktree.path, &["add", "-A"], "add").unwrap();
+        run_git_checked(&worktree.path, &["commit", "-q", "-m", "feature"], "commit").unwrap();
+        let tip = run_git_checked(
+            &toplevel,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}^{{commit}}", worktree.branch),
+            ],
+            "rev-parse",
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_ne!(tip, base_commit);
+        let patch_dir = dir.join("patches");
+        let diff = capture_worktree_diff(&worktree, "worker", &base_commit, &patch_dir).unwrap();
+        assert_eq!(diff.files_changed, 1);
+        let manifest = write_handoff_manifest(
+            &base_dir,
+            "runkeepbranch",
+            "parallel",
+            &toplevel,
+            &base_commit,
+            &[(
+                0,
+                "worker".to_string(),
+                "complete".to_string(),
+                diff.clone(),
+            )],
+            &[WorktreeCleanupTask::pending(
+                0,
+                &worktree.path,
+                &worktree.branch,
+            )],
+        );
+        let outcome = cleanup_worktree(
+            &toplevel,
+            &worktree,
+            &base_commit,
+            Some(&diff.patch_path),
+            Some(&manifest),
+        )
+        .expect("cleanup runs");
+        assert!(!worktree.path.exists());
+        assert_eq!(outcome.kept_branch_tip.as_deref(), Some(tip.as_str()));
+        assert!(outcome.errors.is_empty(), "{outcome:?}");
+        assert!(
+            branch_exists(&toplevel, &worktree.branch),
+            "the branch stays"
+        );
+        // The cleanup task records the kept tip and the branch is not deleted.
+        let task =
+            WorktreeCleanupTask::removed_with(0, &worktree.path, &worktree.branch, outcome.clone());
+        assert!(task.worktree_removed && !task.branch_removed && !task.preserved);
+        let json = task.to_json();
+        assert_eq!(json["keptBranchTip"], json!(tip));
+        assert_eq!(json["branchRemoved"], json!(false));
+        assert!(json.get("errors").is_none());
+        run_git_checked(&toplevel, &["branch", "-D", &worktree.branch], "branch -D").unwrap();
+
+        // Same commit reachable from another branch: the branch is deleted.
+        let worktree = create_worktree(
+            &toplevel,
+            "",
+            "runkeepbranch",
+            1,
+            &base_commit,
+            &base_dir,
+            Some("worker"),
+            &config,
+        )
+        .unwrap();
+        std::fs::write(worktree.path.join("second.txt"), "more").unwrap();
+        run_git_checked(&worktree.path, &["add", "-A"], "add").unwrap();
+        run_git_checked(&worktree.path, &["commit", "-q", "-m", "second"], "commit").unwrap();
+        run_git_checked(
+            &toplevel,
+            &["merge", "-q", "--ff-only", &worktree.branch],
+            "merge",
+        )
+        .unwrap();
+        let diff = capture_worktree_diff(&worktree, "worker", &base_commit, &patch_dir).unwrap();
+        let manifest = write_handoff_manifest(
+            &base_dir,
+            "runkeepbranch2",
+            "parallel",
+            &toplevel,
+            &base_commit,
+            &[(
+                1,
+                "worker".to_string(),
+                "complete".to_string(),
+                diff.clone(),
+            )],
+            &[WorktreeCleanupTask::pending(
+                1,
+                &worktree.path,
+                &worktree.branch,
+            )],
+        );
+        let outcome = cleanup_worktree(
+            &toplevel,
+            &worktree,
+            &base_commit,
+            Some(&diff.patch_path),
+            Some(&manifest),
+        )
+        .expect("cleanup runs");
+        assert_eq!(outcome, CleanupOutcome::default());
+        assert!(
+            !branch_exists(&toplevel, &worktree.branch),
+            "merged branch is deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V110-04 R110-S06 (#3283/#3274): the handoff reference text says where
+    /// the unapplied work is and what a partial cleanup left behind; the
+    /// kept-branch lines follow the handoff line and parse back; a written
+    /// manifest reads back into the same reference.
+    #[test]
+    fn handoff_reference_text_and_kept_branch_lines_roundtrip() {
+        // Upstream parallel-handoff.test.ts "says where unapplied patches are
+        // and what a partial cleanup left behind".
+        let base = HandoffReference {
+            path: "/run/handoff.json".to_string(),
+            child_count: 1,
+            changed_patches: 0,
+            cleanup_state: "partial".to_string(),
+            kept_branches: Vec::new(),
+        };
+        assert_eq!(
+            format_parallel_handoff_reference(&HandoffReference {
+                changed_patches: 1,
+                cleanup_state: "complete".to_string(),
+                ..base.clone()
+            }),
+            "Worktree handoff: /run/handoff.json (1 children, 1 changed patches, cleanup complete); the work is in groups[].children[].patch, not applied to this checkout"
+        );
+        assert_eq!(
+            format_parallel_handoff_reference(&base),
+            "Worktree handoff: /run/handoff.json (1 children, 0 changed patches, cleanup partial); groups[].cleanup.tasks[] (reason, errors) says what stayed behind"
+        );
+        let kept = KeptBranch {
+            branch: "rpi-parallel-ab12-0".to_string(),
+            tip: "9f2c4e7a1b3d5f60718293a4".to_string(),
+        };
+        let text = format_parallel_handoff_reference(&HandoffReference {
+            changed_patches: 1,
+            cleanup_state: "complete".to_string(),
+            kept_branches: vec![kept.clone()],
+            ..base.clone()
+        });
+        assert_eq!(
+            text,
+            "Worktree handoff: /run/handoff.json (1 children, 1 changed patches, cleanup complete); the work is in groups[].children[].patch, not applied to this checkout\nKept branch rpi-parallel-ab12-0 at 9f2c4e7a1b3d: its commits are on no other branch."
+        );
+        let lines: Vec<&str> = text.split('\n').skip(1).collect();
+        // The line carries the 12-character tip prefix (upstream slice).
+        assert_eq!(
+            parse_kept_branch_lines(&lines),
+            vec![(kept.branch.clone(), "9f2c4e7a1b3d".to_string())]
+        );
+        // A non-matching line ends the list; malformed kept lines are refused.
+        assert!(
+            parse_kept_branch_lines(&[
+                "Child runs: a=b (completed)",
+                "Kept branch x at 0123: its commits are on no other branch."
+            ])
+            .is_empty()
+        );
+        assert!(parse_kept_branch_lines(&["Kept branch x at 0123: something else"]).is_empty());
+        // Manifest round trip.
+        let dir = std::env::temp_dir().join(format!("rpi-sub-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let patch = dir.join("0.patch");
+        std::fs::write(&patch, "diff --git a/x b/x\n").unwrap();
+        let diff = WorktreeDiff {
+            index: 0,
+            agent: "worker".into(),
+            branch: "rpi-parallel-ab12-0".into(),
+            diff_stat: String::new(),
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            patch_path: patch,
+        };
+        let task = WorktreeCleanupTask::removed_with(
+            0,
+            Path::new("/w/rpi-worktree-ab12-0"),
+            "rpi-parallel-ab12-0",
+            CleanupOutcome {
+                kept_branch_tip: Some(kept.tip.clone()),
+                errors: Vec::new(),
+            },
+        );
+        let manifest = write_handoff_manifest(
+            &dir,
+            "runref",
+            "parallel",
+            Path::new("/w"),
+            "base0",
+            &[(0, "worker".to_string(), "complete".to_string(), diff)],
+            &[task],
+        );
+        let reference = read_handoff_reference(&manifest).expect("manifest reads back");
+        assert_eq!(reference.path, manifest.to_string_lossy());
+        assert_eq!(reference.child_count, 1);
+        assert_eq!(reference.changed_patches, 1);
+        // A kept branch is not a complete cleanup: the task is not `branchRemoved`.
+        assert_eq!(reference.cleanup_state, "partial");
+        assert_eq!(reference.kept_branches, vec![kept]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1901,10 +2443,11 @@ mod tests {
             &toplevel,
             &base_commit,
             &[(0, "worker".to_string(), "complete".to_string(), diff)],
-            &[WorktreeCleanupTask::removed(
+            &[WorktreeCleanupTask::removed_with(
                 0,
                 &worktree.path,
                 &worktree.branch,
+                CleanupOutcome::default(),
             )],
         );
         let raw = std::fs::read_to_string(&manifest).unwrap();

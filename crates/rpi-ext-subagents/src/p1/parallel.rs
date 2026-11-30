@@ -26,10 +26,12 @@ pub const KEY_PATTERN: &str = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
 /// scripted-workflow.ts:152-171 — one child per entry, no nested composition).
 /// Fields a task entry accepts (V19-03 S31, upstream #3207): anything else
 /// is rejected with a field-aware error instead of being silently ignored.
-const TASK_ENTRY_FIELDS: [&str; 15] = [
+/// V110-04 R110-S17 (#3335): `label` names the task's child run.
+const TASK_ENTRY_FIELDS: [&str; 16] = [
     "key",
     "agent",
     "task",
+    "label",
     "model",
     "thinking",
     "context",
@@ -139,6 +141,11 @@ pub fn parse_tasks(tasks: &Value, max_tasks: u64) -> Result<Vec<TaskEntry>, Stri
             }
             _ => OutputOverride::Inherit,
         };
+        // R110-S17: a task label is a trimmed 1..=80-char string (or absent);
+        // a non-string is ignored like upstream `launchLabel`.
+        let label = crate::p1::launch_child::launch_label(object.get("label"));
+        crate::p1::launch_child::label_bounds_error(label.as_deref())
+            .map_err(|error| format!("tasks[{index}].{error}"))?;
         let worktree_override = object.get("worktree").and_then(Value::as_bool);
         entries.push(TaskEntry {
             key,
@@ -146,6 +153,7 @@ pub fn parse_tasks(tasks: &Value, max_tasks: u64) -> Result<Vec<TaskEntry>, Stri
             spec: ChildSpec {
                 agent_name: agent_name.to_string(),
                 task: task.to_string(),
+                label,
                 model: str_field(object, "model"),
                 thinking: str_field(object, "thinking"),
                 context: context_field(object),
@@ -922,11 +930,14 @@ pub fn finalize_worktree_handoff(
             entry.patch_path.as_deref(),
             Some(&manifest),
         ) {
-            Ok(()) => cleanup_tasks.push(crate::p1::worktree::WorktreeCleanupTask::removed(
-                entry.info.index,
-                &entry.info.path,
-                &entry.info.branch,
-            )),
+            Ok(outcome) => {
+                cleanup_tasks.push(crate::p1::worktree::WorktreeCleanupTask::removed_with(
+                    entry.info.index,
+                    &entry.info.path,
+                    &entry.info.branch,
+                    outcome,
+                ))
+            }
             Err(reason) => {
                 let reason = match &entry.reason {
                     Some(capture_error) => format!("{reason}; capture error: {capture_error}"),
@@ -1517,6 +1528,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let probe: RunControlProbe = Arc::new(|| RunControlFlags {
             stop_requested: true,
@@ -1595,6 +1607,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let probe: RunControlProbe = Arc::new(|| RunControlFlags {
             stop_requested: false,

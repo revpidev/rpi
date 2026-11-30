@@ -19,6 +19,10 @@
 //! problem, and ordinary string fields are never touched. The upstream
 //! "given at the top level and in options with different values" conflict check
 //! has no rpi counterpart (there is no second place) — registered [N/A-struct].
+//!
+//! V110-04 R110-S02 (#3285, v0.89.0): the exact string `"null"` in an unset
+//! optional parameter and `workflow: "false"` are placeholders some models
+//! send for "left out"; they are dropped before the scalar conversion.
 
 use serde_json::Value;
 
@@ -71,6 +75,44 @@ fn normalize_object(
     out
 }
 
+/// Upstream `isUnsetPlaceholder` (`src/extension/subagent-options.ts:14-16`
+/// @ f8248a7d, v0.90.0): only the exact string `"null"` counts; a trimmed or
+/// case-variant spelling is a real value.
+fn is_unset_placeholder(value: &Value) -> bool {
+    value.as_str() == Some("null")
+}
+
+/// Port of the placeholder filter at the top of upstream
+/// `flattenSubagentToolOptions` (`subagent-options.ts:22-27` @ f8248a7d,
+/// #3285 / R110-S02): drop top-level entries whose value is exactly `"null"`
+/// and the `workflow` entry when it is exactly `"false"`; inside `options`
+/// only `"null"` values are dropped. Task text and list items are never
+/// touched — a task that merely contains the word `null` is unchanged.
+pub fn strip_unset_placeholders(params: &Value) -> Value {
+    let Some(object) = params.as_object() else {
+        return params.clone();
+    };
+    let mut out = serde_json::Map::with_capacity(object.len());
+    for (key, value) in object {
+        if is_unset_placeholder(value) || (key == "workflow" && value.as_str() == Some("false")) {
+            continue;
+        }
+        if key == "options"
+            && let Some(options) = value.as_object()
+        {
+            let filtered: serde_json::Map<String, Value> = options
+                .iter()
+                .filter(|(_, entry)| !is_unset_placeholder(entry))
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect();
+            out.insert(key.clone(), Value::Object(filtered));
+            continue;
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    Value::Object(out)
+}
+
 /// Normalize the tool params against the schema's declared top-level types and
 /// the fixed item types for `tasks`/`steps`.
 pub fn normalize_declared_scalars(params: &Value, schema: &Value) -> Value {
@@ -121,8 +163,13 @@ pub fn normalize_declared_scalars(params: &Value, schema: &Value) -> Value {
 }
 
 /// Test/CLI helper: the subagent tool's own schema, normalized once.
+/// Placeholders are stripped first (R110-S02), then the declared scalars are
+/// converted (FR-J R3) — the same order as upstream `flattenSubagentToolOptions`.
 pub fn normalize_subagent_params(params: &Value) -> Value {
-    normalize_declared_scalars(params, &crate::tool::tool_parameters_schema())
+    normalize_declared_scalars(
+        &strip_unset_placeholders(params),
+        &crate::tool::tool_parameters_schema(),
+    )
 }
 
 #[cfg(test)]
@@ -212,5 +259,48 @@ mod tests {
             params,
             "only tasks/steps items are normalized"
         );
+    }
+
+    /// R110-S02: upstream `subagent-options.test.ts` "treats the \"null\" and
+    /// workflow \"false\" placeholders some models send as omitted fields
+    /// (#3285)". Only the exact values are dropped; `options` keeps its shape.
+    #[test]
+    fn treats_null_and_workflow_false_placeholders_as_omitted_fields() {
+        let out = normalize_subagent_params(&json!({
+            "action": "null", "agent": "null", "task": "null", "workflow": "true",
+            "id": "null", "message": "null", "model": "null", "output": "null",
+            "cwd": "null", "options": {}, "async": true, "worktree": false
+        }));
+        assert_eq!(
+            out,
+            json!({"workflow": "true", "options": {}, "async": true, "worktree": false})
+        );
+        assert_eq!(
+            normalize_subagent_params(
+                &json!({"action": "list", "id": "null", "workflow": "false"})
+            ),
+            json!({"action": "list"})
+        );
+        assert_eq!(
+            normalize_subagent_params(&json!({
+                "agent": "reviewer", "task": "check for null", "workflow": "false",
+                "options": {"timeoutMs": "null", "skill": "review"}
+            })),
+            json!({
+                "agent": "reviewer", "task": "check for null",
+                "options": {"skill": "review"}
+            })
+        );
+        // Not exact: these are real values and survive untouched.
+        let params = json!({"agent": "scout", "task": "x", "model": "Null", "workflow": "false ", "id": null});
+        assert_eq!(normalize_subagent_params(&params), params);
+        // Stringified scalars still convert after the placeholders are gone.
+        assert_eq!(
+            normalize_subagent_params(
+                &json!({"agent": "null", "task": "t", "async": "true", "timeoutMs": "5000"})
+            ),
+            json!({"task": "t", "async": true, "timeoutMs": 5000})
+        );
+        assert_eq!(strip_unset_placeholders(&json!("text")), json!("text"));
     }
 }

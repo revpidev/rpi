@@ -115,6 +115,14 @@ pub struct ExtensionConfig {
     /// commands. Defaults to true; an explicit false disables registration
     /// and direct command dispatch.
     pub enable_slash_commands: Option<bool>,
+    /// `disabledFeatures` (v0.90.0 #3323, R110-S20): operator-disabled
+    /// feature groups of the `subagent` tool, validated against the upstream
+    /// feature table at load (`disabled_features::SUBAGENT_FEATURES`).
+    pub disabled_features: Vec<String>,
+    /// `fastServiceTier` (v0.90.0 #3317, R110-S21): `"priority"` (default) or
+    /// `"ultrafast"` — the OpenAI service tier `fast: true` native
+    /// OpenAI-Codex children request. `None` keeps the default.
+    pub fast_service_tier: Option<String>,
 }
 
 impl Default for ExtensionConfig {
@@ -153,6 +161,23 @@ impl ExtensionConfig {
             runner_launchers: None,
             control: None,
             enable_slash_commands: None,
+            disabled_features: Vec::new(),
+            fast_service_tier: None,
+        }
+    }
+
+    /// The disabled-feature surface of this config (R110-S20): every disabled
+    /// parameter and action mapped to the setting that disabled it.
+    pub fn disabled_feature_surface(&self) -> crate::disabled_features::DisabledFeatureSurface {
+        crate::disabled_features::DisabledFeatureSurface::resolve(&self.disabled_features)
+    }
+
+    /// `fastServiceTier` resolved to its two-value enum; the default is
+    /// `"priority"` (fast-mode-extension.ts:11 @ f8248a7d, R110-S21).
+    pub fn fast_service_tier(&self) -> &'static str {
+        match self.fast_service_tier.as_deref() {
+            Some("ultrafast") => "ultrafast",
+            _ => "priority",
         }
     }
 
@@ -486,6 +511,30 @@ fn parse_config(raw: &Value, path: &str) -> Result<ExtensionConfig, String> {
         match flag {
             Value::Bool(b) => config.enable_slash_commands = Some(*b),
             _ => return Err("config.enableSlashCommands must be a boolean".into()),
+        }
+    }
+    if let Some(features) = object.get("disabledFeatures") {
+        // config.ts:224 @ f8248a7d (#3323, R110-S20): fail-closed config key.
+        crate::disabled_features::validate_disabled_features(Some(features))?;
+        config.disabled_features = features
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if let Some(tier) = object.get("fastServiceTier") {
+        // config.ts:199-200 @ f8248a7d (#3317, R110-S21).
+        match tier.as_str() {
+            Some(tier @ ("priority" | "ultrafast")) => {
+                config.fast_service_tier = Some(tier.to_string());
+            }
+            _ => {
+                return Err("config.fastServiceTier must be \"priority\" or \"ultrafast\"".into());
+            }
         }
     }
     for (key, target) in [
@@ -1856,6 +1905,76 @@ mod tests {
     #[test]
     fn invalid_artifact_dir_invalidates_whole_config() {
         assert!(parse(r#"{"artifactDir":"nope"}"#).is_err());
+    }
+
+    /// V110-04 R110-S20 (#3323): `disabledFeatures` is a fail-closed config
+    /// key (unknown names invalidate the whole config); the surface maps every
+    /// disabled parameter/action to its setting.
+    #[test]
+    fn disabled_features_validate_against_the_upstream_table() {
+        let config = parse("{}").unwrap();
+        assert!(config.disabled_features.is_empty());
+        assert!(config.disabled_feature_surface().is_empty());
+        let config = parse(r#"{"disabledFeatures":["session-sharing","gates"]}"#).unwrap();
+        assert_eq!(
+            config.disabled_features,
+            vec!["session-sharing".to_string(), "gates".to_string()]
+        );
+        let surface = config.disabled_feature_surface();
+        assert_eq!(
+            surface.params.get("share").map(String::as_str),
+            Some("disabledFeatures \"session-sharing\"")
+        );
+        assert_eq!(
+            surface.params.get("gate").map(String::as_str),
+            Some("disabledFeatures \"gates\"")
+        );
+        for raw in [
+            r#"{"disabledFeatures":"gates"}"#,
+            r#"{"disabledFeatures":["sharng"]}"#,
+            r#"{"disabledFeatures":["gates","gates"]}"#,
+            r#"{"disabledFeatures":["schedules"]}"#,
+            r#"{"disabledFeatures":[1]}"#,
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+        let error = parse(r#"{"artifactDir":"project","disabledFeatures":["nope"]}"#)
+            .expect_err("fail-closed");
+        assert!(
+            error.starts_with("config.disabledFeatures entry \"nope\" is not one of:"),
+            "{error}"
+        );
+    }
+
+    /// V110-04 R110-S21 (#3317): `fastServiceTier` is `"priority"` (default)
+    /// or `"ultrafast"`; anything else fails config load.
+    #[test]
+    fn fast_service_tier_two_values_with_priority_default() {
+        assert_eq!(parse("{}").unwrap().fast_service_tier(), "priority");
+        assert_eq!(parse("{}").unwrap().fast_service_tier, None);
+        assert_eq!(
+            parse(r#"{"fastServiceTier":"ultrafast"}"#)
+                .unwrap()
+                .fast_service_tier(),
+            "ultrafast"
+        );
+        assert_eq!(
+            parse(r#"{"fastServiceTier":"priority"}"#)
+                .unwrap()
+                .fast_service_tier(),
+            "priority"
+        );
+        for raw in [
+            r#"{"fastServiceTier":"fast"}"#,
+            r#"{"fastServiceTier":1}"#,
+            r#"{"fastServiceTier":null}"#,
+        ] {
+            assert_eq!(
+                parse(raw),
+                Err("config.fastServiceTier must be \"priority\" or \"ultrafast\"".to_string()),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

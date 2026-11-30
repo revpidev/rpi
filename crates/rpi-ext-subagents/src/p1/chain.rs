@@ -777,6 +777,9 @@ pub async fn run_chain_async_with_step_sink(
         let mut spec = ChildSpec {
             agent_name: agent.name.clone(),
             task: full_task,
+            // The structured chain has no label field (R110-S17: only direct
+            // launches and `args.tasks[]` items carry one).
+            label: None,
             model: step.model.clone(),
             thinking: step.thinking.clone(),
             context: step.context,
@@ -1221,6 +1224,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let error = runtime
@@ -1286,6 +1290,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let probe: crate::p1::parallel::RunControlProbe =
             std::sync::Arc::new(|| crate::p1::parallel::RunControlFlags {
@@ -1358,6 +1363,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (completed, failed) = runtime

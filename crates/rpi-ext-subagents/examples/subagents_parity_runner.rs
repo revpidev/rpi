@@ -399,6 +399,22 @@ fn run_notify_case(case: &Value) -> Value {
                     .get("handoffPath")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                // R110-S06 (#3274): `keptBranches: [{branch, tip}]`.
+                kept_branches: input
+                    .get("keptBranches")
+                    .and_then(Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|entry| {
+                                Some((
+                                    entry.get("branch")?.as_str()?.to_string(),
+                                    entry.get("tip")?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 session_label: input
                     .get("sessionLabel")
                     .and_then(Value::as_str)
@@ -438,6 +454,19 @@ fn notify_projection(details: rpi_ext_subagents::parity::NotifyDetailsPublic) ->
         "sessionLabel": details.session_label,
         "sessionValue": details.session_value,
     });
+    // `keptBranches` is only present upstream when non-empty
+    // (`...(keptBranches.length ? { keptBranches } : {})`).
+    value["keptBranches"] = if details.kept_branches.is_empty() {
+        Value::Null
+    } else {
+        json!(
+            details
+                .kept_branches
+                .iter()
+                .map(|(branch, tip)| json!({ "branch": branch, "tip": tip }))
+                .collect::<Vec<_>>()
+        )
+    };
     if let Some(object) = value.as_object_mut() {
         object.retain(|_, field| !field.is_null());
     }

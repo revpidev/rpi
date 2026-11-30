@@ -77,6 +77,53 @@ pub struct ChildSpec {
     pub skill_fallback_cwd: Option<PathBuf>,
     /// Extra cwd for skill resolution when the chain dir differs.
     pub skill_primary_cwd: Option<PathBuf>,
+    /// V110-04 R110-S17 (#3324/#3335, v0.90.0): the launch label — a short
+    /// name for this run that names the child session, its status/Fleet row
+    /// and the `description` of the lifecycle/async-started events. Direct
+    /// launches and `args.tasks[]` items may carry it; chain steps may not
+    /// (upstream `runs.run` is the only script-side carrier, and the
+    /// structured chain has no label field).
+    pub label: Option<String>,
+}
+
+/// `launchLabel` (subagent-executor.ts:3640-3643 @ f8248a7d): a trimmed
+/// non-empty string is the label; a non-string is ignored. Bounds follow the
+/// schema (`schemas.ts:301`: 1..=80 chars) — callers that validate report
+/// [`label_bounds_error`] for an out-of-range string.
+pub fn launch_label(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
+/// The schema bound error for a label longer than 80 chars (`schemas.ts:301`
+/// `maxLength: 80`); an absent label is fine (an all-blank string already
+/// trims to `None` in [`launch_label`], as upstream `launchLabel` does).
+pub fn label_bounds_error(label: Option<&str>) -> Result<(), String> {
+    if label.is_some_and(|label| label.chars().count() > 80) {
+        return Err("label must be a string of 1 to 80 characters.".to_string());
+    }
+    Ok(())
+}
+
+/// `agentRunDescription` (agents.ts:373-375 @ f8248a7d, #3336): what a run is
+/// called in lifecycle events — its launch label, else the agent's trimmed
+/// description, else the agent name.
+pub fn agent_run_description(
+    agent_name: &str,
+    agent: Option<&discover::AgentConfig>,
+    label: Option<&str>,
+) -> String {
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+        return label.to_string();
+    }
+    agent
+        .map(|agent| agent.description.trim())
+        .filter(|description| !description.is_empty())
+        .unwrap_or(agent_name)
+        .to_string()
 }
 
 impl ChildSpec {
@@ -155,6 +202,7 @@ impl ChildSpec {
             steer_inbox: None,
             skill_fallback_cwd: None,
             skill_primary_cwd: None,
+            label: launch_label(object.get("label")),
         }
     }
 }
@@ -266,6 +314,71 @@ pub struct RunCtx {
     /// clear it (`clone_ctx_for_async`) — their idle parent wakes through
     /// the fleet-loop ask delivery instead.
     pub detach_ctx: Option<crate::runner::foreground::IntercomDetachContext>,
+    /// V110-04 R110-S18: host event-bus channel of the foreground dispatch.
+    /// Each child announces `started` and its terminal phase on
+    /// `task:subagent:lifecycle`; async paths clear it (background children
+    /// announce through `subagent:async-started` instead).
+    pub lifecycle_calls: Option<crate::AsyncHostCalls>,
+}
+
+/// V110-04 R110-S18 (#3318, `emitForegroundLifecycle` subagent-executor.ts
+/// :1186-1194 @ f8248a7d): the foreground lifecycle phase of one child run,
+/// emitted on the host event bus (`EVENT_TASK_SUBAGENT_LIFECYCLE`,
+/// `task:subagent:lifecycle`). The payload carries the rpi-documented shape
+/// (`{type, phase, runId, agent, description}`, rpi-ext-host `types.rs`) plus
+/// the upstream field aliases host apps written against pi-subagents read
+/// (`id`, `status`, `mode: "foreground"`, `success` on terminal phases).
+/// `description` is the launch label, else the agent description, else the
+/// agent name — never the task prompt. Never fails the run: a missing
+/// channel or a failed emit is a no-op.
+pub(crate) fn emit_lifecycle(
+    calls: Option<&crate::AsyncHostCalls>,
+    phase: &str,
+    run_id: &str,
+    agent: &str,
+    description: &str,
+) {
+    let Some(calls) = calls else {
+        return;
+    };
+    let success = match phase {
+        "completed" | "failed" => Some(phase == "completed"),
+        _ => None,
+    };
+    let mut data = json!({
+        "type": rpi_ext_host::types::EVENT_TASK_SUBAGENT_LIFECYCLE,
+        "phase": phase,
+        "runId": run_id,
+        "agent": agent,
+        "description": description,
+        // Upstream aliases (types.ts:2521-2530 @ f8248a7d).
+        "id": run_id,
+        "status": phase,
+        "mode": "foreground",
+    });
+    if let Some(success) = success {
+        data["success"] = json!(success);
+    }
+    let _ = crate::host_call_static(
+        calls,
+        "events.emit",
+        json!({ "channel": rpi_ext_host::types::EVENT_TASK_SUBAGENT_LIFECYCLE, "data": data }),
+    );
+}
+
+/// The terminal lifecycle phase of a finished child (`foregroundLifecycleStatus`
+/// / `foregroundExecutionStatus`, subagent-executor.ts:1176-1182 @ f8248a7d):
+/// a user abort (stop/interrupt) is `aborted`; a clean exit is `completed`;
+/// timeouts, stream errors and non-zero exits are `failed`.
+fn lifecycle_phase(result: &ForegroundRunResult) -> &'static str {
+    if result.error.as_deref() == Some(foreground::ABORTED_BY_USER_ERROR) {
+        return "aborted";
+    }
+    if result.exit_code == 0 {
+        "completed"
+    } else {
+        "failed"
+    }
 }
 
 impl RunCtx {
@@ -387,6 +500,7 @@ impl RunCtx {
             resume_launcher,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         })
     }
 
@@ -402,12 +516,19 @@ impl RunCtx {
     }
 }
 
-/// `deriveChildSessionName` (#1615, child-session-name.ts @ 0fc0eebb):
-/// `agent: <task excerpt>` where the excerpt is `previewDisplayText(task,
-/// 60)`; the whole name caps at 80. `None` only when both inputs are empty.
-fn derive_child_session_name(agent: &str, task: &str) -> Option<String> {
+/// `deriveChildSessionName` (#1615, child-session-name.ts @ f8248a7d):
+/// `agent: <excerpt>` where the excerpt is `previewDisplayText(source, 60)`
+/// and the source is the launch label when present (V110-04 R110-S14/S17,
+/// #3315/#3335), else the task; the whole name caps at 80. `None` only when
+/// every input is empty.
+fn derive_child_session_name(agent: &str, task: &str, label: Option<&str>) -> Option<String> {
     let agent = agent.trim();
-    let excerpt_source = task.trim();
+    let trimmed_label = label.map(str::trim).unwrap_or_default();
+    let excerpt_source = if !trimmed_label.is_empty() {
+        trimmed_label
+    } else {
+        task.trim()
+    };
     let excerpt = if excerpt_source.is_empty() {
         String::new()
     } else {
@@ -694,6 +815,18 @@ pub fn preflight_self_extension(
     None
 }
 
+/// R110-S07 (#3275): remove an earlier report at the declared output path
+/// once the child has started. `Ok`/`NotFound` → no warning; any other
+/// failure yields the upstream `Output file error: <path>\n<error>` text.
+fn remove_earlier_output_file(output_path: Option<&Path>) -> Option<String> {
+    let path = output_path?;
+    match std::fs::remove_file(path) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!("Output file error: {}\n{error}", path.display())),
+    }
+}
+
 /// `<dir>/<name>.<suffix><ext>` next to `output_path`, with `.md` when it has
 /// no extension (`suffixedOutputPath`, subagent-executor.ts:3737-3740).
 /// Effective output path for a child: call-level `output` wins; a resumed
@@ -970,8 +1103,9 @@ pub async fn run_child_async(
     // #1615 `deriveChildSessionName` (child-session-name.ts): display-only
     // `agent: task excerpt` (excerpt ≤60 chars, total cap 80) threaded into
     // the child env (the child's plugin init calls `setSessionName`) and the
-    // result/status payloads.
-    let session_name = derive_child_session_name(&agent.name, &spec.task);
+    // result/status payloads. V110-04 R110-S14/S17: a launch label is
+    // preferred over the task excerpt (`worker: Label`).
+    let session_name = derive_child_session_name(&agent.name, &spec.task, spec.label.as_deref());
 
     // Skills: explicit step/child list > agent frontmatter; missing names
     // fail the run like upstream (`Skills not found: …`, execution.ts:1470).
@@ -1248,7 +1382,39 @@ pub async fn run_child_async(
     // launch resolves exactly one model (`input.model`, set from the single
     // candidate above); a provider failure fails the child and retrying
     // another model requires a later explicit launch.
+    // V110-04 R110-S18: the foreground child announces its start; the
+    // terminal phase follows the run below.
+    let lifecycle_description =
+        agent_run_description(&agent.name, Some(agent), spec.label.as_deref());
+    emit_lifecycle(
+        ctx.lifecycle_calls.as_ref(),
+        "started",
+        &ctx.run_id,
+        &agent.name,
+        &lifecycle_description,
+    );
     let mut result = foreground::run_foreground(&input).await;
+    emit_lifecycle(
+        ctx.lifecycle_calls.as_ref(),
+        lifecycle_phase(&result),
+        &ctx.run_id,
+        &agent.name,
+        &lifecycle_description,
+    );
+
+    // R110-S07 (#3275, `removeEarlierWorkflowOutput` subagent-executor.ts
+    // :3924-3932 @ f8248a7d): the declared output file belongs to this run
+    // alone — an earlier report at the path is removed once the child has
+    // started (never by a run refused before its spawn), and the file is
+    // written only when the run completes (below). A removal failure is
+    // reported like upstream as a warning on an otherwise successful run.
+    let output_removal_warning = remove_earlier_output_file(output_path.as_deref());
+    if result.exit_code == 0
+        && let Some(warning) = output_removal_warning
+        && result.error.is_none()
+    {
+        result.error = Some(warning);
+    }
 
     // #2302: terminal tool-budget classification — the exact blocked message
     // (this budget's hard value + tool attribution) attaches the
@@ -1515,6 +1681,7 @@ mod te18_fork_tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         }
     }
 
@@ -1762,6 +1929,50 @@ mod te18_gate_budget_tests {
     use super::*;
     use crate::agents::discover::AgentSource;
 
+    /// A minimal `AgentConfig` for the launch-name/description tests.
+    fn test_agent_config(name: &str) -> AgentConfig {
+        AgentConfig {
+            name: name.to_string(),
+            local_name: name.to_string(),
+            package_name: None,
+            description: "d".to_string(),
+            aliases: None,
+            tools: None,
+            exclude_tools: Vec::new(),
+            mcp_direct_tools: Vec::new(),
+            mutation_tools: Vec::new(),
+            model: None,
+            allowed_agents: None,
+            thinking: crate::agents::discover::ThinkingSpec::Unset,
+            system_prompt_mode: "replace",
+            inherit_project_context: true,
+            inherit_global_context: false,
+            inherit_skills: false,
+            launcher: None,
+            default_context: None,
+            default_async: None,
+            default_timeout_ms: None,
+            system_prompt: String::new(),
+            source: AgentSource::User,
+            file_path: PathBuf::from("/tmp/agent.md"),
+            skills: Vec::new(),
+            extensions: None,
+            subagent_only_extensions: None,
+            output: None,
+            output_mode: None,
+            advertise: None,
+            allow_nested_subagents: None,
+            model_provider: None,
+            default_reads: Vec::new(),
+            default_progress: false,
+            max_subagent_depth: None,
+            disabled: None,
+            acceptance_role: None,
+            memory: None,
+            frontmatter_fields: Default::default(),
+        }
+    }
+
     /// TE18 independent tracking item 1 (v0.1.4 M7): the fanout
     /// self-extension misconfiguration must be rejected at dispatch time —
     /// before the session spawn budget is reserved. With the resolved path
@@ -1913,46 +2124,12 @@ mod te18_gate_budget_tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         };
         let agent = AgentConfig {
-            name: "gater".to_string(),
-            local_name: "gater".to_string(),
-            package_name: None,
-            description: "d".to_string(),
-            aliases: None,
             tools: Some(vec!["web_search".to_string()]),
-            exclude_tools: Vec::new(),
-            mcp_direct_tools: Vec::new(),
-            mutation_tools: Vec::new(),
-            model: None,
-            allowed_agents: None,
-            thinking: crate::agents::discover::ThinkingSpec::Unset,
-            system_prompt_mode: "replace",
-            inherit_project_context: true,
-            inherit_global_context: false,
-            inherit_skills: false,
-            launcher: None,
-            default_context: None,
-            default_async: None,
-            default_timeout_ms: None,
-            system_prompt: String::new(),
-            source: AgentSource::User,
             file_path: PathBuf::from("/tmp/gater.md"),
-            skills: Vec::new(),
-            extensions: None,
-            subagent_only_extensions: None,
-            output: None,
-            output_mode: None,
-            advertise: None,
-            allow_nested_subagents: None,
-            model_provider: None,
-            default_reads: Vec::new(),
-            default_progress: false,
-            max_subagent_depth: None,
-            disabled: None,
-            acceptance_role: None,
-            memory: None,
-            frontmatter_fields: Default::default(),
+            ..test_agent_config("gater")
         };
         let spec = ChildSpec {
             task: "needs web_search".to_string(),
@@ -1982,27 +2159,131 @@ mod te18_gate_budget_tests {
     /// 80-char total); label preferred, empty inputs → None.
     #[test]
     fn child_session_name_shape() {
+        // Upstream child-session-name.test.ts "combines agent and task excerpt".
         assert_eq!(
-            derive_child_session_name("scout", "do the thing").as_deref(),
+            derive_child_session_name("scout", "do the thing", None).as_deref(),
             Some("scout: do the thing")
         );
         assert_eq!(
-            derive_child_session_name("scout", "").as_deref(),
+            derive_child_session_name("scout", "", None).as_deref(),
             Some("scout")
         );
         assert_eq!(
-            derive_child_session_name("", "task only").as_deref(),
+            derive_child_session_name("", "task only", None).as_deref(),
             Some("task only")
         );
-        assert_eq!(derive_child_session_name("", ""), None);
+        assert_eq!(derive_child_session_name("", "", None), None);
         // Long task: excerpt capped at 60 chars.
         let long_task = "t".repeat(200);
-        let name = derive_child_session_name("scout", &long_task).unwrap();
+        let name = derive_child_session_name("scout", &long_task, None).unwrap();
         assert!(name.chars().count() <= 80, "{}", name.chars().count());
         assert!(name.starts_with("scout: "), "{name}");
         // Total cap: a very long agent name alone still caps at 80.
-        let name = derive_child_session_name(&"a".repeat(120), "").unwrap();
+        let name = derive_child_session_name(&"a".repeat(120), "", None).unwrap();
         assert!(name.chars().count() <= 80, "{}", name.chars().count());
+    }
+
+    /// V110-04 R110-S14/S17 (#3315/#3335): upstream child-session-name.test.ts
+    /// "prefers a workflow label over the task" — the label is trimmed and
+    /// wins over the task excerpt; `agentRunDescription` names the run by
+    /// the label, else the agent description, else the agent name.
+    #[test]
+    fn child_session_name_and_run_description_prefer_the_label() {
+        assert_eq!(
+            derive_child_session_name("scout", "ignored task text", Some("find-callers"))
+                .as_deref(),
+            Some("scout: find-callers")
+        );
+        assert_eq!(
+            derive_child_session_name(
+                "echo",
+                "Run the sanitizer suite",
+                Some(" Validate sanitizer tests ")
+            )
+            .as_deref(),
+            Some("echo: Validate sanitizer tests")
+        );
+        // A blank label falls back to the task excerpt.
+        assert_eq!(
+            derive_child_session_name("echo", "Run the suite", Some("  ")).as_deref(),
+            Some("echo: Run the suite")
+        );
+        // `launchLabel`: trimmed non-empty string, non-string ignored.
+        assert_eq!(
+            launch_label(Some(&serde_json::json!("  Label "))).as_deref(),
+            Some("Label")
+        );
+        assert_eq!(launch_label(Some(&serde_json::json!("   "))), None);
+        assert_eq!(launch_label(Some(&serde_json::json!(5))), None);
+        assert_eq!(launch_label(Some(&serde_json::Value::Null)), None);
+        assert_eq!(launch_label(None), None);
+        // Bounds mirror the schema (≤80 chars; absent is fine).
+        assert!(label_bounds_error(None).is_ok());
+        assert!(label_bounds_error(Some("x")).is_ok());
+        assert!(label_bounds_error(Some(&"x".repeat(80))).is_ok());
+        assert_eq!(
+            label_bounds_error(Some(&"x".repeat(81))),
+            Err("label must be a string of 1 to 80 characters.".to_string())
+        );
+        // `agentRunDescription`.
+        let agent = discover::AgentConfig {
+            description: "  Test agent  ".to_string(),
+            ..test_agent_config("echo")
+        };
+        assert_eq!(
+            agent_run_description("echo", Some(&agent), Some("Keep the fix going")),
+            "Keep the fix going"
+        );
+        assert_eq!(
+            agent_run_description("echo", Some(&agent), None),
+            "Test agent"
+        );
+        let bare = discover::AgentConfig {
+            description: "   ".to_string(),
+            ..test_agent_config("echo")
+        };
+        assert_eq!(agent_run_description("echo", Some(&bare), None), "echo");
+        assert_eq!(agent_run_description("echo", None, None), "echo");
+        // The spec reads the top-level label; a non-string is ignored.
+        let spec = ChildSpec::from_params(
+            serde_json::json!({ "agent": "echo", "task": "t", "label": " Fix login redirect " })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(spec.label.as_deref(), Some("Fix login redirect"));
+        let spec = ChildSpec::from_params(
+            serde_json::json!({ "agent": "echo", "task": "t", "label": 7 })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(spec.label, None);
+    }
+
+    /// V110-04 R110-S07 (#3275): an earlier report at the declared output
+    /// path is removed once the child has started; the file is written only
+    /// when the run completes, so a failed run leaves no file behind.
+    #[test]
+    fn remove_earlier_output_file_reports_only_real_failures() {
+        let dir = std::env::temp_dir().join(format!("rpi-sub-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(remove_earlier_output_file(None), None);
+        let missing = dir.join("missing.md");
+        assert_eq!(remove_earlier_output_file(Some(&missing)), None);
+        let present = dir.join("report.md");
+        std::fs::write(&present, "earlier report").unwrap();
+        assert_eq!(remove_earlier_output_file(Some(&present)), None);
+        assert!(!present.exists());
+        // A directory at the path cannot be removed as a file: the upstream
+        // `Output file error` text is returned.
+        let directory = dir.join("dir.md");
+        std::fs::create_dir_all(&directory).unwrap();
+        let warning = remove_earlier_output_file(Some(&directory)).unwrap();
+        assert!(
+            warning.starts_with(&format!("Output file error: {}\n", directory.display())),
+            "{warning}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1305: call-level outputMode parse (inline|file-only; anything else
@@ -2122,6 +2403,7 @@ mod workflow_approval_tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
         }
     }
 

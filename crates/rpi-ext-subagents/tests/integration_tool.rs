@@ -4,7 +4,7 @@
 //! `integration_wiring` pattern).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use abi_stable::std_types::RVec;
 use rpi_ext_host::native::{PluginCookie, RpiHostCalls};
@@ -15,6 +15,8 @@ struct FakeHost {
     cwd: PathBuf,
     model: Value,
     tools: Vec<String>,
+    /// `events.emit` payloads (`{channel, data}`) in emission order.
+    events: Mutex<Vec<Value>>,
 }
 
 // Safety: the trampoline only dereferences the cookie as `&FakeHost`.
@@ -24,6 +26,15 @@ extern "C" fn fake_host_call(host_ptr: PluginCookie, request: RVec<u8>) -> RVec<
     let method = parsed.get("call").and_then(Value::as_str).unwrap_or("");
     let response = match method {
         "registerTool" | "registerCommand" | "registerMessageRenderer" | "on" | "registerFlag" => {
+            json!({ "ok": true })
+        }
+        "events.emit" => {
+            if let Some(args) = parsed.get("args") {
+                host.events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(args.clone());
+            }
             json!({ "ok": true })
         }
         "ctx.cwd" => json!({ "ok": host.cwd.to_string_lossy() }),
@@ -95,8 +106,18 @@ fn tool_surface_integration() {
             "ls".into(),
             "subagent".into(),
         ],
+        events: Mutex::new(Vec::new()),
     });
-    install(host);
+    install(host.clone());
+    let emitted = |channel: &str| -> Vec<Value> {
+        host.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|args| args.get("channel").and_then(Value::as_str) == Some(channel))
+            .filter_map(|args| args.get("data").cloned())
+            .collect()
+    };
 
     // TE15 (R7.1.3.1 / A-R4): a fatal user definition is isolated and
     // surfaced by list/doctor instead of hiding the rest of the catalog.
@@ -164,6 +185,46 @@ fn tool_surface_integration() {
             .contains("ADR-0016")
     );
 
+    // V110-04 R110-S24 (#3320, structured equivalent): `options.script` is
+    // refused instead of silently ignored; next to a named workflow the
+    // upstream conflict message is kept verbatim; `workflow: true` names the
+    // structured alternative (no JavaScript engine, ADR-0016).
+    let result = execute(
+        json!({ "workflow": "parallel", "args": { "tasks": [{ "agent": "scout", "task": "x" }] }, "options": { "script": "return 1;" } }),
+    );
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text,
+        "subagent: options.script replaces workflow; pass only one of them."
+    );
+    for params in [
+        json!({ "agent": "scout", "task": "x", "options": { "script": "return 1;" } }),
+        json!({ "workflow": true, "async": true, "options": { "script": "return 1;" } }),
+    ] {
+        let result = execute(params);
+        assert_eq!(result["isError"], Value::Bool(true), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("options.script is not supported in rpi (see ADR-0016)")
+                && text.contains("workflow: \"parallel\""),
+            "{text}"
+        );
+    }
+    let result = execute(json!({ "workflow": true, "async": true }));
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("workflow: true runs the inline ```js workflow block")
+            && text.contains("workflow: \"parallel\" with args.tasks"),
+        "{text}"
+    );
+
+    // V110-04 R110-S02 (#3285): exact "null" / workflow "false" placeholders
+    // are omitted fields, so a management call still resolves.
+    let result = execute(
+        json!({ "action": "list", "id": "null", "workflow": "false", "options": { "search": "null" } }),
+    );
+    assert_eq!(result["isError"], Value::Bool(false), "{result}");
+
     // async:true starts a background run (FR-P1-04): immediate receipt,
     // not an error; the run itself fails fast on the missing binary but the
     // receipt already returned.
@@ -193,6 +254,89 @@ fn tool_surface_integration() {
     // details carry the run identity even for spawn failures.
     assert_eq!(result["details"]["mode"], "single");
     assert_eq!(result["details"]["timeoutMs"], json!(2000));
+
+    // V110-04 R110-S18 (#3318): the foreground child reported its lifecycle
+    // on the host event bus — `started`, then the terminal phase for the same
+    // run id — with the rpi payload shape plus the upstream field aliases,
+    // and never the task prompt (upstream single-execution.part-1.test.ts
+    // "emits task:subagent:lifecycle for a foreground run that completes and
+    // for one that fails").
+    let run_id = result["details"]["runId"].as_str().unwrap().to_string();
+    let lifecycle = emitted("task:subagent:lifecycle");
+    assert_eq!(lifecycle.len(), 2, "{lifecycle:?}");
+    assert_eq!(lifecycle[0]["type"], "task:subagent:lifecycle");
+    assert_eq!(lifecycle[0]["phase"], "started");
+    assert_eq!(lifecycle[0]["status"], "started");
+    assert_eq!(lifecycle[0]["mode"], "foreground");
+    assert_eq!(lifecycle[0]["runId"], run_id.as_str());
+    assert_eq!(lifecycle[0]["id"], run_id.as_str());
+    assert_eq!(lifecycle[0]["agent"], "scout");
+    assert!(lifecycle[0].get("success").is_none(), "{lifecycle:?}");
+    assert_eq!(lifecycle[1]["phase"], "failed");
+    assert_eq!(lifecycle[1]["status"], "failed");
+    assert_eq!(lifecycle[1]["runId"], run_id.as_str());
+    assert_eq!(lifecycle[1]["success"], Value::Bool(false));
+    for event in &lifecycle {
+        let serialized = event.to_string();
+        assert!(!serialized.contains("look around"), "{serialized}");
+        assert!(!serialized.contains("Secret"), "{serialized}");
+    }
+    // V110-04 R110-S17 (#3324/#3335): a launch label is the description and
+    // names the child session (`agent: label`).
+    let result = execute(
+        json!({ "agent": "scout", "task": "look around again", "label": "Fix login redirect" }),
+    );
+    assert_eq!(result["isError"], Value::Bool(true));
+    let run_id = result["details"]["runId"].as_str().unwrap().to_string();
+    let lifecycle = emitted("task:subagent:lifecycle");
+    let phases: Vec<&str> = lifecycle
+        .iter()
+        .filter(|event| event["runId"] == run_id.as_str())
+        .map(|event| event["phase"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(phases, ["started", "failed"]);
+    for event in lifecycle
+        .iter()
+        .filter(|event| event["runId"] == run_id.as_str())
+    {
+        assert_eq!(event["description"], "Fix login redirect", "{event}");
+        assert!(!event.to_string().contains("look around again"), "{event}");
+    }
+    // V110-04 R110-S17: a labeled async launch announces itself on
+    // `subagent:async-started` with the label as `description` (upstream
+    // "names a labeled direct async launch in its async-started event").
+    let result = execute(
+        json!({ "agent": "scout", "task": "async look", "label": "Check parser", "async": true }),
+    );
+    assert_eq!(result["isError"], Value::Bool(false), "{result}");
+    let async_id = result["details"]["runId"].as_str().unwrap().to_string();
+    let mut started = Vec::new();
+    for _ in 0..100 {
+        started = emitted("subagent:async-started")
+            .into_iter()
+            .filter(|event| event["id"] == async_id.as_str())
+            .collect();
+        if !started.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(started[0]["runId"], async_id.as_str());
+    assert_eq!(started[0]["mode"], "single");
+    assert_eq!(started[0]["agent"], "scout");
+    assert_eq!(started[0]["description"], "Check parser");
+    assert!(started[0].get("workflowKey").is_none(), "{started:?}");
+    assert!(
+        !started[0].to_string().contains("async look"),
+        "{started:?}"
+    );
+    // The status step carries the label (`formatStepLine` renders it as
+    // `label (agent)` — pinned by the background/fleet unit tests).
+    let status_file = result["details"]["statusFile"].as_str().unwrap();
+    let status: Value =
+        serde_json::from_str(&std::fs::read_to_string(status_file).unwrap()).unwrap();
+    assert_eq!(status["steps"][0]["label"], "Check parser");
 
     // Round-2 review B1/B2: every task/step agent resolves before any
     // dispatch-side side effect, in both the foreground and the async

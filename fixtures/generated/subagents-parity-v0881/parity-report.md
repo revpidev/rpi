@@ -86,17 +86,20 @@
 
 - single-basic: MATCH
 - run-id-with-handoff: MATCH
+- handoff-with-kept-branches: ATTRIBUTED [upstream-semantics] R110-S06 → V110-04 fields: text
 - run-id-alone: MATCH
 - task-info-with-run-id: MATCH
 - parse-legacy-no-run-id: MATCH
 - parse-roundtrip-run-id: MATCH
+- parse-kept-branch-lines: ATTRIBUTED [upstream-semantics] R110-S06 → V110-04 fields: keptBranches
 - parse-non-notify-text: MATCH
 
 ## Attribution summary
 
 ### upstream-semantics
 
-- (none)
+- notify/handoff-with-kept-branches (R110-S06 → V110-04)
+- notify/parse-kept-branch-lines (R110-S06 → V110-04)
 
 ### rpi-deviation
 

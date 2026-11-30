@@ -27,6 +27,7 @@ mod compaction_wake;
 mod config;
 mod description;
 mod diagnostic;
+mod disabled_features;
 mod error;
 /// TE11 FR-C fleet strip (`pub` for the e2e linger test seam).
 pub mod fleet;
@@ -895,6 +896,8 @@ fn install(calls: RpiHostCalls, cookie: PluginCookie) -> Value {
         PluginMode::Parent => {
             let config = config::load_config();
             config::remember_wait_tool_name(&config.wait_tool_name());
+            // R110-S20: the registered schema drops disabled feature groups.
+            let parameters = tool::tool_parameters_schema_with(&config.disabled_feature_surface());
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             // #2803/#2805: description discovery must not read project
             // settings/agents/custom text when trust is declined. Old hosts
@@ -938,7 +941,7 @@ fn install(calls: RpiHostCalls, cookie: PluginCookie) -> Value {
                     "label": "Subagent",
                     "description": description,
                     "promptSnippet": "Delegate focused subtasks to child agent sessions (scout/researcher/worker/reviewer/oracle/delegate) or manage them via action.",
-                    "parameters": tool::tool_parameters_schema(),
+                    "parameters": parameters,
                     // TE11 FR-A/FR-B render hooks (see the ChildFanout
                     // registration note).
                     "renderCall": true,
@@ -2346,6 +2349,8 @@ pub mod parity {
         pub run_id: Option<String>,
         pub output_path: Option<String>,
         pub handoff_path: Option<String>,
+        /// R110-S06 (#3274): `{branch, tip}` pairs of the kept-branch lines.
+        pub kept_branches: Vec<(String, String)>,
         pub session_label: Option<String>,
         pub session_value: Option<String>,
     }
@@ -2374,6 +2379,7 @@ pub mod parity {
             run_id: details.run_id.clone(),
             output_path: details.output_path.clone(),
             handoff_path: details.handoff_path.clone(),
+            kept_branches: details.kept_branches.clone(),
             session_label: details.session_label.clone(),
             session_value: details.session_value.clone(),
         };
@@ -2382,8 +2388,8 @@ pub mod parity {
 
     /// Parse one notice text; the returned projection mirrors the upstream
     /// leg (`agent/status/source?/taskInfo?/resultPreview/handoffPath?/
-    /// runId?/sessionLabel?/sessionValue?`, `None`-valued fields stripped by
-    /// the harness comparison).
+    /// keptBranches?/runId?/sessionLabel?/sessionValue?`, `None`-valued fields
+    /// stripped by the harness comparison).
     pub fn parse_subagent_notify_public(content: &str) -> Option<NotifyDetailsPublic> {
         let parsed = crate::messages::parse_subagent_notify_content(content)?;
         Some(NotifyDetailsPublic {
@@ -2396,6 +2402,7 @@ pub mod parity {
             run_id: parsed.run_id,
             output_path: parsed.output_path,
             handoff_path: parsed.handoff_path,
+            kept_branches: parsed.kept_branches,
             session_label: parsed.session_label,
             session_value: parsed.session_value,
         })

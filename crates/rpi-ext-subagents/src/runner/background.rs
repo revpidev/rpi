@@ -907,7 +907,24 @@ fn pending_step(
     key: Option<&str>,
     cwd: Option<&std::path::Path>,
 ) -> Value {
+    pending_step_with_label(agent, model, thinking, key, cwd, None)
+}
+
+/// [`pending_step`] with the launch label (V110-04 R110-S17: a labeled run's
+/// status step carries `label`, which the status/Fleet rows render as
+/// `label (agent)` until the child's `sessionName` lands).
+fn pending_step_with_label(
+    agent: &str,
+    model: Option<&str>,
+    thinking: Option<&str>,
+    key: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    label: Option<&str>,
+) -> Value {
     let mut step = json!({ "agent": agent, "status": "pending" });
+    if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+        step["label"] = json!(label);
+    }
     if let Some(key) = key {
         step["key"] = json!(key);
     }
@@ -961,23 +978,25 @@ pub fn start_run(run_id: &str, session_id: Option<&str>, body: &AsyncBody) -> Ar
         let mut current = status.write().unwrap_or_else(|e| e.into_inner());
         let step_agents: Vec<Value> = match body {
             AsyncBody::Single { spec, .. } => {
-                vec![pending_step(
+                vec![pending_step_with_label(
                     &spec.agent_name,
                     spec.model.as_deref(),
                     spec.thinking.as_deref(),
                     None,
                     spec.cwd.as_deref(),
+                    spec.label.as_deref(),
                 )]
             }
             AsyncBody::Tasks { entries, .. } => entries
                 .iter()
                 .map(|entry| {
-                    pending_step(
+                    pending_step_with_label(
                         &entry.spec.agent_name,
                         entry.spec.model.as_deref(),
                         entry.spec.thinking.as_deref(),
                         Some(&entry.key),
                         entry.spec.cwd.as_deref(),
+                        entry.spec.label.as_deref(),
                     )
                 })
                 .collect(),
@@ -1293,6 +1312,20 @@ pub async fn drive_run(
             // view:"transcript"` can read a running child on demand.
             set_step_transcript_path(&handle, &ctx, &spec.agent_name, 0);
             mark_step(&handle, 0, "running");
+            emit_async_started(
+                notify.calls.as_ref(),
+                AsyncStartedChild {
+                    run_id: &handle.run_id,
+                    session_id: ctx.parent_session_id.as_deref(),
+                    step_index: 0,
+                    agent_name: &spec.agent_name,
+                    agents: &agents,
+                    label: spec.label.as_deref(),
+                    workflow_key: None,
+                    cwd: spec.cwd.as_deref().unwrap_or(&ctx.base_cwd),
+                    run_dir: &handle.run_dir,
+                },
+            );
             match crate::p1::launch_child::run_child_async(&spec, &agent, &ctx).await {
                 Ok(outcome) => {
                     record_step_result(&handle, 0, &outcome.result);
@@ -1366,6 +1399,27 @@ pub async fn drive_run(
                     })
                 })
                 .collect();
+            // R110-S17/S18: each task child announces itself on the bus with
+            // its key as `workflowKey` and its label as `description`.
+            let started_calls = notify.calls;
+            let started_handle = handle.clone();
+            let started_session = ctx.parent_session_id.clone();
+            let started_agents = agents.clone();
+            let started_base_cwd = ctx.base_cwd.clone();
+            let started_entries: Vec<(String, Option<String>, Option<PathBuf>)> = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.key.clone(),
+                        entry.spec.label.clone(),
+                        entry.spec.cwd.clone(),
+                    )
+                })
+                .collect();
+            let started_entries_agent_names: Vec<String> = entries
+                .iter()
+                .map(|entry| entry.spec.agent_name.clone())
+                .collect();
             let on_step: crate::p1::parallel::ParallelStepSink =
                 std::sync::Arc::new(move |index, event| {
                     match event {
@@ -1375,6 +1429,24 @@ pub async fn drive_run(
                                 set_step_field(&event_handle, index, |step| {
                                     step["transcriptPath"] = json!(path.to_string_lossy());
                                 });
+                            }
+                            if let Some((key, label, cwd)) = started_entries.get(index) {
+                                let agent_name = &started_entries_agent_names[index];
+                                let cwd = cwd.as_deref().unwrap_or(started_base_cwd.as_path());
+                                emit_async_started(
+                                    started_calls.as_ref(),
+                                    AsyncStartedChild {
+                                        run_id: &started_handle.run_id,
+                                        session_id: started_session.as_deref(),
+                                        step_index: index,
+                                        agent_name,
+                                        agents: &started_agents,
+                                        label: label.as_deref(),
+                                        workflow_key: Some(key),
+                                        cwd,
+                                        run_dir: &started_handle.run_dir,
+                                    },
+                                );
                             }
                         }
                         crate::p1::parallel::ParallelStepEvent::Finished {
@@ -1462,10 +1534,37 @@ pub async fn drive_run(
             // stale live fields and the run-level activity, so a long chain
             // never shows later steps as pending once they start.
             let step_handle = handle.clone();
+            // R110-S18: chain steps announce themselves too (no label; the
+            // structured chain has no label field).
+            let started_calls = notify.calls;
+            let started_handle = handle.clone();
+            let started_session = ctx.parent_session_id.clone();
+            let started_agents = agents.clone();
+            let started_base_cwd = ctx.base_cwd.clone();
+            let started_steps: Vec<(String, Option<PathBuf>)> = steps
+                .iter()
+                .map(|step| (step.agent_name.clone(), step.cwd.clone()))
+                .collect();
             let on_step: crate::p1::chain::ChainStepSink =
                 std::sync::Arc::new(move |event| match event {
                     crate::p1::chain::ChainStepEvent::Started { index } => {
                         begin_step(&step_handle, index);
+                        if let Some((agent_name, cwd)) = started_steps.get(index) {
+                            emit_async_started(
+                                started_calls.as_ref(),
+                                AsyncStartedChild {
+                                    run_id: &started_handle.run_id,
+                                    session_id: started_session.as_deref(),
+                                    step_index: index,
+                                    agent_name,
+                                    agents: &started_agents,
+                                    label: None,
+                                    workflow_key: None,
+                                    cwd: cwd.as_deref().unwrap_or(started_base_cwd.as_path()),
+                                    run_dir: &started_handle.run_dir,
+                                },
+                            );
+                        }
                     }
                     crate::p1::chain::ChainStepEvent::Finished { outcome } => {
                         // Per-step terminal projection (upstream writes each
@@ -1612,6 +1711,71 @@ fn mark_step(handle: &Arc<AsyncRunHandle>, index: usize, state: &str) {
             step["status"] = json!(state);
         }
     });
+}
+
+/// One launching background child, as [`emit_async_started`] reports it.
+pub(crate) struct AsyncStartedChild<'a> {
+    pub run_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub step_index: usize,
+    pub agent_name: &'a str,
+    pub agents: &'a [crate::agents::discover::AgentConfig],
+    pub label: Option<&'a str>,
+    pub workflow_key: Option<&'a str>,
+    pub cwd: &'a Path,
+    pub run_dir: &'a Path,
+}
+
+/// V110-04 R110-S17/S18 (#3324/#3335, #3318): `subagent:async-started`
+/// (`SUBAGENT_ASYNC_STARTED_EVENT`, types.ts:2503 @ f8248a7d) emitted on the
+/// extension event bus when a background child launches, so hosts that list
+/// running children can tell several runs of the same agent apart. The rpi
+/// payload is the upstream subset rpi can fill at launch: `id`/`runId`, the
+/// owning `sessionId`, `mode: "single"` per child, the step `index`, the
+/// agent name, the run `description` (the launch label, else the agent
+/// description, else the agent name — `agentRunDescription`), the child
+/// `cwd`, the `asyncDir` and the task `workflowKey` for `tasks` children.
+/// Never the task prompt. Observation-only: a missing channel is a no-op.
+pub(crate) fn emit_async_started(
+    calls: Option<&crate::AsyncHostCalls>,
+    child: AsyncStartedChild<'_>,
+) {
+    let Some(calls) = calls else {
+        return;
+    };
+    let AsyncStartedChild {
+        run_id,
+        session_id,
+        step_index,
+        agent_name,
+        agents,
+        label,
+        workflow_key,
+        cwd,
+        run_dir,
+    } = child;
+    let agent = crate::agents::discover::resolve_agent_name(agents, agent_name)
+        .ok()
+        .flatten();
+    let mut data = json!({
+        "id": run_id,
+        "runId": run_id,
+        "sessionId": session_id,
+        "mode": "single",
+        "index": step_index,
+        "agent": agent_name,
+        "description": crate::p1::launch_child::agent_run_description(agent_name, agent, label),
+        "cwd": cwd.to_string_lossy(),
+        "asyncDir": run_dir.to_string_lossy(),
+    });
+    if let Some(key) = workflow_key {
+        data["workflowKey"] = json!(key);
+    }
+    let _ = crate::host_call_static(
+        calls,
+        "events.emit",
+        json!({ "channel": "subagent:async-started", "data": data }),
+    );
 }
 
 /// Mark a chain step failed when its child never produced an outcome
@@ -2102,6 +2266,19 @@ fn completion_details(notice: &CompletionNotice<'_>) -> crate::messages::Subagen
         run_id: Some(notice.run_id.to_string()),
         output_path,
         handoff_path: notice.handoff_path.map(|p| p.to_string_lossy().to_string()),
+        // R110-S06: the kept-branch lines ride the completion notice; they
+        // are read back from the written handoff manifest.
+        kept_branches: notice
+            .handoff_path
+            .and_then(crate::p1::worktree::read_handoff_reference)
+            .map(|reference| {
+                reference
+                    .kept_branches
+                    .into_iter()
+                    .map(|kept| (kept.branch, kept.tip))
+                    .collect()
+            })
+            .unwrap_or_default(),
         session_label: session_file.as_deref().map(|_| "Session file".to_string()),
         session_value: session_file,
     }
@@ -3723,12 +3900,25 @@ pub fn format_async_run_list(runs: &[Value]) -> String {
             steps.len(),
         ));
         for (index, step) in steps.iter().enumerate() {
+            // R110-S14/S17 (`formatStepLine`, async-status.ts:684 @ f8248a7d):
+            // the child's session name, else `label (agent)` for a labeled
+            // step, else the agent name.
+            let agent = step["agent"].as_str().unwrap_or_default();
+            let display = step["sessionName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    step["label"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty())
+                        .map(|label| format!("{label} ({agent})"))
+                })
+                .unwrap_or_else(|| agent.to_string());
             let mut parts = vec![
-                format!(
-                    "{}. {}",
-                    index + 1,
-                    step["agent"].as_str().unwrap_or_default()
-                ),
+                format!("{}. {}", index + 1, display),
                 step["status"].as_str().unwrap_or_default().to_string(),
             ];
             if let Some(model) = step["model"].as_str().filter(|model| !model.is_empty()) {
@@ -4932,6 +5122,47 @@ pub(crate) mod tests {
         assert_eq!(read_run_status(&format!("missing-{run_id}")).unwrap(), None);
     }
 
+    /// V110-04 R110-S14/S17 (`formatStepLine`, async-status.ts:684 @ f8248a7d):
+    /// a labeled step renders `label (agent)` until the child's `sessionName`
+    /// lands; an unlabeled step keeps the bare agent name.
+    #[test]
+    fn run_list_step_line_renders_the_label() {
+        let runs = vec![json!({
+            "runId": "run-1",
+            "state": "running",
+            "mode": "single",
+            "steps": [
+                {"agent": "echo", "status": "running", "label": "Validate sanitizer tests"},
+                {"agent": "echo", "status": "pending"},
+                {"agent": "echo", "status": "complete", "label": "Validate sanitizer tests",
+                 "sessionName": "echo: Validate sanitizer tests"}
+            ]
+        })];
+        let text = format_async_run_list(&runs);
+        assert!(
+            text.contains("1. Validate sanitizer tests (echo) | running"),
+            "{text}"
+        );
+        assert!(text.contains("\n  2. echo | pending"), "{text}");
+        assert!(
+            text.contains("3. echo: Validate sanitizer tests | complete"),
+            "{text}"
+        );
+        let step = pending_step_with_label(
+            "echo",
+            None,
+            None,
+            Some("task-1"),
+            None,
+            Some("  Map the tests  "),
+        );
+        assert_eq!(step["label"], json!("Map the tests"));
+        assert_eq!(
+            pending_step_with_label("echo", None, None, None, None, Some("   ")).get("label"),
+            None
+        );
+    }
+
     #[test]
     fn stale_reconciler_marks_dead_owner_runs() {
         let dir = async_runs_dir().join(format!("recon-{}", std::process::id()));
@@ -5882,6 +6113,7 @@ pub(crate) mod tests {
             spec: crate::p1::launch_child::ChildSpec {
                 agent_name: "scout".to_string(),
                 task: "t".to_string(),
+                label: None,
                 model: None,
                 thinking: None,
                 context: None,

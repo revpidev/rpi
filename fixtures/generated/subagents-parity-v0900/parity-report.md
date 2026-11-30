@@ -86,10 +86,12 @@
 
 - single-basic: MATCH
 - run-id-with-handoff: MATCH
+- handoff-with-kept-branches: MATCH
 - run-id-alone: MATCH
 - task-info-with-run-id: MATCH
 - parse-legacy-no-run-id: MATCH
 - parse-roundtrip-run-id: MATCH
+- parse-kept-branch-lines: MATCH
 - parse-non-notify-text: MATCH
 
 ## Attribution summary

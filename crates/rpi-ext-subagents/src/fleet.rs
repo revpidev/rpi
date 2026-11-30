@@ -249,10 +249,19 @@ fn fleet_row(run_id: &str, status: &Value, started_ms: u64, now_ms: u64) -> Flee
         .map(str::to_owned)
         .collect();
     let agents_count = steps.len().max(1);
-    let agent_label = match agents.len() {
-        0 => "subagent".to_string(),
-        1 => agents[0].clone(),
-        n => format!("{n} agents"),
+    // V110-04 R110-S14/S17 (`displayLabel`, fleet-status.ts:498 @ f8248a7d):
+    // a labeled single-child run reads `label (agent)`.
+    let agent_label = match agents.as_slice() {
+        [] => "subagent".to_string(),
+        [agent] => steps
+            .first()
+            .and_then(|step| step.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(|label| format!("{label} ({agent})"))
+            .unwrap_or_else(|| agent.clone()),
+        many => format!("{} agents", many.len()),
     };
     // The live child activity: the first running step's currentTool.
     let current_tool = steps.iter().find_map(|step| {
@@ -705,6 +714,34 @@ mod tests {
         let text = tree["children"][0]["props"]["text"].as_str().unwrap();
         assert!(text.contains("2 agents"), "{text}");
         assert!(text.contains("Async runs 1/4"), "{text}");
+    }
+
+    /// V110-04 R110-S14/S17 (`displayLabel`, fleet-status.ts:498 @ f8248a7d):
+    /// a labeled single-child run's strip row reads `label (agent)`.
+    #[test]
+    fn fleet_row_uses_the_label_for_a_single_child_run() {
+        let row = fleet_row(
+            "run-1",
+            &json!({
+                "mode": "single",
+                "state": "running",
+                "steps": [{"agent": "echo", "status": "running", "label": "Validate sanitizer tests"}]
+            }),
+            0,
+            0,
+        );
+        assert_eq!(row.agent_label, "Validate sanitizer tests (echo)");
+        let row = fleet_row(
+            "run-1",
+            &json!({
+                "mode": "single",
+                "state": "running",
+                "steps": [{"agent": "echo", "status": "running", "label": "   "}]
+            }),
+            0,
+            0,
+        );
+        assert_eq!(row.agent_label, "echo");
     }
 
     #[test]

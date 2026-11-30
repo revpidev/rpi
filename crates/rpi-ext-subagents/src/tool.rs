@@ -86,7 +86,9 @@ impl ToolOutcome {
 /// additionalProperties restriction — upstream TypeBox behavior). The
 /// management id surface (`id`/`runId`) follows pi-subagents v0.88.1
 /// `schemas.ts:164-169` (identical in v0.90.0); the `action` description
-/// wording is rpi-own (V110-03 FR-A, R5.1.1).
+/// wording is rpi-own (V110-03 FR-A, R5.1.1). V110-04 adds the v0.90.0
+/// additive surfaces `label` (`schemas.ts:301`) and `globalConcurrencyLimit`
+/// (`schemas.ts:227`) with the upstream wording (R110-S17/S19).
 pub fn tool_parameters_schema() -> Value {
     let mut schema = json!({
         "type": "object",
@@ -166,7 +168,7 @@ pub fn tool_parameters_schema() -> Value {
             "tasks": {
                 "type": "array",
                 "minItems": 1,
-                "description": "Parallel composition (ADR-0018): each item {key, agent, task, model?, thinking?, context?, cwd?, output?, worktree?, timeoutMs?, skill?} runs as one child; bounded by parallel.concurrency, failures are isolated, results aggregate in order."
+                "description": "Parallel composition (ADR-0018): each item {key, agent, task, label?, model?, thinking?, context?, cwd?, output?, worktree?, timeoutMs?, skill?} runs as one child; bounded by parallel.concurrency, failures are isolated, results aggregate in order."
             },
             "steps": {
                 "type": "array",
@@ -180,7 +182,7 @@ pub fn tool_parameters_schema() -> Value {
             },
             "args": {
                 "type": "object",
-                "description": "Named-workflow arguments. workflow \"parallel\" requires args.tasks: a non-empty array of {agent, task, cwd?, model?} items."
+                "description": "Named-workflow arguments. workflow \"parallel\" requires args.tasks: a non-empty array of {agent, task, cwd?, model?, label?} items."
             },
             "concurrency": {
                 "type": "integer",
@@ -289,6 +291,9 @@ pub fn tool_parameters_schema() -> Value {
         }
     }
     schema["properties"]["control"] = control_schema();
+    // V110-04 R110-S19 (#3320): upstream `Type.Optional(Type.Integer({ minimum: 1 }))`
+    // with no description (`schemas.ts:227` @ f8248a7d).
+    schema["properties"]["globalConcurrencyLimit"] = json!({ "type": "integer", "minimum": 1 });
     schema["properties"]["search"] = json!({
         "type": "string",
         "description": "With action list (#3225): case-insensitive filter over name, description and aliases; at most 30 rows."
@@ -297,7 +302,53 @@ pub fn tool_parameters_schema() -> Value {
         "type": "object",
         "description": "Action options; `search` filters action list."
     });
+    // V110-04 R110-S17 (#3324/#3335, v0.90.0): the launch label, appended
+    // after `options` like upstream `ModelTopLevelProperties` (`schemas.ts:301`
+    // @ f8248a7d) so the earlier fields keep their order.
+    schema["properties"]["label"] = json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80,
+        "description": "2-4 words on what it does; appears wherever the run is listed."
+    });
     schema
+}
+
+/// The schema registered for a given config (R110-S20, upstream
+/// `createSubagentParamsSchema(disabled)`): every parameter owned by a
+/// disabled feature group is dropped so the model never sees it; a request
+/// that still names one is rejected by [`disabled_feature_use_error`].
+pub fn tool_parameters_schema_with(
+    surface: &crate::disabled_features::DisabledFeatureSurface,
+) -> Value {
+    let mut schema = tool_parameters_schema();
+    if surface.is_empty() {
+        return schema;
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.retain(|key, _| !surface.params.contains_key(key));
+    }
+    schema
+}
+
+/// R110-S20 (#3323): why a request uses a feature its config disabled, or
+/// `None` when every requested field is enabled. Checks the top-level fields
+/// and the per-call `options` bag (upstream rejects the latter by its
+/// `options.<key>` path).
+pub fn disabled_feature_use_error(
+    config: &crate::config::ExtensionConfig,
+    object: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    let surface = config.disabled_feature_surface();
+    if surface.is_empty() {
+        return None;
+    }
+    surface.use_error(object).or_else(|| {
+        object
+            .get("options")
+            .and_then(Value::as_object)
+            .and_then(|options| crate::disabled_features::disabled_option_error(&surface, options))
+    })
 }
 
 /// `control` per-call override schema (kept out of the large `json!` macro to
@@ -357,9 +408,15 @@ fn foreground_control_sink(
 /// Resolve the upstream named `parallel` workflow into the native `tasks`
 /// input. Validation mirrors `resolveParallel` + `buildTasksScript`
 /// (`workflow-resources.ts:164-173`, `structured-workflow-scripts.ts:99-120`
-/// @ 3a63e0ad): only `args.tasks` is accepted, and each item is exactly
-/// `{agent, task, cwd?, model?}`. The translation does not touch the native
-/// `tasks`/`steps` parsers; it only feeds the shared scheduler.
+/// @ f8248a7d): only `args.tasks` is accepted, and each item is exactly
+/// `{agent, task, cwd?, model?, label?}`. The translation does not touch the
+/// native `tasks`/`steps` parsers; it only feeds the shared scheduler.
+///
+/// V110-04 R110-S19 (#3320, v0.90.0): a named workflow call accepts a
+/// top-level `globalConcurrencyLimit` (positive integer; `1` runs the tasks
+/// one at a time) which becomes this call's `concurrency` cap, and
+/// `args.concurrency` is rejected with the upstream advice sentence pointing
+/// at `globalConcurrencyLimit`.
 fn normalize_workflow_request(object: &mut serde_json::Map<String, Value>) -> Result<(), String> {
     let Some(workflow_value) = object.get("workflow").cloned() else {
         if object.contains_key("args") {
@@ -369,6 +426,15 @@ fn normalize_workflow_request(object: &mut serde_json::Map<String, Value>) -> Re
     };
     if object.get("action").is_some() {
         return Err("workflow cannot be combined with action.".to_string());
+    }
+    // R110-S24 structured equivalent: upstream `workflow: true` means "run
+    // the inline ```js workflow block" (`schemas.ts:222-225` @ f8248a7d); rpi
+    // has no JavaScript engine (ADR-0016), so the flag has nothing to run.
+    if matches!(workflow_value, Value::Bool(true)) || workflow_value.as_str() == Some("true") {
+        return Err(
+            "workflow: true runs the inline ```js workflow block and is not supported in rpi (see ADR-0016); pass workflow: \"parallel\" with args.tasks."
+                .to_string(),
+        );
     }
     let workflow = workflow_value
         .as_str()
@@ -394,6 +460,7 @@ fn normalize_workflow_request(object: &mut serde_json::Map<String, Value>) -> Re
     let args = object
         .get("args")
         .and_then(Value::as_object)
+        .cloned()
         .ok_or_else(|| "workflow 'parallel' requires args.tasks.".to_string())?;
     let unsupported: Vec<&str> = args
         .keys()
@@ -401,10 +468,24 @@ fn normalize_workflow_request(object: &mut serde_json::Map<String, Value>) -> Re
         .map(String::as_str)
         .collect();
     if !unsupported.is_empty() {
+        // `concurrencyAdvice` (workflow-resources.ts:167 @ f8248a7d).
+        let concurrency_advice = if unsupported.contains(&"concurrency") {
+            " To cap how many run at once, pass globalConcurrencyLimit at the top level, alongside workflow and args."
+        } else {
+            ""
+        };
         return Err(format!(
-            "workflow 'parallel' args contain unsupported fields: {}. Pass args.tasks: [{{ agent, task }}, ...].",
+            "workflow 'parallel' args contain unsupported fields: {}. Pass args.tasks: [{{ agent, task }}, ...].{concurrency_advice}",
             unsupported.join(", ")
         ));
+    }
+    match object.get("globalConcurrencyLimit").cloned() {
+        None => {}
+        Some(Value::Number(number)) if number.as_u64().is_some_and(|n| n >= 1) => {
+            object.insert("concurrency".to_string(), Value::from(number.as_u64()));
+            object.remove("globalConcurrencyLimit");
+        }
+        Some(_) => return Err("globalConcurrencyLimit must be a positive integer.".to_string()),
     }
     let tasks = args
         .get("tasks")
@@ -420,13 +501,24 @@ fn normalize_workflow_request(object: &mut serde_json::Map<String, Value>) -> Re
             .ok_or_else(|| format!("workflow 'parallel' args.tasks[{index}] must be an object."))?;
         let unsupported: Vec<&str> = item
             .keys()
-            .filter(|key| !matches!(key.as_str(), "agent" | "task" | "cwd" | "model"))
+            .filter(|key| !matches!(key.as_str(), "agent" | "task" | "cwd" | "model" | "label"))
             .map(String::as_str)
             .collect();
         if !unsupported.is_empty() {
             return Err(format!(
-                "workflow 'parallel' args.tasks[{index}] accepts only agent, task, cwd, model; got {}.",
+                "workflow 'parallel' args.tasks[{index}] accepts only agent, task, cwd, model, label; got {}.",
                 unsupported.join(", ")
+            ));
+        }
+        // R110-S17: a tasks[] label is 1..=80 characters (`schemas.ts:301`).
+        if let Some(label) = item.get("label")
+            && label.as_str().is_none_or(|text| {
+                let count = text.chars().count();
+                count == 0 || count > 80
+            })
+        {
+            return Err(format!(
+                "workflow 'parallel' args.tasks[{index}].label must be a string of 1 to 80 characters."
             ));
         }
         if item
@@ -498,6 +590,37 @@ fn execute_subagent_tool_inner(
         return ToolOutcome::error(
                 "workflowScript is not supported in rpi (see ADR-0016): this build has no JavaScript engine. Use { agent, task } for direct single delegation; composite workflows arrive with P1.".to_string(),
             );
+    }
+
+    // R110-S24 structured equivalent (#3320): upstream `options.script`
+    // carries a workflow script as a tool argument and may sit next to
+    // `workflow: true` but not next to a named workflow or a script path
+    // (`subagent-options.ts:36-43` @ f8248a7d). rpi has no JavaScript engine
+    // (ADR-0016), so the conflict is still refused first and the script
+    // itself is refused instead of being silently ignored.
+    if let Some(script) = object
+        .get("options")
+        .and_then(|options| options.get("script"))
+        && script.as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        let inline = matches!(object.get("workflow"), Some(Value::Bool(true)))
+            || object.get("workflow").and_then(Value::as_str) == Some("true");
+        if object.contains_key("workflow") && !inline {
+            return ToolOutcome::error(
+                "subagent: options.script replaces workflow; pass only one of them.".to_string(),
+            );
+        }
+        return ToolOutcome::error(
+            "options.script is not supported in rpi (see ADR-0016): this build has no JavaScript engine. Use { workflow: \"parallel\", args: { tasks } }.".to_string(),
+        );
+    }
+
+    // R110-S20 (#3323): a request that uses a feature its config disabled is
+    // refused before any action, process or file side effect; a resume whose
+    // saved launch used one is refused the same way and stays resumable (the
+    // trusted record is not touched).
+    if let Some(error) = disabled_feature_use_error(config, &object) {
+        return ToolOutcome::error(error);
     }
 
     if object.get("workflow").is_some() && object.get("action").is_some() {
@@ -656,6 +779,9 @@ fn execute_subagent_tool_inner(
     // detaches the run instead of deadlocking the dispatch (async paths
     // clear this in `clone_ctx_for_async`; composite sync paths do not
     // arm it).
+    // R110-S18: every foreground child (single, tasks, steps) reports its
+    // lifecycle phases on the host event bus.
+    ctx.lifecycle_calls = host.async_calls();
     if let Some(calls) = host.async_calls() {
         ctx.detach_ctx = Some(crate::runner::foreground::IntercomDetachContext {
             calls,
@@ -687,6 +813,11 @@ fn execute_subagent_tool_inner(
     }
 
     let mut spec = crate::p1::launch_child::ChildSpec::from_params(&object);
+    // V110-04 R110-S17: a direct launch label is a trimmed 1..=80-char string
+    // (`schemas.ts:301`); a non-string is ignored (upstream `launchLabel`).
+    if let Err(error) = crate::p1::launch_child::label_bounds_error(spec.label.as_deref()) {
+        return ToolOutcome::mode_error(requested_mode, error);
+    }
     // Top-level `gate` shorthand (FR-P1-09): verified acceptance for the run.
     if let Some(gate) = object
         .get("gate")
@@ -1324,9 +1455,17 @@ fn dispatch_tasks(
         )
         .collect();
     persist_composite_final(ctx, "parallel", &final_children);
-    if let Some(plan) = &worktree_plan {
-        crate::p1::parallel::finalize_worktree_handoff(plan, &ctx.run_id, &ctx.base_cwd);
-    }
+    // V110-04 R110-S06 (#3283): the result carries the handoff reference
+    // (`formatParallelHandoffReference`, subagent-executor.ts:4197 @
+    // f8248a7d) — after cleanup a patch is the only copy of the work and
+    // nothing applies it to the parent's checkout.
+    let handoff_suffix = worktree_plan
+        .as_ref()
+        .and_then(|plan| {
+            crate::p1::parallel::finalize_worktree_handoff(plan, &ctx.run_id, &ctx.base_cwd)
+        })
+        .and_then(|manifest| crate::p1::worktree::read_handoff_reference(&manifest))
+        .map(|reference| crate::p1::worktree::format_parallel_handoff_reference(&reference));
     record_runs(
         &outcomes
             .iter()
@@ -1338,6 +1477,10 @@ fn dispatch_tasks(
 
     let any_failed = outcomes.iter().any(|o| o.exit_code != 0);
     let text = crate::p1::parallel::aggregate_parallel_outputs(&outcomes);
+    let text = match handoff_suffix {
+        Some(suffix) if !suffix.is_empty() => format!("{text}\n\n{suffix}"),
+        _ => text,
+    };
     let total_usage = sum_usage(&outcomes);
     let result_details: Vec<Value> = outcomes.iter().map(|o| o.details.clone()).collect();
     let (activity, control_events) = aggregate_control(&result_details);
@@ -1749,6 +1892,8 @@ fn clone_ctx_for_async(ctx: &crate::p1::launch_child::RunCtx) -> crate::p1::laun
     let mut clone = ctx.clone();
     clone.frame_sink = None;
     clone.abort_probe = None;
+    // R110-S18: background children announce through `subagent:async-started`.
+    clone.lifecycle_calls = None;
     // #55: async children never detach on asks — their parent is idle
     // between turns and wakes through the fleet-loop ask delivery.
     clone.detach_ctx = None;
@@ -1908,6 +2053,217 @@ mod tests {
         }
     }
 
+    /// V110-04 R110-S19 (#3320, v0.90.0): a named `parallel` call takes a
+    /// top-level `globalConcurrencyLimit` (positive integer; `1` runs the
+    /// tasks one at a time) that becomes this call's `concurrency` cap, and
+    /// `args.concurrency` is rejected with the upstream `concurrencyAdvice`
+    /// sentence (`workflow-resources.ts:167` @ f8248a7d).
+    #[test]
+    fn accepts_global_concurrency_limit_and_points_args_concurrency_at_it() {
+        let mut object = serde_json::json!({
+            "workflow": "parallel", "globalConcurrencyLimit": 1,
+            "args": { "tasks": [{ "agent": "scout", "task": "x", "label": "Check parser" }] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        normalize_workflow_request(&mut object).expect("accepted");
+        assert_eq!(object["concurrency"], serde_json::json!(1));
+        assert!(object.get("globalConcurrencyLimit").is_none());
+        // tasks[] keeps the label for the launcher (R110-S17).
+        assert_eq!(
+            object["tasks"][0]["label"],
+            serde_json::json!("Check parser")
+        );
+
+        let mut object = serde_json::json!({
+            "workflow": "parallel", "globalConcurrencyLimit": 3,
+            "args": { "tasks": [{ "agent": "scout", "task": "x" }] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        normalize_workflow_request(&mut object).expect("accepted");
+        assert_eq!(object["concurrency"], serde_json::json!(3));
+
+        for (bad, needle) in [
+            (serde_json::json!(0), "positive integer"),
+            (serde_json::json!(-1), "positive integer"),
+            (serde_json::json!(1.5), "positive integer"),
+            (serde_json::json!("2"), "positive integer"),
+            (serde_json::json!(true), "positive integer"),
+        ] {
+            let mut object = serde_json::json!({
+                "workflow": "parallel", "globalConcurrencyLimit": bad,
+                "args": { "tasks": [{ "agent": "scout", "task": "x" }] }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let error = normalize_workflow_request(&mut object).expect_err("rejected");
+            assert!(error.contains(needle), "{error}");
+            assert!(
+                object.get("concurrency").is_none(),
+                "no cap written on error"
+            );
+        }
+        // The stringified integer reaches the resolver as a number (scalars
+        // convert declared integer properties first, FR-J R3).
+        let params = crate::scalars::normalize_subagent_params(&serde_json::json!({
+            "workflow": "parallel", "globalConcurrencyLimit": "2",
+            "args": { "tasks": [{ "agent": "scout", "task": "x" }] }
+        }));
+        let mut object = params.as_object().unwrap().clone();
+        normalize_workflow_request(&mut object).expect("accepted");
+        assert_eq!(object["concurrency"], serde_json::json!(2));
+
+        let mut object = serde_json::json!({
+            "workflow": "parallel", "args": { "tasks": [{ "agent": "scout", "task": "x" }], "concurrency": 2 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let error = normalize_workflow_request(&mut object).expect_err("rejected");
+        assert!(
+            error.ends_with(
+                "Pass args.tasks: [{ agent, task }, ...]. To cap how many run at once, pass globalConcurrencyLimit at the top level, alongside workflow and args."
+            ),
+            "{error}"
+        );
+        // Without `args.concurrency` the advice sentence is absent.
+        let mut object = serde_json::json!({ "workflow": "parallel", "args": { "other": 1 } })
+            .as_object()
+            .unwrap()
+            .clone();
+        let error = normalize_workflow_request(&mut object).expect_err("rejected");
+        assert!(!error.contains("globalConcurrencyLimit"), "{error}");
+
+        // R110-S17: tasks[] label bounds mirror `schemas.ts:301`.
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(81)),
+            serde_json::json!(7),
+        ] {
+            let mut object = serde_json::json!({
+                "workflow": "parallel",
+                "args": { "tasks": [{ "agent": "scout", "task": "x", "label": bad }] }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let error = normalize_workflow_request(&mut object).expect_err("rejected");
+            assert!(
+                error.contains(".label must be a string of 1 to 80 characters"),
+                "{error}"
+            );
+        }
+    }
+
+    /// V110-04 R110-S20 (#3323): the registered schema drops the parameters a
+    /// disabled feature group owns and a request naming one is refused with
+    /// the upstream wording before any side effect.
+    #[test]
+    fn schema_and_gate_follow_disabled_features() {
+        let full = tool_parameters_schema();
+        let full_props = full["properties"].as_object().expect("properties");
+        for key in [
+            "share",
+            "gate",
+            "usageBudget",
+            "control",
+            "workflow",
+            "args",
+        ] {
+            // `share` is an upstream-only parameter (no Gist sharing in rpi).
+            if key == "share" {
+                assert!(full_props.get(key).is_none());
+                continue;
+            }
+            assert!(full_props.contains_key(key), "{key}");
+        }
+        let config = crate::config::ExtensionConfig {
+            disabled_features: vec!["gates".to_string(), "usage-budgets".to_string()],
+            ..crate::config::ExtensionConfig::new()
+        };
+        let filtered = tool_parameters_schema_with(&config.disabled_feature_surface());
+        let props = filtered["properties"].as_object().expect("properties");
+        assert!(props.get("gate").is_none());
+        assert!(props.get("usageBudget").is_none());
+        assert!(props.contains_key("toolBudget"));
+        assert!(props.contains_key("agent"));
+        // An empty surface keeps the full schema.
+        let empty = crate::config::ExtensionConfig::new();
+        assert_eq!(
+            tool_parameters_schema_with(&empty.disabled_feature_surface()),
+            full
+        );
+        let gate = |value: serde_json::Value| {
+            disabled_feature_use_error(&config, value.as_object().expect("object"))
+        };
+        assert_eq!(
+            gate(serde_json::json!({"agent": "scout", "task": "t", "gate": "npm test"})),
+            Some(
+                "subagent option 'gate' is disabled by config disabledFeatures \"gates\"."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            gate(serde_json::json!({"agent": "scout", "task": "t", "options": {"usageBudget": {"tokens": 10}}})),
+            Some("subagent option 'options.usageBudget' is disabled by config disabledFeatures \"usage-budgets\".".to_string())
+        );
+        assert_eq!(
+            gate(serde_json::json!({"agent": "scout", "task": "t", "model": "m"})),
+            None
+        );
+        assert_eq!(
+            gate(serde_json::json!({"agent": "scout", "task": "t", "gate": null})),
+            None
+        );
+        // An action owned by a disabled group.
+        let config = crate::config::ExtensionConfig {
+            disabled_features: vec!["spawn-budget-grants".to_string()],
+            ..crate::config::ExtensionConfig::new()
+        };
+        assert_eq!(
+            disabled_feature_use_error(
+                &config,
+                serde_json::json!({"action": "grant-spawn-budget", "additional": 1})
+                    .as_object()
+                    .unwrap()
+            ),
+            Some("subagent action 'grant-spawn-budget' is disabled by config disabledFeatures \"spawn-budget-grants\".".to_string())
+        );
+        // Without the setting nothing is refused.
+        assert_eq!(
+            disabled_feature_use_error(
+                &crate::config::ExtensionConfig::new(),
+                serde_json::json!({"agent": "scout", "task": "t", "gate": "npm test"})
+                    .as_object()
+                    .unwrap()
+            ),
+            None
+        );
+    }
+
+    /// V110-04 R110-S24: `workflow: true` (inline ```js block) and the string
+    /// "true" name the structured alternative instead of the generic
+    /// non-empty-string error.
+    #[test]
+    fn workflow_true_names_the_structured_alternative() {
+        for value in [serde_json::json!(true), serde_json::json!("true")] {
+            let mut object = serde_json::json!({ "workflow": value })
+                .as_object()
+                .unwrap()
+                .clone();
+            let error = normalize_workflow_request(&mut object).expect_err("rejected");
+            assert!(
+                error.starts_with("workflow: true runs the inline ```js workflow block")
+                    && error.contains("ADR-0016"),
+                "{error}"
+            );
+        }
+    }
+
     /// TE38 W1 (#2081/#2325 shared semantics): `build_worktree_plan` — the
     /// dispatch-time admission seam — rejects a dirty source tree with the
     /// upstream-verbatim message *before* any plan, budget, or run state
@@ -1950,6 +2306,7 @@ mod tests {
             resume_launcher: None,
             async_recovery: false,
             detach_ctx: None,
+            lifecycle_calls: None,
             settings: Default::default(),
             config: Default::default(),
             base_cwd: repo.clone(),
@@ -1990,14 +2347,18 @@ mod tests {
         let object = object.as_object().unwrap();
         // Clean tree: the plan resolves.
         assert!(build_worktree_plan(&entries, object, &ctx).is_ok());
-        // Dirty tree: rejected with the verbatim message before any state.
+        // Dirty tree: rejected with the verbatim message before any state
+        // (V110-04 R110-S06 / #3276: the checkout and its changes are named).
         std::fs::write(repo.join("untracked.txt"), "dirty").unwrap();
         let error = build_worktree_plan(&entries, object, &ctx)
             .err()
             .expect("dirty tree must reject the admission");
-        assert_eq!(
-            error,
-            "worktree isolation requires a clean git working tree. Commit or stash changes first."
+        assert!(
+            error.starts_with(&format!(
+                "worktree isolation requires a clean git working tree: {}",
+                repo.display()
+            )) && error.contains("\n  ?? untracked.txt\nCommit or stash them first."),
+            "{error}"
         );
         // No worktree opt-in: no probe at all (the plan is None without git).
         std::fs::write(repo.join("untracked2.txt"), "dirty").unwrap();

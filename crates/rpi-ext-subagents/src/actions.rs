@@ -501,7 +501,10 @@ pub(crate) fn refresh_advertised_catalog(
             "label": "Subagent",
             "description": description,
             "promptSnippet": "Delegate focused subtasks to child agent sessions (scout/researcher/worker/reviewer/oracle/delegate) or manage them via action.",
-            "parameters": crate::tool::tool_parameters_schema(),
+            // R110-S20: the registered schema drops disabled feature groups.
+            "parameters": crate::tool::tool_parameters_schema_with(
+                &crate::config::load_config().disabled_feature_surface(),
+            ),
             "renderCall": true,
             "renderResult": true,
         }),

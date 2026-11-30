@@ -54,6 +54,10 @@ pub struct SubagentNotifyDetails {
     pub run_id: Option<String>,
     pub output_path: Option<String>,
     pub handoff_path: Option<String>,
+    /// `keptBranches` (V110-04 R110-S06, #3274; notify.ts:69-70 @ f8248a7d):
+    /// branches worktree cleanup kept because their commits are on no other
+    /// ref, rendered as the lines that follow the handoff line.
+    pub kept_branches: Vec<(String, String)>,
     pub session_label: Option<String>,
     pub session_value: Option<String>,
 }
@@ -119,7 +123,12 @@ pub fn format_single_completion(details: &SubagentNotifyDetails) -> String {
         lines.push(String::new());
     }
     if let Some(handoff) = &details.handoff_path {
+        // `formatParallelHandoffLines` (kept-branch-text.ts:18-20 @ f8248a7d):
+        // the kept-branch lines follow the handoff line directly.
         lines.push(format!("Parallel handoff: {handoff}"));
+        lines.extend(crate::p1::worktree::format_kept_branch_lines(
+            &details.kept_branches,
+        ));
     }
     let run_line = format_child_runs_line(details);
     if run_line.is_some() && details.output_path.is_none() && details.handoff_path.is_none() {
@@ -232,6 +241,11 @@ pub fn parse_subagent_notify_content(content: &str) -> Option<SubagentNotifyDeta
             .trim()
             .to_string()
     });
+    // `parseKeptBranchLines` (kept-branch-text.ts:22-30 @ f8248a7d): the
+    // kept-branch lines sit right after the handoff line.
+    let kept_branches = handoff_index
+        .map(|i| crate::p1::worktree::parse_kept_branch_lines(&body[i + 1..]))
+        .unwrap_or_default();
     // `Child runs: label=runId (status), …` → the single-run projection
     // takes the first entry's runId (upstream parses every entry,
     // notify.ts:336-353; a single-run notice only ever carries one).
@@ -278,6 +292,7 @@ pub fn parse_subagent_notify_content(content: &str) -> Option<SubagentNotifyDeta
         run_id,
         output_path,
         handoff_path,
+        kept_branches,
         session_label,
         session_value,
     })
@@ -325,6 +340,23 @@ fn details_from_message(message: &Value) -> Option<SubagentNotifyDetails> {
             .get("handoffPath")
             .and_then(Value::as_str)
             .map(str::to_string),
+        // `readKeptBranches` (kept-branch-text.ts:6-9 @ f8248a7d): only
+        // entries with a string branch and tip count.
+        kept_branches: details
+            .get("keptBranches")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((
+                            entry.get("branch")?.as_str()?.to_string(),
+                            entry.get("tip")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         session_label: details
             .get("sessionLabel")
             .and_then(Value::as_str)
@@ -534,6 +566,7 @@ mod tests {
             run_id: None,
             output_path: None,
             handoff_path: None,
+            kept_branches: Vec::new(),
             session_label: Some("Session file".to_string()),
             session_value: Some("/home/user/sessions/abc.jsonl".to_string()),
         }

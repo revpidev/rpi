@@ -1,6 +1,20 @@
 {
-  "//": "Target-track attribution manifest for the v0.1.9 rebase window (V19-03, ADR-0048): expected-source pin = pi-subagents v0.88.1 @ 83cf25f8. The model-miss diagnostics intentionally add the S10 (#3100) provider/extension-load hint when the qualified provider is absent from the child registry; upstream v0.88.1 only prints the plain miss. The args leg is the frozen v0.48 golden on both tracks ([RPI-OWN], ADR-0025 §4).",
+  "//": "Attribution manifest for the pi-subagents v0.88.1 @ 83cf25f8 snapshot: the v0.1.9 target-track manifest (V19-03, ADR-0048), reused unchanged as the v0.1.10 regression-track manifest (V110-04, ADR-0051) plus the two notify cases the retired snapshot cannot answer (R110-S06 kept-branch lines, #3274 — v0.88.1 has no keptBranches field). The model-miss diagnostics intentionally add the S10 (#3100) provider/extension-load hint when the qualified provider is absent from the child registry; upstream v0.88.1 only prints the plain miss. The args leg is the frozen v0.48 golden on both tracks ([RPI-OWN], ADR-0025 §4).",
   "cases": [
+    {
+      "mode": "notify",
+      "case": "handoff-with-kept-branches",
+      "section": "upstream-semantics",
+      "r": "R110-S06",
+      "owner": "V110-04"
+    },
+    {
+      "mode": "notify",
+      "case": "parse-kept-branch-lines",
+      "section": "upstream-semantics",
+      "r": "R110-S06",
+      "owner": "V110-04"
+    },
     {
       "mode": "model",
       "case": "explicit-miss-fails-closed",

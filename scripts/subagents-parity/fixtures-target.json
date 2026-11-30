@@ -181,6 +181,18 @@
         }
       },
       {
+        "name": "handoff-with-kept-branches",
+        "kind": "format",
+        "details": {
+          "agent": "worker",
+          "status": "completed",
+          "resultPreview": "committed on the kept branch",
+          "handoffPath": "/tmp/rpi-worktree-ab12-0/handoff.json",
+          "keptBranches": [{ "branch": "rpi-parallel-ab12-0", "tip": "9f2c4e7a1b3d5f60718293a4" }],
+          "childRuns": [{ "agent": "worker", "runId": "run-77", "status": "completed" }]
+        }
+      },
+      {
         "name": "run-id-alone",
         "kind": "format",
         "details": {
@@ -222,6 +234,11 @@
         "name": "parse-roundtrip-run-id",
         "kind": "parse",
         "content": "Background task failed: **worker**\n\nboom\n\nChild runs: worker=run-9 (failed)"
+      },
+      {
+        "name": "parse-kept-branch-lines",
+        "kind": "parse",
+        "content": "Background task completed: **worker**\n\ncommitted on the kept branch\n\nParallel handoff: /tmp/rpi-worktree-ab12-0/handoff.json\nKept branch rpi-parallel-ab12-0 at 9f2c4e7a1b3d: its commits are on no other branch.\nChild runs: worker=run-77 (completed)"
       },
       {
         "name": "parse-non-notify-text",

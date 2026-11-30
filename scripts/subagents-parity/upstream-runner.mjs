@@ -281,6 +281,10 @@ function notifyCase(notify, fixture) {
 			resultPreview: parsed.resultPreview,
 			runId: parsed.childRuns?.[0]?.runId ?? parsed.workflowRunId,
 			handoffPath: parsed.handoffPath,
+			// v0.90.0 (R110-S06, #3274): the kept-branch lines read back from
+			// after the handoff line; the v0.88.1 regression snapshot has no
+			// such field (attributed on that track).
+			keptBranches: parsed.keptBranches,
 			sessionLabel: parsed.sessionLabel,
 			sessionValue: parsed.sessionValue,
 		};

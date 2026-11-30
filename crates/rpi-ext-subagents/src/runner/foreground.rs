@@ -2125,6 +2125,10 @@ fn synthesize_exit(
 /// Process-status-free core of [`synthesize_exit`]: `code`/`signal` replace
 /// the platform `ExitStatus` so the terminal classification stays unit-testable
 /// on every target.
+/// The `error` of a child the user aborted (stop/interrupt); the lifecycle
+/// phase of such a run is `aborted` (R110-S18).
+pub(crate) const ABORTED_BY_USER_ERROR: &str = "Subagent run aborted by user.";
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_exit_from_parts(
     input: &ForegroundRunInput,
@@ -2175,7 +2179,7 @@ fn synthesize_exit_from_parts(
     } else if user_aborted {
         // Named before the signal synthesis below: an abort-kill reads as
         // "aborted by user", not "terminated by signal SIGKILL".
-        Some("Subagent run aborted by user.".to_string())
+        Some(ABORTED_BY_USER_ERROR.to_string())
     } else {
         None
     };
