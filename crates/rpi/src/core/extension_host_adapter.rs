@@ -548,6 +548,11 @@ impl ExtensionRunner for ExtensionHostAdapter {
                     .get("fullOutputPath")
                     .and_then(Value::as_str)
                     .map(std::path::PathBuf::from),
+                // `fullOutputError` (bash-executor.ts @ fb0fe823, #10585).
+                full_output_error: replacement
+                    .get("fullOutputError")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             },
         ))
     }

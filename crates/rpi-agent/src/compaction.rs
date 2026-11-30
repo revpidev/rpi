@@ -350,6 +350,11 @@ pub fn estimate_tokens(message: &AgentMessage) -> u64 {
                 rpi_ai::types::ToolResultContent::Image(_) => ESTIMATED_IMAGE_CHARS,
             })
             .sum(),
+        // `!!` output is excluded from the LLM context (`convertToLlm` drops
+        // it), so it must not count toward the estimate either
+        // (compaction.ts:337-341 @ fb0fe823, #12513): large `!!` outputs no
+        // longer trigger early compaction or crowd out recent history.
+        AgentMessage::BashExecution(bash) if bash.exclude_from_context == Some(true) => 0,
         AgentMessage::BashExecution(bash) => char_len(&bash.command) + char_len(&bash.output),
         AgentMessage::BranchSummary(summary) => char_len(&summary.summary),
         AgentMessage::CompactionSummary(summary) => char_len(&summary.summary),

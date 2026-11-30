@@ -276,6 +276,12 @@ pub fn truncate_head(content: &str, options: Option<TruncateOptions>) -> Truncat
 ///
 /// Suitable for bash output where you want to see the end (errors, final
 /// results). May return a partial first line if the last line of the original
+/// `isBlankLine` (truncate.ts:58-60 @ fb0fe823): a line that is empty or
+/// only whitespace.
+fn is_blank_line(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
 /// content exceeds the byte limit.
 pub fn truncate_tail(content: &str, options: Option<TruncateOptions>) -> TruncationResult {
     let opts = options.unwrap_or_default();
@@ -308,6 +314,9 @@ pub fn truncate_tail(content: &str, options: Option<TruncateOptions>) -> Truncat
     let mut truncated_by = TruncatedBy::Lines;
     let mut last_line_partial = false;
     let mut collected: Vec<&str> = Vec::new();
+    // The partial end of an over-long line kept ahead of blank lines
+    // (#12350/#12062), prepended at assembly time.
+    let mut partial_prefix: Option<String> = None;
     // Stores the partial-line text when the edge case fires (owned, because
     // truncateStringToBytesFromEnd returns an allocated String).
     let mut partial_line_text: Option<String> = None;
@@ -319,12 +328,24 @@ pub fn truncate_tail(content: &str, options: Option<TruncateOptions>) -> Truncat
 
         if output_bytes_count + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            // Edge case: no lines collected yet and this line exceeds maxBytes
-            // → take the end of the line (partial) (truncate.ts:207-213)
+            // Edge case (truncate.ts:207-223 @ fb0fe823, #12350/#12062): if
+            // this line exceeds the limit and nothing or only blank lines
+            // come after it, take the end of the line (partial) so the
+            // output is not just the blank lines.
+            let newline_cost = if collected.is_empty() { 0 } else { 1 };
+            let remaining_bytes = max_bytes.saturating_sub(output_bytes_count + newline_cost);
             if collected.is_empty() {
                 let truncated_line = truncate_string_to_bytes_from_end(line, max_bytes);
                 output_bytes_count = truncated_line.len();
                 partial_line_text = Some(truncated_line);
+                last_line_partial = true;
+            } else if !is_blank_line(line)
+                && collected.iter().all(|l| is_blank_line(l))
+                && remaining_bytes > 0
+            {
+                let truncated_line = truncate_string_to_bytes_from_end(line, remaining_bytes);
+                output_bytes_count += newline_cost + truncated_line.len();
+                partial_prefix = Some(truncated_line);
                 last_line_partial = true;
             }
             break;
@@ -346,9 +367,18 @@ pub fn truncate_tail(content: &str, options: Option<TruncateOptions>) -> Truncat
             if collected.len() >= max_lines && output_bytes_count <= max_bytes {
                 truncated_by = TruncatedBy::Lines;
             }
-            let joined = collected.join("\n");
+            let had_partial_prefix = partial_prefix.is_some();
+            let joined = match partial_prefix {
+                Some(prefix) => {
+                    let mut all: Vec<&str> = vec![prefix.as_str()];
+                    all.extend(collected.iter().copied());
+                    all.join("\n")
+                }
+                None => collected.join("\n"),
+            };
+            let count = collected.len() + usize::from(had_partial_prefix);
             let bytes = joined.len();
-            (joined, collected.len(), bytes)
+            (joined, count, bytes)
         };
 
     TruncationResult {

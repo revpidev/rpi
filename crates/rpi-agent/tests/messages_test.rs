@@ -25,6 +25,7 @@ fn bash_msg() -> BashExecutionMessage {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
         timestamp: 42,
         exclude_from_context: None,
     }
@@ -91,6 +92,72 @@ fn bash_execution_to_text_with_output() {
     );
 }
 
+/// V110-02 FR-D R1 (#10585, messages.ts:103-107 @ fb0fe823): a truncated
+/// `!` output names its full-output file, or why the file could not be
+/// saved, or just says it was truncated.
+#[test]
+fn bash_execution_to_text_truncation_note_file_error_or_bare() {
+    let msg = BashExecutionMessage {
+        truncated: true,
+        full_output_path: Some("/tmp/rpi-bash-1.log".to_owned()),
+        ..bash_msg()
+    };
+    assert!(
+        bash_execution_to_text(&msg)
+            .ends_with("[Output truncated. Full output: /tmp/rpi-bash-1.log]"),
+        "{}",
+        bash_execution_to_text(&msg)
+    );
+    let msg = BashExecutionMessage {
+        truncated: true,
+        full_output_error: Some("No space left on device (os error 28)".to_owned()),
+        ..bash_msg()
+    };
+    assert!(
+        bash_execution_to_text(&msg).ends_with(
+            "[Output truncated. Could not save the full output: No space left on device (os error 28)]"
+        ),
+        "{}",
+        bash_execution_to_text(&msg)
+    );
+    let msg = BashExecutionMessage {
+        truncated: true,
+        ..bash_msg()
+    };
+    assert!(
+        bash_execution_to_text(&msg).ends_with("[Output truncated]"),
+        "{}",
+        bash_execution_to_text(&msg)
+    );
+    let json = serde_json::to_value(&BashExecutionMessage {
+        full_output_error: Some("disk full".to_owned()),
+        ..bash_msg()
+    })
+    .expect("json");
+    assert_eq!(json["fullOutputError"], "disk full");
+}
+
+/// V110-02 FR-D R1 (#12513, compaction.ts:337-341 @ fb0fe823): `!!` output
+/// is not sent to the model, so it does not count toward the context
+/// estimate; a plain `!` output still does.
+#[test]
+fn excluded_bash_execution_output_does_not_count_toward_the_context_estimate() {
+    let plain = AgentMessage::BashExecution(bash_msg());
+    let excluded = AgentMessage::BashExecution(BashExecutionMessage {
+        exclude_from_context: Some(true),
+        output: "x".repeat(40_000),
+        ..bash_msg()
+    });
+    assert_eq!(rpi_agent::compaction::estimate_tokens(&excluded), 0);
+    assert!(rpi_agent::compaction::estimate_tokens(&plain) > 0);
+    let estimate =
+        rpi_agent::compaction::estimate_context_tokens(&[plain.clone(), excluded.clone()]);
+    assert_eq!(
+        estimate.tokens,
+        rpi_agent::compaction::estimate_tokens(&plain)
+    );
+}
+
 #[test]
 fn bash_execution_to_text_cancelled_wins_over_exit_code() {
     // `cancelled` is checked before `exitCode`: a cancelled command with a
@@ -148,6 +215,7 @@ fn bash_execution_to_text_truncated_with_full_output_path() {
     let msg = BashExecutionMessage {
         truncated: true,
         full_output_path: Some("/tmp/full.log".to_owned()),
+        full_output_error: None,
         ..bash_msg()
     };
     assert_eq!(
@@ -156,26 +224,33 @@ fn bash_execution_to_text_truncated_with_full_output_path() {
     );
 }
 
+/// G2 expected change (V110-02 FR-D, Pi v1.6.1 #10585 / messages.ts:103-107
+/// @ fb0fe823): truncated without a file now carries the bare
+/// `[Output truncated]` notice instead of silently ending like an
+/// untruncated output.
 #[test]
-fn bash_execution_to_text_truncated_without_path_has_no_suffix() {
+fn bash_execution_to_text_truncated_without_path_has_the_bare_notice() {
     let missing = BashExecutionMessage {
         truncated: true,
         full_output_path: None,
+        full_output_error: None,
         ..bash_msg()
     };
     assert_eq!(
         bash_execution_to_text(&missing),
-        "Ran `ls -la`\n```\ntotal 0\n```"
+        "Ran `ls -la`\n```\ntotal 0\n```\n\n[Output truncated]"
     );
 
+    // An empty path is falsy upstream: the bare notice again.
     let empty = BashExecutionMessage {
         truncated: true,
         full_output_path: Some(String::new()),
+        full_output_error: None,
         ..bash_msg()
     };
     assert_eq!(
         bash_execution_to_text(&empty),
-        "Ran `ls -la`\n```\ntotal 0\n```"
+        "Ran `ls -la`\n```\ntotal 0\n```\n\n[Output truncated]"
     );
 }
 
@@ -185,6 +260,7 @@ fn bash_execution_to_text_cancelled_and_truncated_stacks_suffixes() {
         cancelled: true,
         truncated: true,
         full_output_path: Some("/tmp/full.log".to_owned()),
+        full_output_error: None,
         ..bash_msg()
     };
     assert_eq!(

@@ -3544,6 +3544,54 @@ async fn active_tool_reconcile_keeps_existing_order_and_appends_new_tools() {
     assert_eq!(session.get_active_tool_names(), ["read"]);
 }
 
+/// #11996 (agent-session.ts:1612-1617 @ fb0fe823): MCP tools `tool_search`
+/// loaded before a resume stay pending across an extension that deactivates
+/// only its own loader tool at `session_start` (pi-web-access / pi-subagents
+/// in `toolActivation: "auto"`); a loadout that deactivates a tool OF the
+/// restored loadout still drops them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deactivating_only_new_tools_keeps_restored_pending_tools() {
+    let custom: Vec<Arc<dyn rpi_agent::types::AgentTool>> = vec![Arc::new(NamedTool("late-tool"))];
+    // `mcp__docs__search` is recorded but not registered yet: pending.
+    let session = resume_session_with_loadout(
+        &[(vec!["read", "mcp__docs__search"], vec![])],
+        None,
+        true,
+        Vec::new(),
+        custom.clone(),
+    )
+    .await;
+    assert_eq!(session.pending_tool_names(), vec!["mcp__docs__search"]);
+    let mut active = session.get_active_tool_names();
+    active.sort();
+    assert_eq!(active, vec!["late-tool", "read"]);
+    // The extension hides only its own loader (activated as newly
+    // registered, outside the restored loadout).
+    session.set_active_tools_by_name(vec!["read".to_owned()]);
+    assert_eq!(session.get_active_tool_names(), vec!["read"]);
+    assert_eq!(
+        session.pending_tool_names(),
+        vec!["mcp__docs__search"],
+        "pending MCP tools survive the hidden loader"
+    );
+    // A loadout that deactivates a restored tool replaces the loadout:
+    // the pending tools are dropped.
+    let session = resume_session_with_loadout(
+        &[(vec!["read", "mcp__docs__search"], vec![])],
+        None,
+        true,
+        Vec::new(),
+        custom,
+    )
+    .await;
+    session.set_active_tools_by_name(vec!["late-tool".to_owned()]);
+    assert_eq!(session.get_active_tool_names(), vec!["late-tool"]);
+    assert!(
+        session.pending_tool_names().is_empty(),
+        "deactivating `read` drops the restored pending tools"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resume_activates_unmentioned_tools_but_keeps_removed_ones_inactive() {
     let custom: Vec<Arc<dyn rpi_agent::types::AgentTool>> = vec![Arc::new(NamedTool("late-tool"))];

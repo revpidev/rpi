@@ -1092,6 +1092,7 @@ async fn dispatch(
                             cancelled: false,
                             truncated: false,
                             full_output_path: None,
+                            full_output_error: None,
                         };
                         session.record_bash_result(&bash_command, &result, exclude);
                         result
@@ -1517,6 +1518,10 @@ pub async fn run_rpc_mode<R: AsyncBufRead + Unpin>(
     {
         let runtime_guard = runtime.lock().await;
         runtime_guard.dispose().await;
+        // `killTrackedDetachedChildren()` (rpc-mode.ts @ fb0fe823, #11889):
+        // dispose only starts killing a running `bash` command; after the
+        // last await, so a shell spawned after the abort is caught too.
+        runtime_guard.session().kill_tracked_shell_children();
     }
     // Detach the event subscription so late tail events (aborted message_end,
     // retry triggers) cannot write after the mode ends.

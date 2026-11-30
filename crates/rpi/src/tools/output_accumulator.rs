@@ -32,6 +32,11 @@ pub struct OutputAccumulatorOptions {
     pub max_bytes: usize,
     pub max_rolling_bytes: usize,
     pub temp_file_prefix: String,
+    /// Test injection point: the directory the temp file is created in
+    /// (the OS temp directory when `None`). Tests point it at a missing
+    /// directory to exercise the `Failed` path (#10585).
+    #[cfg(test)]
+    pub(crate) output_dir_override: Option<PathBuf>,
 }
 
 impl Default for OutputAccumulatorOptions {
@@ -42,13 +47,23 @@ impl Default for OutputAccumulatorOptions {
             // Upstream: Math.max(maxBytes * 2, 1) = 102400
             max_rolling_bytes: DEFAULT_MAX_BYTES * 2,
             temp_file_prefix: "rpi-output".to_string(),
+            #[cfg(test)]
+            output_dir_override: None,
         }
     }
 }
 
 /// Snapshot of accumulated output at a point in time.
 ///
-/// Port of `OutputSnapshot` (output-accumulator.ts:13-17).
+/// `OutputFileResult` (utils/output-files.ts:31 @ fb0fe823, #10585): where a
+/// snapshot's full output went — its file, or why it could not be saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputFileResult {
+    Saved { path: PathBuf },
+    Failed { error: String },
+}
+
+/// Port of `OutputSnapshot` (output-accumulator.ts:13-17 @ fb0fe823).
 #[derive(Debug, Clone)]
 pub struct OutputSnapshot {
     /// The truncated tail text suitable for display.
@@ -57,6 +72,11 @@ pub struct OutputSnapshot {
     pub truncation: TruncationResult,
     /// Path to the temp file containing full output (if created).
     pub full_output_path: Option<PathBuf>,
+    /// Set once the full output goes to a file: `Saved` while the file is
+    /// being written (complete once `close_temp_file` ran), `Failed` with
+    /// the reason when it could not be created, written or flushed
+    /// (`fullOutputFile`, output-accumulator.ts:16 @ fb0fe823).
+    pub full_output_file: Option<OutputFileResult>,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +128,9 @@ pub struct OutputAccumulator {
     max_bytes: usize,
     max_rolling_bytes: usize,
     temp_file_prefix: String,
+    /// Test injection point (see [`OutputAccumulatorOptions::output_dir_override`]).
+    #[cfg(test)]
+    output_dir_override: Option<PathBuf>,
 
     // Streaming UTF-8 decoder state
     pending: Vec<u8>,
@@ -133,6 +156,10 @@ pub struct OutputAccumulator {
     // Temp file state
     temp_file_path: Option<PathBuf>,
     temp_file: Option<File>,
+    /// The first temp-file failure (create, write or flush): `Failed` in
+    /// every later snapshot; a partial file is removed
+    /// (`OutputFileStream` error handling, output-files.ts:38-62 @ fb0fe823).
+    temp_file_failed: Option<String>,
 }
 
 impl OutputAccumulator {
@@ -145,6 +172,8 @@ impl OutputAccumulator {
             max_bytes: options.max_bytes,
             max_rolling_bytes: options.max_rolling_bytes,
             temp_file_prefix: options.temp_file_prefix,
+            #[cfg(test)]
+            output_dir_override: options.output_dir_override,
             pending: Vec::new(),
             tail_text: String::new(),
             tail_bytes: 0,
@@ -159,6 +188,7 @@ impl OutputAccumulator {
             raw_chunks: Vec::new(),
             temp_file_path: None,
             temp_file: None,
+            temp_file_failed: None,
         }
     }
 
@@ -183,8 +213,12 @@ impl OutputAccumulator {
 
         if self.temp_file.is_some() || self.should_use_temp_file() {
             self.ensure_temp_file();
-            if let Some(ref mut file) = self.temp_file {
-                let _ = file.write_all(data);
+            if let Some(ref mut file) = self.temp_file
+                && let Err(error) = file.write_all(data)
+            {
+                // A partial file would pass for the full output: drop it
+                // and report why (output-files.ts:56-61 @ fb0fe823).
+                self.fail_temp_file(error);
             }
         } else if !data.is_empty() {
             self.raw_chunks.push(data.to_vec());
@@ -217,7 +251,11 @@ impl OutputAccumulator {
     ///
     /// Port of `snapshot` (output-accumulator.ts:91-119).
     pub fn snapshot(&mut self, persist_if_truncated: bool) -> OutputSnapshot {
-        let snapshot_text = self.get_snapshot_text().to_string();
+        // `getRetainedText` (output-accumulator.ts:198-202 @ fb0fe823,
+        // #12350/#12062): clipping drops the partial first line of the
+        // tail; when the tail is only the end of one over-long line (plus
+        // blank lines) nothing is left, so the end of that line is kept.
+        let snapshot_text = self.get_retained_text().to_string();
         let tail_truncation = truncate::truncate_tail(
             &snapshot_text,
             Some(TruncateOptions {
@@ -258,21 +296,83 @@ impl OutputAccumulator {
             self.ensure_temp_file();
         }
 
+        let full_output_file = match (&self.temp_file_path, &self.temp_file_failed) {
+            (Some(path), None) => Some(OutputFileResult::Saved { path: path.clone() }),
+            (_, Some(error)) => Some(OutputFileResult::Failed {
+                error: error.clone(),
+            }),
+            (None, None) => None,
+        };
         OutputSnapshot {
             text: truncation.content.clone(),
             truncation,
             full_output_path: self.temp_file_path.clone(),
+            full_output_file,
         }
     }
 
     /// Close and flush the temp file (if open).
     ///
-    /// Port of `closeTempFile` (output-accumulator.ts:121-142). After this
-    /// call, no more data can be written to the temp file. The file remains
-    /// on disk for reading.
+    /// Port of `closeTempFile` (output-accumulator.ts:115-117 @ fb0fe823):
+    /// never fails — a failed flush (delayed ENOSPC/EDQUOT, NFS/FUSE) shows
+    /// up as `Failed` in later snapshots and the partial file is removed.
+    /// After this call, no more data can be written to the temp file.
     pub fn close_temp_file(&mut self) {
-        if let Some(mut file) = self.temp_file.take() {
-            let _ = file.flush();
+        if let Some(mut file) = self.temp_file.take()
+            && let Err(error) = file.flush()
+        {
+            self.fail_temp_file(error);
+        }
+    }
+
+    /// The retained tail, for display and as the fallback of
+    /// [`Self::read_full_output`] (`getRetainedText`,
+    /// output-accumulator.ts:198-202 @ fb0fe823).
+    fn get_retained_text(&self) -> &str {
+        let clipped = self.get_snapshot_text();
+        if clipped.trim().is_empty() {
+            &self.tail_text
+        } else {
+            clipped
+        }
+    }
+
+    /// The retained tail within `max_bytes`, marked as truncated only when
+    /// output is missing (`readRetainedOutput`,
+    /// output-accumulator.ts:206-219 @ fb0fe823): the fallback when the temp
+    /// file could not be saved.
+    fn read_retained_output(&self, max_bytes: usize) -> FullOutput {
+        let mut bytes = self.get_retained_text().as_bytes();
+        if bytes.len() > max_bytes {
+            let mut start = bytes.len() - max_bytes;
+            while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+                start += 1;
+            }
+            bytes = &bytes[start..];
+        }
+        let tail = String::from_utf8_lossy(bytes).into_owned();
+        let omitted = self.total_decoded_bytes.saturating_sub(bytes.len());
+        if omitted == 0 {
+            return FullOutput {
+                content: tail,
+                truncated: false,
+            };
+        }
+        FullOutput {
+            content: format!("[... {omitted} bytes omitted ...]\n\n{tail}"),
+            truncated: true,
+        }
+    }
+
+    /// Record the first temp-file failure and drop the partial file
+    /// (`stream.on("error")`, output-files.ts:56-61 @ fb0fe823).
+    fn fail_temp_file(&mut self, error: std::io::Error) {
+        if self.temp_file_failed.is_none() {
+            self.temp_file_failed = Some(error.to_string());
+        }
+        self.temp_file = None;
+        if let Some(path) = self.temp_file_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -292,6 +392,11 @@ impl OutputAccumulator {
     ///
     /// Port of `readFullOutput` (output-accumulator.ts:152-186).
     pub fn read_full_output(&self, max_bytes: usize) -> FullOutput {
+        if self.temp_file_failed.is_some() {
+            // Only the retained tail is left (output-accumulator.ts:132-134
+            // @ fb0fe823).
+            return self.read_retained_output(max_bytes);
+        }
         let Some(path) = &self.temp_file_path else {
             let mut bytes = Vec::with_capacity(self.raw_chunks.iter().map(Vec::len).sum());
             for chunk in &self.raw_chunks {
@@ -520,27 +625,47 @@ impl OutputAccumulator {
     ///
     /// Port of `ensureTempFile` (output-accumulator.ts:211-221).
     fn ensure_temp_file(&mut self) {
-        if self.temp_file_path.is_some() {
+        if self.temp_file_path.is_some() || self.temp_file_failed.is_some() {
             return;
         }
 
         // Every output file goes through the shared helper so the temp
         // location and the 0600 mode are defined in one place
         // (`createOutputFileStream`, output-files.ts:31-34).
-        match crate::utils::output_files::create_output_file_stream(&self.temp_file_prefix, ".log")
-        {
-            Ok((path, mut file)) => {
-                // Write all buffered raw chunks.
-                for chunk in &self.raw_chunks {
-                    let _ = file.write_all(chunk);
-                }
-                self.raw_chunks.clear();
+        #[cfg(not(test))]
+        let created =
+            crate::utils::output_files::create_output_file_stream(&self.temp_file_prefix, ".log");
+        #[cfg(test)]
+        let created = crate::utils::output_files::create_output_file_stream_in(
+            &self
+                .output_dir_override
+                .clone()
+                .unwrap_or_else(std::env::temp_dir),
+            &self.temp_file_prefix,
+            ".log",
+        );
+        match created {
+            Ok((path, file)) => {
                 self.temp_file = Some(file);
                 self.temp_file_path = Some(path);
+                // Write all buffered raw chunks.
+                let chunks: Vec<Vec<u8>> = std::mem::take(&mut self.raw_chunks);
+                for chunk in &chunks {
+                    if let Some(ref mut file) = self.temp_file
+                        && let Err(error) = file.write_all(chunk)
+                    {
+                        self.fail_temp_file(error);
+                        self.raw_chunks = chunks;
+                        return;
+                    }
+                }
             }
-            Err(_) => {
-                // If temp file creation fails, keep buffering in memory.
-                // The snapshot will still work, just without a full-output path.
+            Err(error) => {
+                // An open failure (`wx` found a file, a full disk, an
+                // unwritable temp dir) never throws: the snapshot reports
+                // `Failed` with the reason and the truncated output stays
+                // (#10585, output-files.ts:56-61 @ fb0fe823).
+                self.temp_file_failed = Some(error.to_string());
             }
         }
     }
@@ -576,6 +701,7 @@ mod tests {
             max_bytes: 51200,
             max_rolling_bytes: 102400,
             temp_file_prefix: "rpi-test".to_string(),
+            ..Default::default()
         });
 
         // 4 lines with trailing newline: "line\nline\nline\nline\n"
@@ -598,6 +724,7 @@ mod tests {
             // Small rolling buffer to trigger trim easily.
             max_rolling_bytes: 50,
             temp_file_prefix: "rpi-test".to_string(),
+            ..Default::default()
         });
 
         // Feed enough data to exceed max_rolling_bytes * 2 = 100 bytes.
@@ -616,9 +743,10 @@ mod tests {
     fn test_temp_file_created_on_size() {
         let mut acc = OutputAccumulator::new(OutputAccumulatorOptions {
             max_lines: 2000,
-            max_bytes: 10, // tiny limit
+            max_bytes: 10,
             max_rolling_bytes: 20,
             temp_file_prefix: "rpi-test-tf".to_string(),
+            ..Default::default()
         });
 
         acc.append(b"this is more than ten bytes of output");
@@ -637,6 +765,88 @@ mod tests {
         }
     }
 
+    /// #10585 (output-accumulator.ts / output-files.ts @ fb0fe823): a temp
+    /// file that cannot be created never throws — the snapshot reports
+    /// `Failed` with the reason, the truncated tail stays, and the full
+    /// output falls back to the retained tail (marked truncated).
+    #[test]
+    fn test_temp_file_create_failure_reports_reason_and_keeps_output() {
+        let missing = std::env::temp_dir().join(format!(
+            "rpi-missing-output-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        assert!(!missing.exists());
+        let mut acc = OutputAccumulator::new(OutputAccumulatorOptions {
+            max_lines: 2000,
+            max_bytes: 10,
+            max_rolling_bytes: 20,
+            temp_file_prefix: "rpi-test-fail".to_string(),
+            output_dir_override: Some(missing.clone()),
+        });
+        acc.append(b"line one\nline two is longer than ten bytes\n");
+        acc.finish();
+        acc.close_temp_file();
+        let snap = acc.snapshot(true);
+        assert!(snap.truncation.truncated);
+        assert_eq!(snap.full_output_path, None, "no file was saved");
+        match snap.full_output_file {
+            Some(OutputFileResult::Failed { error }) => {
+                assert!(!error.is_empty(), "reason reported");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(
+            !snap.text.trim().is_empty(),
+            "truncated output stays: {:?}",
+            snap.text
+        );
+        let full = acc.read_full_output(100);
+        assert!(full.truncated, "{full:?}");
+        assert!(full.content.contains("bytes omitted"), "{full:?}");
+        // The rolling tail (20 bytes here) is all that is left.
+        assert!(full.content.ends_with("ten bytes\n"), "{full:?}");
+        // Nothing was written into the missing directory.
+        assert!(!missing.exists());
+    }
+
+    /// #12350/#12062 (`getRetainedText` @ fb0fe823): when the output ends in
+    /// one line longer than the rolling ceiling (plus blank lines), the
+    /// clipped snapshot would be empty — the end of that line is shown
+    /// instead of `(no output)` with a `[Showing lines 3-2 of 2]` footer.
+    #[test]
+    fn test_overlong_trailing_line_keeps_its_end_for_display() {
+        let mut acc = OutputAccumulator::new(OutputAccumulatorOptions {
+            max_lines: 2000,
+            max_bytes: 50,
+            max_rolling_bytes: 100,
+            temp_file_prefix: "rpi-test-long-line".to_string(),
+            output_dir_override: None,
+        });
+        acc.append(b"first\nsecond\n");
+        acc.append(&vec![b'x'; 600]);
+        acc.append(b"\n\n");
+        acc.finish();
+        acc.close_temp_file();
+        let snap = acc.snapshot(false);
+        if let Some(path) = &snap.full_output_path {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(snap.truncation.truncated);
+        let text = snap.text.trim();
+        assert!(!text.is_empty(), "the end of the long line shows: {snap:?}");
+        assert!(text.chars().all(|c| c == 'x'), "{text:?}");
+        assert!(
+            snap.text.ends_with("xxxx\n"),
+            "{:?} (the end of the line, then the blank line)",
+            snap.text
+        );
+        assert!(snap.truncation.last_line_partial, "{:?}", snap.truncation);
+    }
+
     #[test]
     fn test_temp_file_created_on_line_count() {
         let mut acc = OutputAccumulator::new(OutputAccumulatorOptions {
@@ -644,6 +854,7 @@ mod tests {
             max_bytes: 51200,
             max_rolling_bytes: 102400,
             temp_file_prefix: "rpi-test-tf".to_string(),
+            ..Default::default()
         });
 
         for i in 0..10 {
@@ -687,6 +898,7 @@ mod tests {
             max_bytes: 51200,
             max_rolling_bytes: 5, // tiny — forces trim mid-line
             temp_file_prefix: "rpi-test".to_string(),
+            ..Default::default()
         });
 
         // Feed a long line without newlines so trim cuts mid-line.

@@ -252,6 +252,128 @@ async fn boot_with(
     }
 }
 
+/// [`boot`] with inline extensions loaded into a FRESH host per session
+/// creation — the app.rs `create_runtime` shape, so every replacement
+/// session runs the extensions' `session_start` handlers on its own host.
+async fn boot_with_inline(
+    tmp: TempDir,
+    inline: Vec<rpi_ext_host::loader::InlineExtension>,
+) -> RpcSession {
+    let (runtime, provider, cwd) =
+        boot_runtime_with_inline(&tmp, FauxProviderOptions::default(), inline).await;
+    let (client_io, server_io) = tokio::io::duplex(1 << 16);
+    let (_read_half, stdin) = tokio::io::split(client_io);
+    let server_io = tokio::io::BufReader::new(server_io);
+    let buf = SharedBuf::default();
+    let writer_buf = buf.clone();
+    let handle =
+        tokio::spawn(async move { run_rpc_mode(runtime, server_io, Box::new(writer_buf)).await });
+    RpcSession {
+        provider,
+        tmp,
+        cwd,
+        stdin: Some(stdin),
+        buf,
+        cursor: 0,
+        handle: Some(handle),
+    }
+}
+
+/// [`boot_runtime_with`] variant whose factory builds a fresh
+/// `NativeExtensionHost` from `inline` for every session creation.
+async fn boot_runtime_with_inline(
+    tmp: &TempDir,
+    provider_options: FauxProviderOptions,
+    inline: Vec<rpi_ext_host::loader::InlineExtension>,
+) -> (
+    rpi::core::agent_session_runtime::AgentSessionRuntime,
+    Arc<FauxProvider>,
+    PathBuf,
+) {
+    use rpi_ext_host::host::NativeExtensionHost;
+    let cwd = tmp.path().join("cwd");
+    let agent_dir = tmp.path().join("agent");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let provider = FauxProvider::new(provider_options);
+    provider.set_responses(Vec::new());
+    let model: Model = provider.get_model(None).expect("faux model");
+    let model_runtime = rpi::core::model_runtime::ModelRuntime::create(CreateModelRuntimeOptions {
+        credentials: None,
+        auth_path: Some(agent_dir.join("auth.json")),
+        models_path: ModelsPathInput::Path(agent_dir.join("models.json")),
+        ..Default::default()
+    })
+    .await;
+    model_runtime
+        .register_native_provider(Arc::new(FauxAiProvider::new(provider.clone())))
+        .await
+        .expect("register faux provider");
+    let factory: CreateAgentSessionRuntimeFactory = {
+        let model_runtime = model_runtime.clone();
+        let model = model.clone();
+        let agent_dir = agent_dir.clone();
+        let inline = Arc::new(inline);
+        Arc::new(move |options: CreateRuntimeOptions| {
+            let model_runtime = model_runtime.clone();
+            let model = model.clone();
+            let agent_dir = agent_dir.clone();
+            let inline = inline.clone();
+            Box::pin(async move {
+                let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+                    cwd: options.cwd.clone(),
+                    agent_dir: Some(agent_dir.clone()),
+                    settings_manager: None,
+                    model_runtime: Some(model_runtime.clone()),
+                    extension_flag_values: Vec::new(),
+                    resource_loader_options: None,
+                })
+                .await?;
+                let host = NativeExtensionHost::new(&options.cwd.to_string_lossy());
+                let errors = host.load_inline(&inline).await;
+                assert!(errors.is_empty(), "{errors:?}");
+                let host = Arc::new(host);
+                let created = rpi::sdk::create_agent_session(rpi::sdk::CreateAgentSessionOptions {
+                    cwd: Some(options.cwd.clone()),
+                    agent_dir: Some(agent_dir.clone()),
+                    model_runtime: Some(model_runtime.clone()),
+                    model: Some(model),
+                    services: Some(services),
+                    session_manager: Some(options.session_manager),
+                    session_start_event: options.session_start_event,
+                    extension_host: Some(host.clone()),
+                    ..Default::default()
+                })
+                .await?;
+                rpi::core::extension_actions::bind_session_actions(&host, &created.session).await;
+                Ok(CreateAgentSessionRuntimeResult {
+                    session: created.session,
+                    services: created.services.expect("services passed through"),
+                    diagnostics: Vec::new(),
+                    model_fallback_message: created.model_fallback_message,
+                })
+            })
+        })
+    };
+    let session_manager = Arc::new(Mutex::new(
+        SessionManager::in_memory(Some(&cwd), NewSessionOptions::default())
+            .expect("in-memory session"),
+    ));
+    let runtime = create_agent_session_runtime(
+        factory,
+        CreateRuntimeOptions {
+            cwd: cwd.clone(),
+            agent_dir,
+            session_manager,
+            session_start_event: None,
+            project_trust_context: None,
+        },
+    )
+    .await
+    .expect("create runtime");
+    (runtime, provider, cwd)
+}
+
 /// Runtime half of [`boot`] (T18 tests that need a custom stdout writer):
 /// real `AgentSessionRuntime` + FauxProvider, in-memory session.
 async fn boot_runtime(
@@ -1008,6 +1130,72 @@ async fn entries_tree_fork_messages() {
 // Session replacement: new_session / clone / switch_session
 // ---------------------------------------------------------------------------
 
+/// #10470 / #12230 (rpc-mode.ts:323-336 @ fb0fe823, V110-02 FR-C R2):
+/// the RPC client receives the events emitted by `session_start` handlers —
+/// at startup and on every replacement — because the stream is subscribed
+/// before `bind_extensions`; the runtime callback is the only rebind, so
+/// `session_start` runs exactly once per session (one marker entry each).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_start_handler_events_reach_the_client_once_per_session() {
+    use rpi_ext_host::api::ExtensionApi;
+    use rpi_ext_host::loader::InlineExtension;
+    use rpi_ext_host::types as ext;
+
+    let tmp = TempDir::new();
+    let inline = vec![InlineExtension::Anonymous(Arc::new(|api: ExtensionApi| {
+        let api_for_handler = api.clone();
+        api.on(
+            ext::EVENT_SESSION_START,
+            Arc::new(move |_payload, _ctx| {
+                let api = api_for_handler.clone();
+                Box::pin(async move {
+                    api.append_entry("start-marker", None)
+                        .expect("append entry");
+                    Ok(Value::Null)
+                })
+            }),
+        )
+        .expect("on session_start");
+        Box::pin(async { Ok(()) })
+    }))];
+    let mut rpc = boot_with_inline(tmp, inline).await;
+
+    // Startup: the handler's entry reaches the client before any command.
+    let event = rpc.next_event("entry_appended").await;
+    assert_eq!(event["entry"]["customType"], "start-marker", "{event}");
+
+    // new_session: exactly one marker for the new session, delivered before
+    // the command's response.
+    rpc.send(&json!({"id": "n1", "type": "new_session"})).await;
+    let (response, events) = rpc.next_response_with_events(Some("n1")).await;
+    assert_eq!(response["success"], true, "{response}");
+    let markers: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "entry_appended" && e["entry"]["customType"] == "start-marker")
+        .collect();
+    assert_eq!(
+        markers.len(),
+        1,
+        "one session_start per replacement: {events:?}"
+    );
+
+    // fork: same for the forked session.
+    rpc.send(&json!({"id": "f1", "type": "fork", "entryId": "nope"}))
+        .await;
+    let (response, events) = rpc.next_response_with_events(Some("f1")).await;
+    let markers = events
+        .iter()
+        .filter(|e| e["type"] == "entry_appended" && e["entry"]["customType"] == "start-marker")
+        .count();
+    // A missing entry id errors without replacing the session: no marker.
+    if response["success"] == false {
+        assert_eq!(markers, 0, "{events:?}");
+    } else {
+        assert_eq!(markers, 1, "{events:?}");
+    }
+    rpc.close_and_wait().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_replacement_commands() {
     let mut rpc = start_rpc(vec![assistant("first answer")]).await;
@@ -1498,12 +1686,20 @@ async fn idle_extension_shutdown_starts_draining_without_eof() {
         );
         tokio::task::yield_now().await;
     }
-    host.core().create_context().shutdown().expect("shutdown");
-    let handle = rpc.handle.take().expect("rpc handle");
-    let code = tokio::time::timeout(Duration::from_secs(2), handle)
-        .await
-        .expect("idle shutdown must not wait for EOF")
-        .expect("join");
+    // The shutdown handler is bound by `bind_extensions`, which runs after
+    // the context actions are attached; a request that lands before it is
+    // bound is dropped (no handler yet), so keep asking until the mode
+    // acts on it — an idle shutdown must never wait for stdin EOF.
+    let mut handle = rpc.handle.take().expect("rpc handle");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let code = loop {
+        host.core().create_context().shutdown().expect("shutdown");
+        match tokio::time::timeout(Duration::from_millis(50), &mut handle).await {
+            Ok(joined) => break joined.expect("join"),
+            Err(_) if std::time::Instant::now() < deadline => continue,
+            Err(_) => panic!("idle shutdown must not wait for EOF"),
+        }
+    };
     assert_eq!(code, 0);
 }
 

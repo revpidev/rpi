@@ -293,6 +293,9 @@ pub async fn run_print_mode(
         exit_code = signal_code;
     }
     runtime.dispose().await;
+    // `killTrackedDetachedChildren()` (print-mode.ts @ fb0fe823, #11889):
+    // no running `bash` command may outlive the mode.
+    session.kill_tracked_shell_children();
     // `flushRawStdout` (print-mode.ts:167).
     out.flush();
     let _ = err.flush();

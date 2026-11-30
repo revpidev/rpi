@@ -427,7 +427,7 @@ fn register_sigint_restore() {
 /// channel; the run loop performs the shutdown.
 fn register_signal_handlers(shutdown_tx: watch::Sender<bool>) {
     #[cfg(not(unix))]
-    let _ = shutdown_tx;
+    let _ = &shutdown_tx;
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -5331,6 +5331,14 @@ impl InteractiveUi {
                     }),
                     bash_execution.full_output_path.clone(),
                 );
+                component.set_full_output_error(bash_execution.full_output_error.clone());
+                // `component.setExpanded(this.toolOutputExpanded)`
+                // (interactive-mode.ts:4123 @ fb0fe823, #12426): a `!`
+                // command re-rendered from history (after compaction,
+                // /reload, /resume or /tree) follows the Ctrl+O state like
+                // every other tool component instead of coming back
+                // collapsed.
+                component.set_expanded(*lock(&self.tool_output_expanded));
                 self.add_chat_child(Box::new(component));
             }
             AgentMessage::Custom(custom_message) => {
@@ -8478,6 +8486,11 @@ impl InteractiveMode {
         self.stop_interactive_tui(exit_output);
 
         self.runtime.dispose().await;
+        // `dispose()` only starts killing a running `!` command, which on
+        // Windows loses the race with exit; after the last await, so it also
+        // catches a shell spawned after the abort (#11889).
+        self.session.kill_tracked_shell_children();
+        crate::core::console_signals::mark_console_shutdown_complete();
 
         if let Some(resume_command) = format_resume_command(&self.session) {
             // Own line so the command can be selected with a triple-click
@@ -14104,7 +14117,10 @@ mod tests {
             b.select(
                 "t",
                 &["x".to_owned()],
-                Some(rpi_ext_host::api::UiDialogOptions { timeout: Some(40) }),
+                Some(rpi_ext_host::api::UiDialogOptions {
+                    timeout: Some(40),
+                    ..Default::default()
+                }),
             )
             .await
         });

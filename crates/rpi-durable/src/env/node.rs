@@ -410,6 +410,12 @@ fn resolve_shell_config(custom_shell_path: &Option<String>) -> Result<ShellConfi
                 return Ok(bash_shell_config(candidate));
             }
         }
+        // Must precede the generic bash.exe lookup, which usually finds the
+        // WSL launcher in System32 first (node.ts:255-263 @ fb0fe823,
+        // #12408).
+        if let Some(git_bash) = find_git_bash_of_git_on_path() {
+            return Ok(bash_shell_config(&git_bash));
+        }
         if let Some(found) = find_on_path("bash.exe") {
             return Ok(bash_shell_config(&found));
         }
@@ -436,6 +442,53 @@ fn resolve_shell_config(custom_shell_path: &Option<String>) -> Result<ShellConfi
         args: vec!["-c".to_string()],
         command_transport: CommandTransport::Argv,
     })
+}
+
+/// `findGitBashOfGitOnPath` (node.ts:205-213 @ fb0fe823, #12408): the
+/// `<root>\\bin\\bash.exe` launcher of the Git for Windows installation
+/// whose `git.exe` is on PATH, from `git var GIT_SHELL_PATH` (Git 2.47+).
+/// Windows only in effect; the pure mapping is
+/// [`git_bash_from_git_shell_path`]. Kept in sync with
+/// `crates/rpi/src/tools/bash.rs`.
+fn find_git_bash_of_git_on_path() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let git = find_on_path("git.exe")?;
+    let output = std::process::Command::new(&git)
+        .args(["var", "GIT_SHELL_PATH"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let git_shell = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let bash = git_bash_from_git_shell_path(&git_shell)?;
+    path_exists_blocking(&bash).then_some(bash)
+}
+
+/// Git for Windows reports its POSIX shell as `<root>/usr/bin/sh.exe`
+/// (node.ts:203-204 @ fb0fe823).
+const GIT_FOR_WINDOWS_SHELL_SUFFIX: &str = "\\usr\\bin\\sh.exe";
+
+/// From Git's reported shell path to the `<root>\\bin\\bash.exe` launcher
+/// (`win32.normalize` + suffix check); `None` when the report is not a Git
+/// for Windows shell.
+fn git_bash_from_git_shell_path(git_shell: &str) -> Option<String> {
+    let unified = git_shell.trim().replace('/', "\\");
+    let segments: Vec<&str> = unified.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+    let normalized = segments.join("\\");
+    if !normalized
+        .to_lowercase()
+        .ends_with(&GIT_FOR_WINDOWS_SHELL_SUFFIX.to_lowercase())
+    {
+        return None;
+    }
+    let root = &normalized[..normalized.len() - GIT_FOR_WINDOWS_SHELL_SUFFIX.len()];
+    Some(format!("{root}\\bin\\bash.exe"))
 }
 
 /// `PATH` lookup (upstream `findBashOnPath`).
@@ -2045,6 +2098,23 @@ async fn list_files_in(
 
 #[cfg(test)]
 mod legacy_wsl_tests {
+    use super::git_bash_from_git_shell_path;
+
+    /// #12408 (`findGitBashOfGitOnPath`, node.ts:205-213 @ fb0fe823): Git's
+    /// report maps to the `<root>\bin\bash.exe` launcher; anything else is
+    /// not a Git for Windows shell.
+    #[test]
+    fn git_bash_from_git_shell_path_maps_to_the_launcher() {
+        assert_eq!(
+            git_bash_from_git_shell_path("D:\\Tools\\Git\\usr\\bin\\sh.exe\n").as_deref(),
+            Some("D:\\Tools\\Git\\bin\\bash.exe")
+        );
+        assert_eq!(
+            git_bash_from_git_shell_path("C:/Git/usr/bin/sh.exe").as_deref(),
+            Some("C:\\Git\\bin\\bash.exe")
+        );
+        assert_eq!(git_bash_from_git_shell_path("/usr/bin/bash.exe"), None);
+    }
     use super::is_legacy_wsl_bash_path_with_root;
 
     #[test]

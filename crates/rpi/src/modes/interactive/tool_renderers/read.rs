@@ -263,9 +263,27 @@ fn format_read_result(
     show_images: bool,
     is_error: bool,
 ) -> String {
-    // read.ts:178-180: collapsed, non-error results render nothing.
+    // `details.imageUnsupportedByModel` (read.ts:118-124 @ fb0fe823,
+    // #12131): the image was read under a model without image input — the
+    // model saw a placeholder. Shown in warning color, also when collapsed.
+    let image_unsupported_by = result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("imageUnsupportedByModel"))
+        .and_then(Value::as_str)
+        .filter(|model_id| !model_id.is_empty())
+        .map(str::to_owned);
+    let image_warning = match &image_unsupported_by {
+        Some(model_id) => theme.fg(
+            "warning",
+            &format!("\n[{model_id} does not support images; it saw a placeholder instead]"),
+        ),
+        None => String::new(),
+    };
+    // read.ts:122-124: collapsed, non-error results render only that
+    // warning.
     if !options.expanded && !is_error {
-        return String::new();
+        return image_warning;
     }
 
     let raw_path = read_render_path(args);
@@ -371,6 +389,8 @@ fn format_read_result(
             ));
         }
     }
+    // read.ts:153: the image warning closes the expanded output too.
+    text.push_str(&image_warning);
     text
 }
 
@@ -1224,6 +1244,77 @@ mod tests {
             )
             .expect("result component");
         assert!(!strip_escape_sequences(&component.render(80).join("\n")).contains("Truncated"));
+    }
+
+    /// #12131 (read.ts:118-124 @ fb0fe823): a result stored under a
+    /// text-only model shows the placeholder warning — in warning color,
+    /// also when the result is collapsed.
+    #[test]
+    fn result_shows_image_unsupported_warning_from_details() {
+        let theme = theme();
+        let state = RendererStateSlot::default();
+        let renderer = ReadToolRenderer;
+        let mut ctx = context(&state);
+        ctx.args = json!({"path": "img.png"});
+        ctx.is_partial = false;
+        let result = result_with(
+            "Read image file [image/png]",
+            Some(json!({ "imageUnsupportedByModel": "text-only-1" })),
+        );
+        // Collapsed: the warning alone (a plain Text keeps it verbatim).
+        let component = renderer
+            .render_result(
+                &result,
+                ResultRenderOptions {
+                    expanded: false,
+                    is_partial: false,
+                },
+                &theme,
+                &ctx,
+            )
+            .expect("component");
+        let rendered = pad_trim(&component.render(80).join("\n"));
+        assert!(
+            rendered
+                .contains("[text-only-1 does not support images; it saw a placeholder instead]"),
+            "{rendered:?}"
+        );
+        assert!(
+            !rendered.contains("Read image file"),
+            "collapsed shows only the warning: {rendered:?}"
+        );
+        // Expanded: the output plus the warning at the end.
+        let component = renderer
+            .render_result(
+                &result,
+                ResultRenderOptions {
+                    expanded: true,
+                    is_partial: false,
+                },
+                &theme,
+                &ctx,
+            )
+            .expect("component");
+        let rendered = pad_trim(&component.render(80).join("\n"));
+        let read_at = rendered.find("Read image file").expect("output");
+        let warn_at = rendered
+            .find("[text-only-1 does not support images; it saw a placeholder instead]")
+            .expect("warning");
+        assert!(read_at < warn_at, "{rendered:?}");
+        // No details (vision model): nothing, collapsed.
+        let result = result_with("Read image file [image/png]", None);
+        let component = renderer
+            .render_result(
+                &result,
+                ResultRenderOptions {
+                    expanded: false,
+                    is_partial: false,
+                },
+                &theme,
+                &ctx,
+            )
+            .expect("component");
+        assert!(component.render(80).is_empty());
     }
 
     // --- renderResult: image branch -------------------------------------------

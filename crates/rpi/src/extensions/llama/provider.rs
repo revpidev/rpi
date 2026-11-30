@@ -46,8 +46,9 @@ use super::client::{
 /// `LLAMA_PROVIDER_ID` (provider.ts:13).
 pub const LLAMA_PROVIDER_ID: &str = "llama.cpp";
 
-/// `DEFAULT_LLAMA_SERVER_URL` (provider.ts:14).
-pub const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8080";
+/// `DEFAULT_LLAMA_SERVER_URL` (provider.ts:25 @ fb0fe823): the llama-server
+/// default port (9931 since #12001; 8080 before).
+pub const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:9931";
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())

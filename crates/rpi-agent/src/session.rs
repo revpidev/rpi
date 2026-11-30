@@ -1226,6 +1226,7 @@ mod tests {
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
                 timestamp: 1,
                 exclude_from_context: None,
             }),

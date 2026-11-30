@@ -1534,10 +1534,10 @@ async fn execute_tool_calls_sequential(
         emit_tool_result_message(&tool_result_message, emit).await;
         finalized_calls.push(finalized);
         messages.push(tool_result_message);
-
-        if is_aborted(signal) {
-            break;
-        }
+        // No `break` on abort (#9986, agent-loop.ts @ fb0fe823): the calls
+        // that have not started yet each get their start event and the
+        // immediate "Operation aborted" result, so none is left without a
+        // result in the session.
     }
 
     ExecutedToolCallBatch {
@@ -1597,18 +1597,16 @@ async fn execute_tool_calls_parallel(
                 };
                 emit_tool_execution_end(&finalized, emit).await;
                 slots.push(Some(finalized));
-                if is_aborted(signal) {
-                    break;
-                }
+                // No `break` on abort: every remaining call still gets its
+                // `tool_execution_start` and a result (#9986, agent-loop.ts
+                // @ fb0fe823) — `prepare_tool_call` answers an aborted
+                // signal immediately, without a tool lookup or hook.
                 continue;
             }
             Preparation::Prepared(prepared) => {
                 let index = slots.len();
                 slots.push(None);
                 deferred.push((index, prepared));
-                if is_aborted(signal) {
-                    break;
-                }
             }
         }
     }
@@ -1737,6 +1735,15 @@ async fn prepare_tool_call(
     before_tool_call: &Option<BeforeToolCallFn>,
     signal: &Option<CancellationToken>,
 ) -> Preparation {
+    // Once aborted, skip preparation and the hooks; callers still record
+    // this result, so no call is left without one (#9986, agent-loop.ts
+    // :725-732 @ fb0fe823).
+    if is_aborted(signal) {
+        return Preparation::Immediate {
+            result: create_error_tool_result("Operation aborted".to_owned()),
+            is_error: true,
+        };
+    }
     let Some(tool) = current_context
         .tools
         .as_ref()

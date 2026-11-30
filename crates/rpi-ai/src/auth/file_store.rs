@@ -747,6 +747,16 @@ impl CredentialStore for FileCredentialStore {
             )
             .await?;
         *self.data.write().await = snapshot;
+        // auth-storage.ts:474-476 @ fb0fe823 (#12164): command results are
+        // cached for the process. Saving a `!command` key, even the same one,
+        // runs it again, so signing in to a secrets manager and saving the
+        // key again recovers from an earlier failure.
+        if let Some(Credential::ApiKey(api_key)) = &credential
+            && let Some(key) = &api_key.key
+            && super::config_value::is_command_config_value(key)
+        {
+            super::config_value::clear_config_value_cache_entry(key);
+        }
         Ok(credential)
     }
 
@@ -919,6 +929,61 @@ mod tests {
         assert_eq!(
             storage.read("anthropic", None).await.expect("read"),
             Some(api_key_credential("command-key"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #12164 (auth-storage.ts:474-476 @ fb0fe823): saving a `!command`
+    /// key — even the very same one — forgets its cached result, so the next
+    /// read runs the command again instead of reusing an earlier failure.
+    #[tokio::test]
+    async fn saving_a_command_key_runs_it_again() {
+        let dir = temp_dir();
+        let auth_path = dir.join("auth.json");
+        let script = dir.join("key.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let command = format!("!{}", script.display());
+        write_auth_json(
+            &auth_path,
+            json!({ "anthropic": { "type": "api_key", "key": command } }),
+        );
+        let storage = FileCredentialStore::new(&auth_path);
+        // First read: the command fails, the key does not resolve.
+        let failed = storage.read("anthropic", None).await.expect("read");
+        assert!(
+            matches!(&failed, Some(Credential::ApiKey(key)) if key.key.is_none()),
+            "{failed:?}"
+        );
+        // The failure is cached: a plain read keeps failing…
+        std::fs::write(&script, "#!/bin/sh\nprintf 'recovered-key'\n").expect("script");
+        let still_failed = storage.read("anthropic", None).await.expect("read");
+        assert!(matches!(&still_failed, Some(Credential::ApiKey(key)) if key.key.is_none()));
+        // …until the same command is saved again.
+        storage
+            .modify(
+                "anthropic",
+                modify_fn(move |_current| {
+                    let command = command.clone();
+                    Ok(Some(Credential::ApiKey(ApiKeyCredential {
+                        key: Some(command),
+                        env: None,
+                    })))
+                }),
+                None,
+            )
+            .await
+            .expect("modify");
+        let recovered = storage.read("anthropic", None).await.expect("read");
+        assert_eq!(
+            recovered,
+            Some(api_key_credential("recovered-key")),
+            "the saved command ran again"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

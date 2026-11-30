@@ -22,9 +22,11 @@
 //!   (requirements §4.5: always ignore node_modules/.git, matching
 //!   upstream's
 //!   custom-operations ignore list at find.ts:165).
-//! - A pattern containing `/` switches to full-path matching and gets a
-//!   `**/` prefix unless it starts with `/` or `**/` or equals `**`
-//!   (find.ts:246-252). Otherwise the pattern matches the basename.
+//! - A leading `./` in the pattern is dropped (#12020); a pattern
+//!   containing `/` switches to full-path matching and is anchored at the
+//!   search path like grep's `glob` (#12066): `src/*.ts` finds `src/a.ts`
+//!   but not `pkg/src/b.ts`, `**/src/*.ts` finds both, and an absolute
+//!   pattern is matched as given. Otherwise the pattern matches the basename.
 //! - Directories are reported with a trailing `/`; results are relative to
 //!   the search directory.
 //! - Walk errors fail the search only when nothing was found (fd exits
@@ -220,18 +222,20 @@ fn run_walk(
         )));
     }
 
-    // --full-path + `**/` prefixing for path-containing patterns
-    // (find.ts:243-252).
-    let full_path = pattern.contains('/');
-    let effective_pattern =
-        if full_path && !pattern.starts_with('/') && !pattern.starts_with("**/") && pattern != "**"
-        {
-            format!("**/{pattern}")
-        } else {
-            pattern.to_string()
-        };
+    // fd's full paths never contain "/./", so "./src/*.ts" would find
+    // nothing; drop every leading "./" (find.ts:210-211 @ fb0fe823, #12020).
+    let mut effective_pattern = pattern.trim_start_matches("./");
+    while let Some(rest) = effective_pattern.strip_prefix("./") {
+        effective_pattern = rest;
+    }
+    let full_path = effective_pattern.contains('/');
+    // A relative path pattern is anchored at the search path, like grep's
+    // glob (#12066, find.ts:212-217 @ fb0fe823): 'src/*.ts' finds 'src/a.ts'
+    // but not 'pkg/src/b.ts'; '**/src/*.ts' finds both. Absolute patterns
+    // are matched as given.
+    let absolute_pattern = full_path && Path::new(effective_pattern).is_absolute();
     // fd glob semantics: `*` does not cross `/`, `**` does.
-    let matcher = GlobBuilder::new(&effective_pattern)
+    let matcher = GlobBuilder::new(effective_pattern)
         .literal_separator(true)
         .build()
         .map_err(|e| AgentError::Message(e.to_string()))?
@@ -274,13 +278,20 @@ fn run_walk(
             continue;
         }
         let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-        // fd --glob matches the basename by default, the full (absolute, as
-        // displayed) path with --full-path; directories match without their
+        // fd --glob matches the basename by default; with --full-path a
+        // relative path pattern matches the path relative to the search
+        // path (the glob-escaped search prefix upstream adds), an absolute
+        // pattern the absolute path; directories match without their
         // trailing separator.
-        let matched = if full_path {
+        let matched = if !full_path {
+            matcher.is_match(entry.file_name())
+        } else if absolute_pattern {
             matcher.is_match(entry.path())
         } else {
-            matcher.is_match(entry.file_name())
+            match entry.path().strip_prefix(search_path) {
+                Ok(relative) => matcher.is_match(relative),
+                Err(_) => false,
+            }
         };
         if !matched {
             continue;
@@ -552,6 +563,54 @@ mod tests {
     fn relativize_normalizes_backslashes_to_posix() {
         let result = relativize_find_result_path("sub\\file.txt", "/foo/bar");
         assert_eq!(result, "sub/file.txt");
+    }
+
+    /// #12066 / #12020 (find.ts:205-245 @ fb0fe823): path patterns are
+    /// anchored at the search path, `**/` reaches any depth, a leading `./`
+    /// is ignored, and basename patterns match at any depth.
+    #[test]
+    fn path_patterns_are_anchored_at_the_search_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rpi-find-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        for relative in ["src/a.ts", "pkg/src/b.ts", "src/deep/c.ts", "notes.md"] {
+            let path = tmp.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(&path, "x").expect("write");
+        }
+        let run = |pattern: &str| {
+            run_walk(pattern, &tmp, 100.0, &CancellationToken::new())
+                .expect("walk")
+                .results
+        };
+        // Anchored: `src/*.ts` finds `src/a.ts` only (not `pkg/src/b.ts`,
+        // not the deeper file).
+        assert_eq!(run("src/*.ts"), vec!["src/a.ts"]);
+        // `**/src/*.ts` matches at any depth.
+        let mut both = run("**/src/*.ts");
+        both.sort();
+        assert_eq!(both, vec!["pkg/src/b.ts", "src/a.ts"]);
+        // `src/**/*.ts` reaches the deeper file.
+        let mut deep = run("src/**/*.ts");
+        deep.sort();
+        assert_eq!(deep, vec!["src/a.ts", "src/deep/c.ts"]);
+        // A leading `./` is ignored (#12020).
+        assert_eq!(run("./src/*.ts"), vec!["src/a.ts"]);
+        assert_eq!(run("././src/*.ts"), vec!["src/a.ts"]);
+        // Basename patterns still match at any depth.
+        let mut any = run("*.ts");
+        any.sort();
+        assert_eq!(any, vec!["pkg/src/b.ts", "src/a.ts", "src/deep/c.ts"]);
+        assert_eq!(run("*.md"), vec!["notes.md"]);
+        // An absolute pattern is matched as given.
+        let absolute = format!("{}/src/*.ts", tmp.display());
+        assert_eq!(run(&absolute), vec!["src/a.ts"]);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]

@@ -789,7 +789,10 @@ fn find_login_provider_options(
     runtime
         .get_providers()
         .iter()
-        .flat_map(|provider| AuthSelectorProvider::from_provider(provider, None))
+        .flat_map(|provider| {
+            let (status, unresolved) = AuthSelectorProvider::status_for(runtime, provider.id());
+            AuthSelectorProvider::from_provider_with_stored(provider, status, unresolved)
+        })
         .filter(|provider| {
             provider.id.to_lowercase() == normalized || provider.name.to_lowercase() == normalized
         })
@@ -1624,14 +1627,12 @@ fn show_login_auth_type_selector(
             .iter()
             .find(|provider| provider.id() == RADIUS_PROVIDER_ID)
             .and_then(|provider| {
-                AuthSelectorProvider::from_provider(
-                    provider,
-                    ui.session()
-                        .model_runtime()
-                        .get_provider_auth_status(provider.id()),
-                )
-                .into_iter()
-                .find(|option| option.auth_type == AuthType::Oauth)
+                let runtime = ui.session().model_runtime().clone();
+                let (status, unresolved) =
+                    AuthSelectorProvider::status_for(&runtime, provider.id());
+                AuthSelectorProvider::from_provider_with_stored(provider, status, unresolved)
+                    .into_iter()
+                    .find(|option| option.auth_type == AuthType::Oauth)
             })
     } else {
         None
@@ -2336,12 +2337,17 @@ impl InteractiveUi {
         auth_type: Option<AuthType>,
         initial_search_input: Option<String>,
     ) {
-        let providers: Vec<AuthSelectorProvider> = ui
-            .session()
-            .model_runtime()
+        let runtime = ui.session().model_runtime().clone();
+        let providers: Vec<AuthSelectorProvider> = runtime
             .get_providers()
             .iter()
-            .flat_map(|provider| AuthSelectorProvider::from_provider(provider, None))
+            .flat_map(|provider| {
+                // The row carries the cached auth status (configured /
+                // stored-but-unresolved, #12164).
+                let (status, unresolved) =
+                    AuthSelectorProvider::status_for(&runtime, provider.id());
+                AuthSelectorProvider::from_provider_with_stored(provider, status, unresolved)
+            })
             .filter(|provider| auth_type.is_none_or(|kind| provider.auth_type == kind))
             .collect();
         if providers.is_empty() {
@@ -2417,6 +2423,7 @@ impl InteractiveUi {
                         source: Some("stored credential".to_string()),
                         kind,
                     }),
+                    unresolved: false,
                     subscription: None,
                 }
             })
@@ -2825,6 +2832,9 @@ impl InteractiveUi {
                                 .as_ref()
                                 .map(|path| path.to_string_lossy().into_owned()),
                         );
+                        // Truncated without a saved file: the note says why
+                        // (#10585).
+                        lock(&component).set_full_output_error(result.full_output_error.clone());
                         session.record_bash_result(&command, &result, exclude_from_context);
                         if let Some(ui) = &ui {
                             *lock(&ui.bash_component) = None;
@@ -2844,6 +2854,7 @@ impl InteractiveUi {
                             cancelled: false,
                             truncated: false,
                             full_output_path: None,
+                            full_output_error: None,
                         };
                         session.record_bash_result(&command, &result, exclude_from_context);
                         if let Some(ui) = &ui {
@@ -2911,6 +2922,7 @@ impl InteractiveUi {
                             .full_output_path
                             .map(|path| path.to_string_lossy().into_owned()),
                     );
+                    lock(&component).set_full_output_error(result.full_output_error.clone());
                     // Local execute_bash already records the result
                     // (agent-session.rs:2076); upstream records it explicitly
                     // (interactive-mode.ts:5967).

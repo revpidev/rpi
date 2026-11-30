@@ -960,6 +960,7 @@ mod tests {
             method_name: None,
             method_login: true,
             status: None,
+            unresolved: false,
             subscription,
         }
     }

@@ -103,6 +103,8 @@ pub struct BashExecutionComponent {
     loader: Arc<Mutex<Loader>>,
     truncation_result: Option<TruncationResult>,
     full_output_path: Option<String>,
+    /// Why the full output could not be saved (`fullOutputError`, #10585).
+    full_output_error: Option<String>,
     expanded: bool,
     content_container: Container,
     top_border: DynamicBorder,
@@ -138,7 +140,10 @@ impl BashExecutionComponent {
         };
 
         // Loader (bash-execution.ts:54-61).
-        let loader_message = format!("Running... ({} to cancel)", key_text("tui.select.cancel"));
+        // #12518 (bash-execution.ts @ fb0fe823): the hint names the
+        // configured `app.interrupt` key, the one that really cancels a
+        // running `!` command, not `tui.select.cancel`.
+        let loader_message = format!("Running... ({} to cancel)", key_text("app.interrupt"));
         let loader = Loader::new(
             render_handle,
             {
@@ -167,6 +172,7 @@ impl BashExecutionComponent {
             loader: Arc::new(Mutex::new(loader)),
             truncation_result: None,
             full_output_path: None,
+            full_output_error: None,
             expanded: false,
             content_container: Container::new(),
             top_border,
@@ -238,6 +244,13 @@ impl BashExecutionComponent {
             loader.stop();
         }
 
+        self.update_display();
+    }
+
+    /// Record why the full output could not be saved (`fullOutputError`,
+    /// #10585); shown with the truncation note on the next display update.
+    pub fn set_full_output_error(&mut self, error: Option<String>) {
+        self.full_output_error = error;
         self.update_display();
     }
 
@@ -357,11 +370,18 @@ impl BashExecutionComponent {
             // truncation) (bash-execution.ts:195-199).
             let was_truncated = self.truncation_result.as_ref().is_some_and(|t| t.truncated)
                 || context_truncation.truncated;
-            if was_truncated && let Some(path) = &self.full_output_path {
-                status_parts.push(
-                    self.theme
-                        .fg("warning", &format!("Output truncated. Full output: {path}")),
-                );
+            // `bashTruncationNote` (messages.ts:103-107 @ fb0fe823): the
+            // file, or why it could not be saved, or the bare notice — the
+            // truncated output stays visible either way (#10585).
+            if was_truncated {
+                let note = if let Some(path) = &self.full_output_path {
+                    format!("Output truncated. Full output: {path}")
+                } else if let Some(error) = &self.full_output_error {
+                    format!("Output truncated. Could not save the full output: {error}")
+                } else {
+                    "Output truncated".to_owned()
+                };
+                status_parts.push(self.theme.fg("warning", &note));
             }
 
             if !status_parts.is_empty() {
@@ -579,6 +599,50 @@ mod tests {
         );
         let stripped = strip_ansi(&component.render(100).join("\n"));
         assert!(stripped.contains("Output truncated. Full output: /tmp/full.log"));
+    }
+
+    /// #10585 (`bashTruncationNote`, messages.ts:103-107 @ fb0fe823): a
+    /// truncated output whose full output could not be saved says why, and
+    /// a truncation without a file still gets the bare notice.
+    #[test]
+    fn truncation_warning_names_a_failed_full_output_save() {
+        let truncated = TruncationResult {
+            content: "tail".into(),
+            truncated: true,
+            truncated_by: None,
+            total_lines: 0,
+            total_bytes: 0,
+            output_lines: 0,
+            output_bytes: 0,
+            last_line_partial: false,
+            first_line_exceeds_limit: false,
+            max_lines: 0,
+            max_bytes: 0,
+        };
+        let mut with_error = component(false);
+        with_error.append_output("tail");
+        with_error.set_complete(Some(0), false, Some(truncated.clone()), None);
+        with_error.set_full_output_error(Some("No space left on device (os error 28)".into()));
+        let stripped = strip_ansi(&with_error.render(100).join("\n"));
+        assert!(
+            stripped.contains(
+                "Output truncated. Could not save the full output: No space left on device (os error 28)"
+            ),
+            "{stripped}"
+        );
+        assert!(
+            stripped.contains("tail"),
+            "the truncated output stays visible"
+        );
+
+        let mut bare = component(false);
+        bare.append_output("tail");
+        bare.set_complete(Some(0), false, Some(truncated), None);
+        bare.set_full_output_error(None);
+        let component = bare;
+        let stripped = strip_ansi(&component.render(100).join("\n"));
+        assert!(stripped.contains("Output truncated"), "{stripped}");
+        assert!(!stripped.contains("Full output:"), "{stripped}");
     }
 
     #[test]

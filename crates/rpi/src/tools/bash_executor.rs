@@ -36,6 +36,10 @@ pub struct BashResult {
     pub truncated: bool,
     /// Path to temp file containing full output, if created.
     pub full_output_path: Option<PathBuf>,
+    /// Why the full output could not be saved to a temp file, when it was
+    /// truncated and saving failed (`fullOutputError`, bash-executor.ts @
+    /// fb0fe823, #10585): the truncated output is kept and says so.
+    pub full_output_error: Option<String>,
 }
 
 /// Callback for streaming sanitized output chunks.
@@ -59,6 +63,8 @@ struct OutputState {
     total_bytes: usize,
     temp_file_path: Option<PathBuf>,
     temp_file: Option<File>,
+    /// The first temp-file failure; a partial file is removed (#10585).
+    temp_file_error: Option<String>,
     /// Streaming UTF-8 decoder state.
     pending: Vec<u8>,
     /// Unfinished escape sequence at the end of the previous chunk,
@@ -70,23 +76,48 @@ impl OutputState {
     /// Ensure a temp file exists, flushing buffered chunks into it
     /// (bash-executor.ts:64-74).
     fn ensure_temp_file(&mut self) {
-        if self.temp_file_path.is_some() {
+        if self.temp_file_path.is_some() || self.temp_file_error.is_some() {
             return;
         }
         // Every output file goes through the shared helper so the temp
         // location and the 0600 mode are defined in one place
         // (`createOutputFileStream`, output-files.ts:31-34).
         match crate::utils::output_files::create_output_file_stream("rpi-bash", ".log") {
-            Ok((path, mut file)) => {
-                for chunk in &self.output_chunks {
-                    let _ = file.write_all(chunk.as_bytes());
-                }
+            Ok((path, file)) => {
                 self.temp_file = Some(file);
                 self.temp_file_path = Some(path);
+                let chunks: Vec<String> = std::mem::take(&mut self.output_chunks);
+                for chunk in &chunks {
+                    self.write_temp_file(chunk.as_bytes());
+                }
+                self.output_chunks = chunks;
             }
-            Err(_) => {
-                // If temp file creation fails, keep buffering in memory.
+            Err(error) => {
+                // An open failure never throws (bash-executor.ts @
+                // fb0fe823, #10585): the result reports why the full output
+                // could not be saved and keeps the truncated output.
+                self.temp_file_error = Some(error.to_string());
             }
+        }
+    }
+
+    /// Write to the temp file; the first write failure drops the partial
+    /// file and records the reason (`OutputFileStream`, output-files.ts).
+    fn write_temp_file(&mut self, bytes: &[u8]) {
+        if let Some(ref mut file) = self.temp_file
+            && let Err(error) = file.write_all(bytes)
+        {
+            self.fail_temp_file(error);
+        }
+    }
+
+    fn fail_temp_file(&mut self, error: std::io::Error) {
+        if self.temp_file_error.is_none() {
+            self.temp_file_error = Some(error.to_string());
+        }
+        self.temp_file = None;
+        if let Some(path) = self.temp_file_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -103,9 +134,7 @@ impl OutputState {
             self.ensure_temp_file();
         }
 
-        if let Some(ref mut file) = self.temp_file {
-            let _ = file.write_all(text.as_bytes());
-        }
+        self.write_temp_file(text.as_bytes());
 
         // Rolling buffer (bash-executor.ts:93-99).
         self.output_chunks.push(text.clone());
@@ -162,6 +191,7 @@ pub async fn execute_bash(
         total_bytes: 0,
         temp_file_path: None,
         temp_file: None,
+        temp_file_error: None,
         pending: Vec::new(),
         pending_ansi: String::new(),
     }));
@@ -217,13 +247,17 @@ pub async fn execute_bash(
         st.ensure_temp_file();
     }
 
-    // Flush temp file.
-    if let Some(mut file) = st.temp_file.take() {
-        let _ = file.flush();
+    // Flush temp file: a failed flush (delayed ENOSPC/EDQUOT) reports why
+    // the full output could not be saved and removes the partial file.
+    if let Some(mut file) = st.temp_file.take()
+        && let Err(error) = file.flush()
+    {
+        st.fail_temp_file(error);
     }
 
     let cancelled = options.signal.is_cancelled();
     let full_output_path = st.temp_file_path.take();
+    let full_output_error = st.temp_file_error.take();
 
     match exec_result {
         Ok(exit_code) => Ok(BashResult {
@@ -236,6 +270,7 @@ pub async fn execute_bash(
             cancelled,
             truncated: truncation_result.truncated,
             full_output_path,
+            full_output_error,
         }),
         Err(BashExecError::Aborted) => {
             // Abort → return cancelled result (bash-executor.ts:130-148).
@@ -249,6 +284,7 @@ pub async fn execute_bash(
                 cancelled: true,
                 truncated: truncation_result.truncated,
                 full_output_path,
+                full_output_error,
             })
         }
         Err(e) => Err(e),

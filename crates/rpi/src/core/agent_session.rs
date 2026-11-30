@@ -80,7 +80,6 @@ use crate::core::skills::strip_frontmatter;
 use crate::core::system_prompt::{BuildSystemPromptOptions, build_system_prompt};
 use crate::core::usage_totals::{UsageTotals, add_stored_entry_usage, create_usage_totals};
 use crate::error::RpiError;
-use crate::tools::bash::create_local_bash_operations;
 use crate::tools::bash_executor::{BashExecutorOptions, BashResult, execute_bash};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -562,9 +561,20 @@ struct AgentSessionInner {
     /// (for example MCP tools of servers still connecting). Activated when
     /// they register (agent-session.ts `_pendingToolNames`).
     pending_tool_names: Mutex<HashSet<String>>,
+    /// `trackedDetachedChildPids` (shell.ts:230 @ fb0fe823, #11889): the
+    /// shells this session's bash tool / `!` commands spawned and have not
+    /// seen exit; [`Self::kill_tracked_shell_children`] runs on the mode's
+    /// exit path so no command outlives the session.
+    shell_tracker: crate::tools::bash::ShellTracker,
     /// Names the branch explicitly removed: a late registration must not
     /// re-activate them on `defaultActive` (bd3c9b823).
     suppressed_tool_names: Mutex<HashSet<String>>,
+    /// `_restoredToolNames` (agent-session.ts:482 @ fb0fe823, #11996): the
+    /// restored or reloaded loadout that `pending_tool_names` belongs to —
+    /// a later loadout that deactivates one of THESE drops the pending
+    /// tools; one that only deactivates tools outside it (an extension's
+    /// own loader tool hidden at `session_start`) keeps them.
+    restored_tool_names: Mutex<HashSet<String>>,
     /// `ToolDefinitionEntry` registry (agent-session.ts:2460 `_toolDefinitions`).
     tool_definitions: Mutex<OrderedMap<ToolDefinitionEntry>>,
     /// `_hiddenDeclarations` (agent-session.ts:452-453 @ b4afdddf): declared
@@ -1049,7 +1059,9 @@ impl AgentSession {
             }),
             tool_registry: Mutex::new(OrderedMap::default()),
             pending_tool_names: Mutex::new(HashSet::new()),
+            shell_tracker: crate::tools::bash::ShellTracker::default(),
             suppressed_tool_names: Mutex::new(HashSet::new()),
+            restored_tool_names: Mutex::new(HashSet::new()),
             tool_definitions: Mutex::new(OrderedMap::default()),
             hidden_declarations: Mutex::new(HashSet::new()),
             tool_exposure_overrides: Mutex::new(HashMap::new()),
@@ -2989,6 +3001,7 @@ impl AgentSession {
                 auto_resize_images: Some(settings.get_image_auto_resize()),
                 shell_command_prefix: settings.get_shell_command_prefix(),
                 shell_path: settings.get_shell_path(),
+                shell_tracker: Some(self.inner.shell_tracker.clone()),
             }
         };
         crate::tools::create_builtin_tools(
@@ -3477,16 +3490,41 @@ impl AgentSession {
             .map(|reaches| reaches(&input))
     }
 
+    /// The restored/reloaded tool names that are not registered yet (MCP
+    /// tools of servers still connecting); they become active when they
+    /// register. Read-only diagnostics companion of
+    /// [`Self::set_active_tools_by_name`]'s bookkeeping.
+    #[doc(hidden)]
+    pub fn pending_tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.inner.pending_tool_names)
+            .iter()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
     /// `setActiveToolsByName` (agent-session.ts:1488-1496 @ b4afdddf).
     /// A user/API call replaces the restored loadout, so any pending/suppressed
     /// state from the transcript restore no longer applies.
     pub fn set_active_tools_by_name(&self, tool_names: Vec<String>) {
         // Upstream keeps restored pending names when the new loadout only
-        // adds tools; deactivating a current tool clears them. Explicitly
+        // adds tools, and also when it only deactivates tools outside the
+        // restored loadout (#11996, agent-session.ts:1612-1617 @ fb0fe823):
+        // an extension that registers a loader tool and hides it at
+        // `session_start` (pi-web-access, pi-subagents in `toolActivation:
+        // "auto"`) must not drop the MCP tools `tool_search` loaded before
+        // a resume or `/reload`. Deactivating a tool OF the restored
+        // loadout replaces it and clears the pending tools. Explicitly
         // activating a previously suppressed name lifts that suppression.
         let previous = self.get_active_tool_names();
-        let deactivates = previous.iter().any(|name| !tool_names.contains(name));
-        if deactivates {
+        let mut restored = lock(&self.inner.restored_tool_names);
+        let replaces_restored = previous
+            .iter()
+            .any(|name| !tool_names.contains(name) && restored.contains(name));
+        restored.clear();
+        drop(restored);
+        if replaces_restored {
             lock(&self.inner.pending_tool_names).clear();
         }
         lock(&self.inner.suppressed_tool_names).retain(|name| !tool_names.contains(name));
@@ -3966,6 +4004,7 @@ impl AgentSession {
     /// recorded tools that have not registered yet pending. Tools the branch
     /// ever removed stay suppressed across later refreshes.
     fn restore_tools_from_transcript(&self, modifiers: &[String]) {
+        lock(&self.inner.restored_tool_names).clear();
         let manager = self.inner.session_manager.clone();
         let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
         let branch = manager.get_branch(None);
@@ -4049,6 +4088,13 @@ impl AgentSession {
                 .collect()
         };
         *lock(&self.inner.pending_tool_names) = pending;
+        // `_restoredToolNames`: the recorded loadout after the modifiers —
+        // the names a later deactivation is judged against (#11996).
+        let restored: HashSet<String> =
+            crate::core::tool_names::apply_tool_modifiers(&recorded, modifiers)
+                .into_iter()
+                .collect();
+        *lock(&self.inner.restored_tool_names) = restored;
         self.apply_active_tool_names(allowed);
     }
 
@@ -6012,7 +6058,10 @@ impl AgentSession {
         let id = options.id.clone();
         let on_chunk = options.on_chunk;
         let cwd = lock(&self.inner.session_manager).get_cwd().to_path_buf();
-        let operations = create_local_bash_operations(shell_path);
+        let operations = crate::tools::bash::create_local_bash_operations_with_tracker(
+            shell_path,
+            self.inner.shell_tracker.clone(),
+        );
 
         let result = execute_bash(
             &resolved_command,
@@ -6064,6 +6113,7 @@ impl AgentSession {
                 .full_output_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            full_output_error: result.full_output_error.clone(),
             timestamp: now_millis(),
             exclude_from_context: if exclude_from_context {
                 Some(true)
@@ -6882,6 +6932,15 @@ impl AgentSession {
             crate::core::tool_names::apply_tool_modifiers(&base, &self.inner.default_tool_modifiers)
         };
         let previous_default_tools: HashSet<String> = get_default_tools().into_iter().collect();
+        // Tools the new extensions register later, such as MCP tools, are
+        // pending until then; the current loadout is what a later
+        // deactivation is judged against (agent-session.ts:3859-3860 @
+        // fb0fe823, #11996).
+        {
+            let active: Vec<String> = self.get_active_tool_names();
+            lock(&self.inner.pending_tool_names).extend(active.iter().cloned());
+            *lock(&self.inner.restored_tool_names) = active.into_iter().collect();
+        }
         {
             let mut loader = lock(&self.inner.resource_loader);
             loader.settings_manager_mut().reload();
@@ -6938,6 +6997,15 @@ impl AgentSession {
             )
             .await;
         self.extend_resources_from_extensions("reload").await;
+    }
+
+    /// `killTrackedDetachedChildren()` (shell.ts:241-259 @ fb0fe823,
+    /// #11889): kill every shell tree this session's bash tool / `!`
+    /// commands spawned and has not seen exit. The modes call it after
+    /// `dispose()` on their exit path — dispose only starts killing a
+    /// running command, which on Windows loses the race with exit.
+    pub fn kill_tracked_shell_children(&self) {
+        self.inner.shell_tracker.kill_tracked_children();
     }
 
     /// `hasExtensionHandlers` (agent-session.ts:3317-3319).

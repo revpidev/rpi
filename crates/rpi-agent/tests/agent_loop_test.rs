@@ -1714,6 +1714,119 @@ async fn parallel_preflight_abort_skips_prepared_tools() {
     assert!(all_error);
 }
 
+/// #9986 (agent-loop.ts @ fb0fe823): pressing Esc during a batch leaves no
+/// call without a result. The abort lands in the FIRST call's preflight; the
+/// two calls that never started — one of them an unknown tool name, which
+/// must not be answered "not found" — get `tool_execution_start` plus the
+/// immediate `"Operation aborted"` result, `beforeToolCall` runs once, and
+/// nothing executes. Sequential and parallel batches alike.
+#[tokio::test]
+async fn aborted_batch_answers_every_unstarted_call() {
+    for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+        let executions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let executions_for_tool = executions.clone();
+        let tool = TestTool::new(
+            "external_write",
+            Arc::new(move |params, _on_update| {
+                let executions = executions_for_tool.clone();
+                Box::pin(async move {
+                    executions.lock().unwrap().push(params.to_string());
+                    ok_result("done".to_owned())
+                })
+            }),
+        );
+        let context = AgentContext {
+            messages: Vec::new(),
+            tools: Some(vec![Arc::new(tool)]),
+        };
+        let hook_calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let hook_calls_for_hook = hook_calls.clone();
+        let mut config = test_config();
+        config.tool_execution = mode;
+        config.before_tool_call =
+            Some(Arc::new(move |_hook_context, signal: CancellationToken| {
+                let hook_calls = hook_calls_for_hook.clone();
+                Box::pin(async move {
+                    *hook_calls.lock().unwrap() += 1;
+                    signal.cancel();
+                    None
+                })
+            }));
+        let (stream_fn, _state) = mock_stream_fn(vec![
+            assistant_message(
+                vec![
+                    tool_call("tool-1", "external_write", json!({ "value": "first" })),
+                    tool_call("tool-2", "external_write", json!({ "value": "second" })),
+                    tool_call("tool-3", "no_such_tool", json!({})),
+                ],
+                StopReason::ToolUse,
+            ),
+            {
+                let mut aborted = text_assistant("aborted");
+                aborted.stop_reason = StopReason::Aborted;
+                aborted
+            },
+        ]);
+        let signal = CancellationToken::new();
+        let stream = agent_loop(
+            vec![user_message("run the batch")],
+            context,
+            config,
+            Some(signal),
+            stream_fn,
+        );
+        let (events, messages) = collect(stream).await;
+
+        assert!(executions.lock().unwrap().is_empty(), "{mode:?}");
+        assert_eq!(
+            *hook_calls.lock().unwrap(),
+            1,
+            "{mode:?}: the hook runs once"
+        );
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolExecutionStart { .. }))
+            .count();
+        assert_eq!(starts, 3, "{mode:?}: every call is announced");
+        let ends = tool_execution_end_ids(&events);
+        assert_eq!(ends.len(), 3, "{mode:?}: every call is ended");
+        let tool_result_texts: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::MessageEnd {
+                    message: AgentMessage::ToolResult(t),
+                } => Some(
+                    t.content
+                        .iter()
+                        .filter_map(|c| match c {
+                            ToolResultContent::Text(text) => Some(text.text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_result_texts,
+            vec![
+                "Operation aborted".to_owned(),
+                "Operation aborted".to_owned(),
+                "Operation aborted".to_owned()
+            ],
+            "{mode:?}"
+        );
+        // The session holds a result for every tool call of the assistant
+        // message: no dangling call for the next provider request.
+        let tool_results = messages
+            .iter()
+            .filter(|m| matches!(m, AgentMessage::ToolResult(_)))
+            .count();
+        assert_eq!(tool_results, 3, "{mode:?}");
+    }
+}
+
 #[tokio::test]
 async fn stops_after_turn_when_finish_turn_returns_true() {
     let executed: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2263,8 +2376,10 @@ async fn abort_in_before_tool_call_yields_operation_aborted_error_result() {
     // Preflight abort checks (agent-loop.ts:629-635, 644-650): an abort
     // observed inside `beforeToolCall` short-circuits to an immediate error
     // result with the verbatim text "Operation aborted"; the tool never
-    // executes. In a sequential batch the remaining calls are skipped too
-    // (agent-loop.ts:478-480 break).
+    // executes. In a sequential batch the remaining calls no longer break
+    // out of the loop (#9986, agent-loop.ts @ fb0fe823): each is announced
+    // and answered with the same immediate error result, so none is left
+    // without a result in the session (G2 expected change, V110-02).
     let executed: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let tool = echo_tool(executed.clone());
     let context = AgentContext {
@@ -2333,8 +2448,8 @@ async fn abort_in_before_tool_call_yields_operation_aborted_error_result() {
     assert!(is_error);
     assert_eq!(result_text, "Operation aborted");
 
-    // ...and the sequential batch broke after it: the second call never even
-    // emitted tool_execution_start, and only one tool result was produced.
+    // ...and the second call, which never started, is announced and
+    // answered with the same error instead of being skipped.
     let start_ids: Vec<String> = events
         .iter()
         .filter_map(|e| match e {
@@ -2342,8 +2457,8 @@ async fn abort_in_before_tool_call_yields_operation_aborted_error_result() {
             _ => None,
         })
         .collect();
-    assert_eq!(start_ids, ["tool-1"]);
-    assert_eq!(turn_end_tool_result_ids(&events), ["tool-1"]);
+    assert_eq!(start_ids, ["tool-1", "tool-2"]);
+    assert_eq!(turn_end_tool_result_ids(&events), ["tool-1", "tool-2"]);
     let tool_results: Vec<&rpi_ai::types::ToolResultMessage> = messages
         .iter()
         .filter_map(|m| match m {
@@ -2351,8 +2466,8 @@ async fn abort_in_before_tool_call_yields_operation_aborted_error_result() {
             _ => None,
         })
         .collect();
-    assert_eq!(tool_results.len(), 1);
-    assert!(tool_results[0].is_error);
+    assert_eq!(tool_results.len(), 2);
+    assert!(tool_results.iter().all(|result| result.is_error));
 
     // The aborted second LLM response ended the run.
     assert_eq!(call_count(&state), 2);

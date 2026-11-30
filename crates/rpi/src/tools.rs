@@ -139,6 +139,9 @@ pub struct BuiltinToolOptions {
     pub shell_command_prefix: Option<String>,
     /// `settingsManager.getShellPath()` → bash tool.
     pub shell_path: Option<String>,
+    /// The owning session's shell tracker (`#11889`): the bash tool's
+    /// shells are killed by that session's shutdown only.
+    pub shell_tracker: Option<bash::ShellTracker>,
 }
 
 /// Construct the built-in tools selected by `active_names`, in list order.
@@ -165,6 +168,7 @@ pub fn create_builtin_tools(
                 bash::BashToolOptions {
                     command_prefix: options.shell_command_prefix.clone(),
                     shell_path: options.shell_path.clone(),
+                    shell_tracker: options.shell_tracker.clone(),
                     ..Default::default()
                 },
             )),

@@ -56,6 +56,10 @@ pub struct AuthSelectorProvider {
     /// one upstream; ambient-only api-key methods do not.
     pub method_login: bool,
     pub status: Option<AuthCheck>,
+    /// `status.kind === "unresolved"` (oauth-selector.ts:24 @ fb0fe823,
+    /// #12164): a stored credential exists but does not resolve (a failing
+    /// `!command` key) — shown as "stored key did not resolve".
+    pub unresolved: bool,
     /// Whether the provider's OAuth sign-in is backed by a subscription
     /// (`isSubscription` @ ed8b3bcc1). `Some(false)` labels it as an
     /// account; unset keeps the "subscription" label.
@@ -63,12 +67,36 @@ pub struct AuthSelectorProvider {
 }
 
 impl AuthSelectorProvider {
+    /// `getLoginProviderOptions`' cached status for one provider: the
+    /// availability snapshot's auth check, or "unresolved" when a stored
+    /// credential never resolved (#12164).
+    pub fn status_for(
+        runtime: &crate::core::model_runtime::ModelRuntime,
+        provider_id: &str,
+    ) -> (Option<AuthCheck>, bool) {
+        let status = runtime.get_provider_auth_status(provider_id);
+        let unresolved = status.is_none() && runtime.is_stored_provider(provider_id);
+        (status, unresolved)
+    }
+
     /// Mirror of upstream `getLoginProviderOptions`
     /// (interactive-mode.ts:4845-4875): one entry per configured auth method
     /// (`oauth` first, then `api_key`), with preferred partners first and
     /// other providers sorted by name. `status` is whatever
     /// the caller already resolved (e.g. `ModelRuntime::check_auth`).
     pub fn from_provider(provider: &Arc<dyn Provider>, status: Option<AuthCheck>) -> Vec<Self> {
+        Self::from_provider_with_stored(provider, status, false)
+    }
+
+    /// [`Self::from_provider`] with the "stored credential does not
+    /// resolve" flag (`getLoginProviderOptions`, interactive-mode.ts:6094-6102
+    /// @ fb0fe823: `authStatus.source === "stored"` without `configured` →
+    /// `{ kind: "unresolved" }`).
+    pub fn from_provider_with_stored(
+        provider: &Arc<dyn Provider>,
+        status: Option<AuthCheck>,
+        stored_and_unresolved: bool,
+    ) -> Vec<Self> {
         let mut options = Vec::new();
         let auth = provider.auth();
         let subscription = Some(
@@ -76,6 +104,7 @@ impl AuthSelectorProvider {
                 .as_ref()
                 .is_some_and(|method| method.is_subscription()),
         );
+        let unresolved = status.is_none() && stored_and_unresolved;
         if auth.oauth.is_some() {
             options.push(Self {
                 id: provider.id().to_string(),
@@ -84,6 +113,7 @@ impl AuthSelectorProvider {
                 method_name: auth.oauth.as_ref().map(|method| method.name().to_string()),
                 method_login: true,
                 status: status.clone(),
+                unresolved,
                 subscription,
             });
         }
@@ -101,6 +131,7 @@ impl AuthSelectorProvider {
                     .as_ref()
                     .is_some_and(|method| method.supports_login()),
                 status,
+                unresolved,
                 subscription,
             });
         }
@@ -355,6 +386,14 @@ pub fn format_auth_selector_provider_status(
     theme: &Theme,
     provider: &AuthSelectorProvider,
 ) -> String {
+    if provider.unresolved {
+        // `status.kind === "unresolved"` (oauth-selector.ts:52 @ fb0fe823).
+        return format!(
+            "{}{}",
+            theme.fg("muted", " • "),
+            theme.fg("error", "stored key did not resolve")
+        );
+    }
     let Some(status) = &provider.status else {
         return theme.fg("muted", " • not configured");
     };
@@ -484,6 +523,7 @@ mod tests {
             method_name: None,
             method_login: auth_type == AuthType::Oauth,
             status,
+            unresolved: false,
             subscription: None,
         }
     }
@@ -649,6 +689,7 @@ mod tests {
                 kind: AuthType::ApiKey,
                 source: source.map(str::to_string),
             }),
+            unresolved: false,
             subscription: None,
         };
         assert!(
@@ -677,6 +718,7 @@ mod tests {
                 kind: AuthType::ApiKey,
                 source: None,
             }),
+            unresolved: false,
             subscription: None,
         };
         assert!(
@@ -715,6 +757,7 @@ mod tests {
                 kind: AuthType::Oauth,
                 source: None,
             }),
+            unresolved: false,
             subscription: Some(false),
         };
         assert!(
@@ -734,5 +777,50 @@ mod tests {
             format_auth_selector_provider_type(&AuthType::ApiKey, Some(false)),
             "API key"
         );
+    }
+
+    /// #12164 (oauth-selector.ts:24, 52 @ fb0fe823): a stored credential
+    /// that does not resolve (a failing `!command` key) shows "stored key did
+    /// resolve" in error color instead of "configured" or "not configured".
+    #[tokio::test]
+    async fn status_indicator_marks_unresolved_stored_keys() {
+        let unresolved = AuthSelectorProvider {
+            id: "deepseek".into(),
+            name: "DeepSeek".into(),
+            auth_type: AuthType::ApiKey,
+            method_name: None,
+            method_login: false,
+            status: None,
+            unresolved: true,
+            subscription: None,
+        };
+        let theme = theme();
+        let rendered = format_auth_selector_provider_status(&theme, &unresolved);
+        assert!(
+            rendered.contains("stored key did not resolve"),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered,
+            format!(
+                "{}{}",
+                theme.fg("muted", " • "),
+                theme.fg("error", "stored key did not resolve")
+            )
+        );
+        assert!(!rendered.contains("configured"), "{rendered:?}");
+        // `status_for`: a stored provider without an auth check is
+        // unresolved; a configured or absent one is not.
+        let runtime = crate::core::model_runtime::ModelRuntime::create(
+            crate::core::model_runtime::CreateModelRuntimeOptions {
+                credentials: None,
+                auth_path: None,
+                models_path: crate::core::model_runtime::ModelsPathInput::Disabled,
+                ..Default::default()
+            },
+        )
+        .await;
+        let (status, unresolved) = AuthSelectorProvider::status_for(&runtime, "nope");
+        assert_eq!((status, unresolved), (None, false));
     }
 }

@@ -170,9 +170,31 @@ struct ReadTool {
     model_supports_images: Option<bool>,
 }
 
-/// Non-vision model omission note (read.ts:87-92).
+/// `getNonVisionImageNote` of Pi <= v1.5.2: the text note persisted with the
+/// result. Pi v1.6.0 (#12131 / #12139) keeps it out of what the model gets —
+/// the model receives pi-ai's per-request placeholder, so the stored result
+/// stays right after a switch to a vision model — and records the model id
+/// in `details.imageUnsupportedByModel` for the UI instead. Retained for the
+/// test that pins the old text out of the result.
+#[cfg(test)]
 const NON_VISION_NOTE: &str =
     "[Current model does not support images. The image will be omitted from this request.]";
+
+impl ReadTool {
+    /// `ctx?.model && !ctx.model.input.includes("image")` (read.ts:292-294 @
+    /// fb0fe823): the selected model's id when it cannot take images. The
+    /// static `model_supports_images` option (tests and SDK embedders)
+    /// forces the answer when there is no live model.
+    fn image_unsupported_by_model(&self) -> Option<String> {
+        let current = self.current_model.as_ref().and_then(|current| current());
+        match (&current, self.model_supports_images) {
+            (Some(model), _) if model.input.contains(&rpi_ai::types::InputModality::Image) => None,
+            (Some(model), _) => Some(model.id.clone()),
+            (None, Some(false)) => Some(String::new()),
+            (None, _) => None,
+        }
+    }
+}
 
 /// Result for programmatic callers such as codemode scripts: the text for
 /// text files, and an image block for images that codemode's `image()`
@@ -604,10 +626,11 @@ impl AgentTool for ReadTool {
             .detect_image_mime_type(&absolute_path)
             .await?;
 
-        let non_vision_note = match self.model_supports_images {
-            Some(false) => Some(NON_VISION_NOTE),
-            _ => None,
-        };
+        // `details.imageUnsupportedByModel` (read.ts:292-294 @ fb0fe823,
+        // #12131): the id of the model selected when the image was read, if
+        // it has no image input — shown to the user only (read-renderer
+        // warning, collapsed too); never part of the stored result text.
+        let image_unsupported_by_model = self.image_unsupported_by_model();
 
         if let Some(mime) = mime_type {
             // ===================== Image branch (read.ts:247-263) =====================
@@ -630,27 +653,18 @@ impl AgentTool for ReadTool {
 
             let content = match result {
                 Err(err) => {
-                    // processImage failure (read.ts:251-254).
-                    let mut text_note = format!("Read image file [{mime}]\n{}", err.message);
-                    if let Some(note) = non_vision_note {
-                        text_note.push('\n');
-                        text_note.push_str(note);
-                    }
+                    // processImage failure (read.ts:279-282 @ fb0fe823).
                     vec![ToolResultContent::Text(TextContent {
-                        text: text_note,
+                        text: format!("Read image file [{mime}]\n{}", err.message),
                         text_signature: None,
                     })]
                 }
                 Ok(processed) => {
-                    // processImage success (read.ts:255-263).
+                    // processImage success (read.ts:283-295 @ fb0fe823).
                     let mut text_note = format!("Read image file [{}]", processed.mime_type);
                     if !processed.hints.is_empty() {
                         text_note.push('\n');
                         text_note.push_str(&processed.hints.join("\n"));
-                    }
-                    if let Some(note) = non_vision_note {
-                        text_note.push('\n');
-                        text_note.push_str(note);
                     }
                     vec![
                         ToolResultContent::Text(TextContent {
@@ -669,10 +683,14 @@ impl AgentTool for ReadTool {
                 return Err(AgentError::Message("Operation aborted".to_string()));
             }
 
+            let details = match image_unsupported_by_model {
+                Some(model_id) => serde_json::json!({ "imageUnsupportedByModel": model_id }),
+                None => Value::Null,
+            };
             return Ok(AgentToolResult {
                 structured_content: Some(to_read_output(&content)),
                 content,
-                details: Value::Null,
+                details,
                 usage: None,
                 terminate: None,
 
@@ -1272,16 +1290,87 @@ mod tests {
         assert!(text.contains(&format!("head -c {DEFAULT_MAX_BYTES}")));
     }
 
-    // ---- non-vision model note ----
-    #[tokio::test]
-    async fn test_non_vision_note() {
-        let dir = TestDir::new();
+    // ---- non-vision model: details only, never stored text (#12131) ----
+
+    fn model_with_input(id: &str, image: bool) -> rpi_ai::types::Model {
+        rpi_ai::types::Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: rpi_ai::types::ApiKind::from("openai-completions"),
+            provider: "test-provider".to_owned(),
+            base_url: "https://example.test/v1".to_owned(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: if image {
+                vec![
+                    rpi_ai::types::InputModality::Text,
+                    rpi_ai::types::InputModality::Image,
+                ]
+            } else {
+                vec![rpi_ai::types::InputModality::Text]
+            },
+            input_limits: None,
+            cost: rpi_ai::types::ModelCost::default(),
+            prompt_cache: None,
+            context_window: 1000,
+            max_tokens: 100,
+            headers: None,
+            compat: None,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
+        }
+    }
+
+    fn png_bytes() -> Vec<u8> {
         let img: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
             image::ImageBuffer::from_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
         let mut buf = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
             .unwrap();
-        dir.write_bytes("img.png", &buf);
+        buf
+    }
+
+    /// #12131 / #12139 (read.ts @ fb0fe823): with a text-only model selected
+    /// the image is still read; the result carries `details.imageUnsupportedByModel`
+    /// for the UI and its text no longer contains the omission note, so a
+    /// later switch to a vision model replays a result that is still true.
+    #[tokio::test]
+    async fn test_non_vision_model_sets_details_not_text() {
+        let dir = TestDir::new();
+        dir.write_bytes("img.png", &png_bytes());
+        let text_only = model_with_input("text-only-1", false);
+        let vision = model_with_input("vision-1", true);
+        let selected = Arc::new(std::sync::Mutex::new(text_only));
+        let selected_for_tool = selected.clone();
+        let mut context = ctx(dir.path());
+        context.current_model = Some(Arc::new(move || {
+            Some(selected_for_tool.lock().unwrap().clone())
+        }));
+        let tool = create_read_tool(&context, ReadToolOptions::default());
+        let result = read_file(&*tool, "img.png").await;
+        let ToolResultContent::Text(text) = &result.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            !text.text.contains("does not support images"),
+            "the note is not stored: {}",
+            text.text
+        );
+        assert!(text.text.starts_with("Read image file [image/png]"));
+        assert_eq!(result.details["imageUnsupportedByModel"], "text-only-1");
+        assert!(matches!(result.content[1], ToolResultContent::Image(_)));
+
+        // Vision model: no warning at all.
+        *selected.lock().unwrap() = vision;
+        let result = read_file(&*tool, "img.png").await;
+        assert_eq!(result.details, Value::Null);
+        let ToolResultContent::Text(text) = &result.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(!text.text.contains("does not support images"));
+
+        // Static option without a live model (SDK embedders): forced answer
+        // with an empty model id, still details-only.
         let tool = create_read_tool(
             &ctx(dir.path()),
             ReadToolOptions {
@@ -1290,12 +1379,11 @@ mod tests {
             },
         );
         let result = read_file(&*tool, "img.png").await;
-        match &result.content[0] {
-            ToolResultContent::Text(t) => {
-                assert!(t.text.contains(NON_VISION_NOTE));
-            }
-            _ => panic!("expected text block"),
-        }
+        assert_eq!(result.details["imageUnsupportedByModel"], "");
+        let ToolResultContent::Text(text) = &result.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(!text.text.contains(NON_VISION_NOTE));
     }
 
     // ---- B07: streaming read is byte-bounded and keeps whole-file semantics ----

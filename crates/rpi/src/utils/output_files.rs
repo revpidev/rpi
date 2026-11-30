@@ -21,7 +21,13 @@ const CREATE_ATTEMPTS: usize = 16;
 /// A new, unused path: `<dir>/<prefix>-<random hex><extension>`. `extension`
 /// includes the dot (`createOutputFilePath`).
 pub fn create_output_file_path(prefix: &str, extension: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    create_output_file_path_in(&std::env::temp_dir(), prefix, extension)
+}
+
+/// [`create_output_file_path`] under an explicit directory (test injection
+/// point for the failure paths of the callers, #10585).
+pub(crate) fn create_output_file_path_in(dir: &Path, prefix: &str, extension: &str) -> PathBuf {
+    dir.join(format!(
         "{prefix}-{}{extension}",
         crate::tools::random_hex_16()
     ))
@@ -67,8 +73,18 @@ pub fn create_output_file_stream(
     prefix: &str,
     extension: &str,
 ) -> std::io::Result<(PathBuf, File)> {
+    create_output_file_stream_in(&std::env::temp_dir(), prefix, extension)
+}
+
+/// [`create_output_file_stream`] under an explicit directory (test injection
+/// point: a missing or unwritable directory fails like a full disk).
+pub(crate) fn create_output_file_stream_in(
+    dir: &Path,
+    prefix: &str,
+    extension: &str,
+) -> std::io::Result<(PathBuf, File)> {
     for _ in 0..CREATE_ATTEMPTS {
-        let path = create_output_file_path(prefix, extension);
+        let path = create_output_file_path_in(dir, prefix, extension);
         match create_new_file(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

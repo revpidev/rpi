@@ -425,6 +425,22 @@ pub fn resolve_headers_or_throw(
     }
 }
 
+/// `clearConfigValueCacheEntry` (resolve-config-value.ts:284-286 @
+/// fb0fe823): forget the cached result of one config value, so its next
+/// resolution runs the command again (a saved `!command` key re-executes,
+/// #12164).
+pub fn clear_config_value_cache_entry(config: &str) {
+    let mut cache = command_result_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(config);
+    // rpi keys command results by the command without its `!` (upstream by
+    // the whole config); drop both spellings.
+    if let Some(command) = config.strip_prefix('!') {
+        cache.remove(command);
+    }
+}
+
 /// `clearConfigValueCache` — exported for testing.
 pub fn clear_config_value_cache() {
     command_result_cache()

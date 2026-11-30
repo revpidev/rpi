@@ -80,6 +80,10 @@ pub struct BashExecutionMessage {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    /// Why the full output could not be saved, when truncated and saving
+    /// failed (`fullOutputError`, Pi v1.6.1 #10585).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output_error: Option<String>,
     /// Unix timestamp in milliseconds.
     pub timestamp: i64,
     /// If true, this message is excluded from LLM context (`!!` prefix).
@@ -158,13 +162,22 @@ pub fn bash_execution_to_text(msg: &BashExecutionMessage) -> String {
     {
         text.push_str(&format!("\n\nCommand exited with code {exit_code}"));
     }
-    if msg.truncated
-        && let Some(full_output_path) = &msg.full_output_path
-        && !full_output_path.is_empty()
-    {
-        text.push_str(&format!(
-            "\n\n[Output truncated. Full output: {full_output_path}]"
-        ));
+    if msg.truncated {
+        // `bashTruncationNote` (messages.ts:103-107 @ fb0fe823): the file,
+        // or why it could not be saved, or the bare notice.
+        if let Some(full_output_path) = &msg.full_output_path
+            && !full_output_path.is_empty()
+        {
+            text.push_str(&format!(
+                "\n\n[Output truncated. Full output: {full_output_path}]"
+            ));
+        } else if let Some(full_output_error) = &msg.full_output_error {
+            text.push_str(&format!(
+                "\n\n[Output truncated. Could not save the full output: {full_output_error}]"
+            ));
+        } else {
+            text.push_str("\n\n[Output truncated]");
+        }
     }
     text
 }
@@ -298,6 +311,7 @@ mod tests {
             cancelled: false,
             truncated: true,
             full_output_path: Some("/tmp/x".to_owned()),
+            full_output_error: None,
             timestamp: 1,
             exclude_from_context: Some(true),
         };
@@ -310,6 +324,7 @@ mod tests {
         let running = BashExecutionMessage {
             exit_code: None,
             full_output_path: None,
+            full_output_error: None,
             exclude_from_context: None,
             ..msg.clone()
         };

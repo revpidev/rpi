@@ -1181,7 +1181,11 @@ async fn exec_command(
         .unwrap_or_else(|error| error.into_inner())
         .finish();
     killed |= truncated;
-    let mut code = status.and_then(|status| status.code()).unwrap_or(0);
+    // `code ?? (proc.signalCode ? 128 + signal : 1)` (exec.ts:153 @
+    // fb0fe823, #12088/#12089): a command ended by a signal reports
+    // 128 + the signal number like a shell (143 for SIGTERM, 137 for
+    // SIGKILL) instead of the exit code 0 Node used to report.
+    let mut code = status.map(exit_code_or_signal).unwrap_or(1);
     if truncated && code == 0 {
         code = 1;
     }
@@ -1192,6 +1196,24 @@ async fn exec_command(
         killed,
         truncated,
     })
+}
+
+/// Exit-code mapping shared with the usage-provider script runner: a
+/// signal-terminated child reports `128 + signal` (#12088/#12089).
+#[cfg(any(unix, test))]
+pub(crate) fn exit_code_or_signal(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(1)
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(1)
+    }
 }
 
 /// One request through the shared exec channel ([`exec_script`]).
@@ -1326,7 +1348,9 @@ pub(crate) async fn exec_script(request: ScriptExecRequest<'_>) -> ScriptExecOut
     let _ = stderr_text;
     ScriptExecOutcome {
         stdout: stdout_text,
-        code: status.and_then(|status| status.code()).unwrap_or(0),
+        // Same mapping as `exec` (#12088/#12089): a timeout or abort that
+        // ended the command by a signal reports 128 + the signal number.
+        code: status.map(exit_code_or_signal).unwrap_or(0),
         killed: timed_out,
         stdout_overflow,
         spawn_failed: false,
@@ -1533,6 +1557,63 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// #12088/#12089 (exec.ts:153 @ fb0fe823): a command ended by a signal
+    /// reports 128 + the signal number like a shell — SIGTERM → 143,
+    /// SIGKILL → 137 — instead of the exit code 0 the previous mapping
+    /// produced for a signal-only status. The plain exit codes are
+    /// unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_reports_128_plus_signal_for_signal_terminated_commands() {
+        // Self-signalled children: `kill -TERM $$` / `kill -KILL $$`.
+        for (signal, expected) in [("TERM", 143), ("KILL", 137)] {
+            let result = exec_command(
+                "/bin/sh",
+                &exec_args(&["-c", &format!("kill -{signal} $$")]),
+                "/",
+                Some(ExecOptions::default()),
+            )
+            .await
+            .expect("exec result");
+            assert_eq!(result.code, expected, "SIG{signal}: {result:?}");
+            assert!(!result.killed, "the command ended itself: {result:?}");
+        }
+        // The shared mapping used by the script runner.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .expect("status");
+        assert_eq!(exit_code_or_signal(status), 143);
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .expect("status");
+        assert_eq!(exit_code_or_signal(status), 7);
+    }
+
+    /// #12088/#12089 combined with the timeout ladder: an abort that ends
+    /// in the SIGTERM escalation reports 143 (SIGKILL: 137).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_timeout_reports_the_signal_number() {
+        let result = exec_command(
+            "/bin/sh",
+            &exec_args(&["-c", "trap '' TERM; while :; do sleep 1; done"]),
+            "/",
+            Some(ExecOptions {
+                timeout: Some(1_500),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("timeout result");
+        assert!(result.killed);
+        assert_eq!(
+            result.code, 137,
+            "force-killed after the TERM ladder: {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn exec_timeout_escalates_to_force_kill() {
         let started = std::time::Instant::now();

@@ -17,7 +17,7 @@ use rpi_agent::types::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
 use rpi_ai::types::{TextContent, ToolResultContent};
 
 use crate::tools::output_accumulator::{
-    OutputAccumulator, OutputAccumulatorOptions, OutputSnapshot,
+    OutputAccumulator, OutputAccumulatorOptions, OutputFileResult, OutputSnapshot,
 };
 use crate::tools::truncate::{DEFAULT_MAX_BYTES, TruncatedBy, format_size};
 use crate::tools::{SessionEnv, ToolContext};
@@ -84,6 +84,9 @@ pub struct BashToolOptions {
     pub shell_path: Option<String>,
     pub expose_session_environment: bool,
     pub spawn_hook: Option<BashSpawnHook>,
+    /// Shell tracker of the owning session (#11889); the process-wide
+    /// default when `None`.
+    pub shell_tracker: Option<ShellTracker>,
 }
 
 impl Default for BashToolOptions {
@@ -94,6 +97,7 @@ impl Default for BashToolOptions {
             shell_path: None,
             expose_session_environment: true,
             spawn_hook: None,
+            shell_tracker: None,
         }
     }
 }
@@ -176,6 +180,69 @@ fn shell_path_exists(path: &str) -> bool {
     }
 }
 
+/// Git for Windows reports its POSIX shell as `<root>\\usr\\bin\\sh.exe`
+/// (`GIT_FOR_WINDOWS_SHELL_SUFFIX`, shell.ts:81 @ fb0fe823).
+const GIT_FOR_WINDOWS_SHELL_SUFFIX: &str = "\\usr\\bin\\sh.exe";
+
+/// `findGitBashOfGitOnPath` (shell.ts:90-99 @ fb0fe823, #12408): the Git
+/// Bash of the Git for Windows installation whose `git.exe` is on PATH —
+/// Git itself reports where it is installed (`git var GIT_SHELL_PATH`, Git
+/// 2.47+), so this works for any install directory and PATH layout (`cmd`,
+/// `bin`, `mingw64\\bin`, package-manager shims). Windows only in effect;
+/// the pure half is [`git_bash_from_git_shell_path`].
+fn find_git_bash_of_git_on_path() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let git = find_executable_on_path("git.exe")?;
+    let output = std::process::Command::new(&git)
+        .args(["var", "GIT_SHELL_PATH"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let git_shell = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let bash = git_bash_from_git_shell_path(&git_shell)?;
+    shell_path_exists(&bash).then_some(bash)
+}
+
+/// The pure half of [`find_git_bash_of_git_on_path`]: from Git's reported
+/// shell path (any separator case) to the `<root>\\bin\\bash.exe` launcher
+/// — not the shell Git reports: that launcher sets up MSYSTEM and PATH,
+/// without which `usr\\bin\\bash.exe` cannot find tools like `ls`.
+/// `None` when the report is not a Git for Windows shell.
+fn git_bash_from_git_shell_path(git_shell: &str) -> Option<String> {
+    // `result.stdout.trim()` then `win32.normalize`: forward slashes become
+    // backslashes, redundant separators collapse, a drive letter keeps its
+    // case.
+    let normalized = normalize_win32(git_shell.trim());
+    if !normalized
+        .to_lowercase()
+        .ends_with(&GIT_FOR_WINDOWS_SHELL_SUFFIX.to_lowercase())
+    {
+        return None;
+    }
+    let root = &normalized[..normalized.len() - GIT_FOR_WINDOWS_SHELL_SUFFIX.len()];
+    Some(format!("{root}\\bin\\bash.exe"))
+}
+
+/// `win32.normalize` for a plain absolute path (no `.`/`..` resolution
+/// needed for Git's report).
+fn normalize_win32(path: &str) -> String {
+    let unified = path.replace('/', "\\");
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in unified.split('\\') {
+        if !segment.is_empty() {
+            segments.push(segment);
+        }
+    }
+    if segments.is_empty() {
+        return String::new();
+    }
+    segments.join("\\")
+}
+
 /// Git for Windows install locations (shell.ts:146-155).
 fn windows_git_bash_candidates(
     program_files: Option<&str>,
@@ -256,12 +323,19 @@ fn get_shell_config(custom: Option<&str>) -> Result<ShellConfig, BashExecError> 
                 return Ok(get_bash_shell_config(candidate));
             }
         }
-        // 3. bash.exe on PATH (Cygwin, MSYS2, WSL, Microsoft Store alias).
+        // 3. Git Bash installed elsewhere, found through git on PATH
+        // (shell.ts:160-164 @ fb0fe823, #12408). Must precede the generic
+        // bash.exe lookup, which usually finds the WSL launcher in
+        // System32 first.
+        if let Some(git_bash) = find_git_bash_of_git_on_path() {
+            return Ok(get_bash_shell_config(&git_bash));
+        }
+        // 4. bash.exe on PATH (Cygwin, MSYS2, WSL, Microsoft Store alias).
         if let Some(bash) = find_executable_on_path("bash.exe") {
             return Ok(get_bash_shell_config(&bash));
         }
         return Err(BashExecError::Message(format!(
-            "No bash shell found. Options:\n               1. Install Git for Windows: https://git-scm.com/download/win\n               2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n               3. Set shellPath in settings.json\n\nSearched Git Bash in:\n{}",
+            "No bash shell found. Options:\n               1. Install Git for Windows: https://git-scm.com/download/win\n               2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n               3. Set shellPath in settings.json\n\nSearched Git Bash in:\n{}\n  the Git for Windows installation of git.exe on PATH",
             candidates
                 .iter()
                 .map(|path| format!("  {path}"))
@@ -359,6 +433,146 @@ fn kill_process_tree(pid: u32) {
 #[cfg(not(any(unix, windows)))]
 fn kill_process_tree(_pid: u32) {}
 
+// ---------------------------------------------------------------------------
+// Tracked detached shells (shell.ts:230-258 @ fb0fe823, #11889 / #12133)
+// ---------------------------------------------------------------------------
+
+/// `trackedDetachedChildPids` (shell.ts:230-238 @ fb0fe823): every shell an
+/// owner spawned and has not seen exit yet, so a shutdown can kill its tree
+/// even after the owning tool call was aborted (abort only starts the kill).
+/// One tracker per `AgentSession` (the modes exit through the session), plus
+/// a process-wide default for callers that have none.
+#[derive(Clone, Default)]
+pub struct ShellTracker(std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>);
+
+impl ShellTracker {
+    /// The process-wide tracker (upstream's module-level set).
+    pub fn global() -> Self {
+        static GLOBAL: std::sync::OnceLock<ShellTracker> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(ShellTracker::default).clone()
+    }
+
+    /// The pids currently tracked.
+    #[cfg(test)]
+    pub fn tracked(&self) -> Vec<u32> {
+        let set = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.iter().copied().collect()
+    }
+
+    fn lock<R>(&self, f: impl FnOnce(&mut std::collections::BTreeSet<u32>) -> R) -> R {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut guard)
+    }
+
+    /// `killTrackedDetachedChildren` (shell.ts:241-259 @ fb0fe823) for this
+    /// tracker: kill every tracked shell tree. On Windows this blocks until
+    /// `taskkill` finishes — exiting kills the shell (libuv's job object in
+    /// upstream; the console here) and `taskkill /T` then no longer finds
+    /// the shell's descendants, so the wait is what keeps `sleep 300 &`
+    /// from outliving a `/quit`, a Ctrl+D or an RPC exit (#11889, the
+    /// #12133 family). Call after the last `await` of a shutdown so a
+    /// shell spawned after the abort is caught too.
+    pub fn kill_tracked_children(&self) {
+        let pids = self.lock(std::mem::take);
+        if pids.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::process::{Command, Stdio};
+            use std::time::{Duration, Instant};
+            let (taskkill, args) = windows_taskkill_tree_invocation(&pids);
+            // `CREATE_NO_WINDOW` stands in for `windowsHide`: a console close
+            // (CTRL_CLOSE_EVENT) must not end taskkill too.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = Command::new(taskkill);
+            command
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+            if let Ok(mut child) = command.spawn() {
+                let deadline = Instant::now() + Duration::from_millis(TASKKILL_TREE_BUDGET_MS);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            for pid in &pids {
+                kill_process_tree(*pid);
+            }
+        }
+    }
+}
+
+/// RAII tracker for one spawned shell (`trackDetachedChildPid` /
+/// `untrackDetachedChildPid`).
+struct TrackedShellPid<'a>(&'a ShellTracker, u32);
+
+impl<'a> TrackedShellPid<'a> {
+    fn track(tracker: &'a ShellTracker, pid: u32) -> Self {
+        tracker.lock(|set| {
+            set.insert(pid);
+        });
+        TrackedShellPid(tracker, pid)
+    }
+}
+
+impl Drop for TrackedShellPid<'_> {
+    fn drop(&mut self) {
+        self.0.lock(|set| {
+            set.remove(&self.1);
+        });
+    }
+}
+
+/// `taskkill /F /T /PID a /PID b …` — one call for every tracked tree
+/// (`getTaskkillPath`, shell.ts:262-264): the trusted System32 executable,
+/// `/T` for the whole tree. Split into a pure builder (tested everywhere)
+/// and the Windows-only blocking spawn below.
+#[cfg(any(windows, test))]
+fn windows_taskkill_tree_invocation(pids: &[u32]) -> (std::path::PathBuf, Vec<String>) {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let taskkill = std::path::Path::new(&system_root)
+        .join("System32")
+        .join("taskkill.exe");
+    let mut args = vec!["/F".to_owned(), "/T".to_owned()];
+    for pid in pids {
+        args.push("/PID".to_owned());
+        args.push(pid.to_string());
+    }
+    (taskkill, args)
+}
+
+/// Windows `taskkill` budget: callers exit right after this
+/// (`timeout: 2000`, shell.ts:250).
+#[cfg(windows)]
+const TASKKILL_TREE_BUDGET_MS: u64 = 2_000;
+
+/// `killTrackedDetachedChildren` for the process-wide tracker (sessions use
+/// their own [`ShellTracker`]; see [`ShellTracker::kill_tracked_children`]).
+pub fn kill_tracked_shell_children() {
+    ShellTracker::global().kill_tracked_children();
+}
+
 fn resolve_timeout_ms(timeout: Option<f64>) -> Result<Option<u64>, BashExecError> {
     let t = match timeout {
         None => return Ok(None),
@@ -405,6 +619,8 @@ enum IoMsg {
 
 pub struct LocalBashOperations {
     shell_path: Option<String>,
+    /// Where spawned shells are tracked for the owner's shutdown.
+    tracker: ShellTracker,
 }
 
 #[async_trait]
@@ -451,6 +667,11 @@ impl BashOperations for LocalBashOperations {
             .spawn()
             .map_err(|e| BashExecError::Message(format!("Failed to spawn process: {e}")))?;
         let pid = child.id();
+        // `trackDetachedChildPid` (shell.ts:232-234 @ fb0fe823, #11889):
+        // a detached shell must be killed on shutdown signals; the owning
+        // session calls [`ShellTracker::kill_tracked_children`] right before
+        // the mode exits.
+        let _tracked = pid.map(|pid| TrackedShellPid::track(&self.tracker, pid));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, mut rx) = mpsc::channel::<IoMsg>(64);
@@ -604,7 +825,19 @@ impl BashOperations for LocalBashOperations {
 }
 
 pub fn create_local_bash_operations(shell_path: Option<String>) -> Arc<dyn BashOperations> {
-    Arc::new(LocalBashOperations { shell_path })
+    create_local_bash_operations_with_tracker(shell_path, ShellTracker::global())
+}
+
+/// [`create_local_bash_operations`] with an explicit shell tracker (the
+/// owning session's, so a shutdown kills only its own shells).
+pub fn create_local_bash_operations_with_tracker(
+    shell_path: Option<String>,
+    tracker: ShellTracker,
+) -> Arc<dyn BashOperations> {
+    Arc::new(LocalBashOperations {
+        shell_path,
+        tracker,
+    })
 }
 
 struct BashTool {
@@ -625,11 +858,26 @@ fn make_details(snapshot: &OutputSnapshot) -> Value {
     {
         map.insert("truncation".into(), v);
     }
-    if let Some(ref p) = snapshot.full_output_path {
-        map.insert(
-            "fullOutputPath".into(),
-            Value::String(p.to_string_lossy().into_owned()),
-        );
+    // `outputFileDetails` (bash.ts:465-469 @ fb0fe823): the file, or why it
+    // could not be saved.
+    match &snapshot.full_output_file {
+        Some(OutputFileResult::Saved { path }) => {
+            map.insert(
+                "fullOutputPath".into(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+        }
+        Some(OutputFileResult::Failed { error }) => {
+            map.insert("fullOutputError".into(), Value::String(error.clone()));
+        }
+        None => {
+            if let Some(ref p) = snapshot.full_output_path {
+                map.insert(
+                    "fullOutputPath".into(),
+                    Value::String(p.to_string_lossy().into_owned()),
+                );
+            }
+        }
     }
     Value::Object(map)
 }
@@ -651,32 +899,41 @@ fn format_output(
     let details = make_details(snapshot);
     let start = tr.total_lines - tr.output_lines + 1;
     let end = tr.total_lines;
-    let full = snapshot
-        .full_output_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    // The file, or why it could not be saved (bash.ts:374-381 @ fb0fe823,
+    // #10585): truncated output without a saved file says so in the model
+    // context.
+    let full = match &snapshot.full_output_file {
+        Some(OutputFileResult::Failed { error }) => {
+            format!("Could not save the full output: {error}")
+        }
+        _ => format!(
+            "Full output: {}",
+            snapshot
+                .full_output_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+    };
     let suffix = if tr.last_line_partial {
         format!(
-            "\n\n[Showing last {} of line {} (line is {}). Full output: {}]",
+            "\n\n[Showing last {} of line {} (line is {}). {full}]",
             format_size(tr.output_bytes),
             end,
-            format_size(last_line_bytes),
-            full
+            format_size(last_line_bytes)
         )
     } else if tr.truncated_by == Some(TruncatedBy::Lines) {
         format!(
-            "\n\n[Showing lines {}-{} of {}. Full output: {}]",
-            start, end, tr.total_lines, full
+            "\n\n[Showing lines {}-{} of {}. {full}]",
+            start, end, tr.total_lines
         )
     } else {
         format!(
-            "\n\n[Showing lines {}-{} of {} ({} limit). Full output: {}]",
+            "\n\n[Showing lines {}-{} of {} ({} limit). {full}]",
             start,
             end,
             tr.total_lines,
-            format_size(DEFAULT_MAX_BYTES),
-            full
+            format_size(DEFAULT_MAX_BYTES)
         )
     };
     (format!("{base}{suffix}"), details)
@@ -759,6 +1016,7 @@ impl AgentTool for BashTool {
                     "output": { "type": "string", "description": "Combined stdout and stderr, possibly truncated" },
                     "truncated": { "type": "boolean" },
                     "full_output_path": { "type": "string", "description": "Full output, when truncated" },
+                    "full_output_error": { "type": "string", "description": "Why the full output could not be saved, when truncated and saving failed" },
                     "exit_code": { "type": "number" },
                     "wall_time_seconds": { "type": "number" },
                 },
@@ -866,10 +1124,12 @@ impl AgentTool for BashTool {
         let (snapshot, last_lb, details, full_output) = {
             let mut a = accumulator.lock().unwrap_or_else(|e| e.into_inner());
             a.finish();
+            // The file path is only final after closing: a write can still
+            // fail while the file flushes (bash.ts:361-368 @ fb0fe823).
+            a.close_temp_file();
             let lb = a.last_line_bytes();
             let snap = a.snapshot(true);
             let full = a.read_full_output(STRUCTURED_OUTPUT_MAX_BYTES);
-            a.close_temp_file();
             let det = if snap.truncation.truncated {
                 make_details(&snap)
             } else {
@@ -900,11 +1160,16 @@ impl AgentTool for BashTool {
                     "exit_code": code,
                     "wall_time_seconds": wall_time_seconds,
                 });
-                if full_output.truncated
-                    && let Some(path) = &snapshot.full_output_path
-                {
-                    structured["full_output_path"] =
-                        Value::String(path.to_string_lossy().into_owned());
+                if full_output.truncated {
+                    // The file, or why it could not be saved (bash.ts:391
+                    // @ fb0fe823, #10585).
+                    if let Some(path) = &snapshot.full_output_path {
+                        structured["full_output_path"] =
+                            Value::String(path.to_string_lossy().into_owned());
+                    }
+                    if let Some(OutputFileResult::Failed { error }) = &snapshot.full_output_file {
+                        structured["full_output_error"] = Value::String(error.clone());
+                    }
                 }
                 if code != 0 {
                     let text = append_status(&text, &format!("Command exited with code {code}"));
@@ -960,10 +1225,15 @@ impl AgentTool for BashTool {
 }
 
 pub fn create_bash_tool(ctx: &ToolContext, options: BashToolOptions) -> Arc<dyn AgentTool> {
-    let ops = options
-        .operations
-        .clone()
-        .unwrap_or_else(|| create_local_bash_operations(options.shell_path.clone()));
+    let ops = options.operations.clone().unwrap_or_else(|| {
+        create_local_bash_operations_with_tracker(
+            options.shell_path.clone(),
+            options
+                .shell_tracker
+                .clone()
+                .unwrap_or_else(ShellTracker::global),
+        )
+    });
     let desc = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
     let params = json!({ "type": "object", "properties": { "command": { "type": "string", "description": "Bash command to execute" }, "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" } }, "required": ["command"] });
     Arc::new(BashTool {
@@ -1072,6 +1342,119 @@ mod shell_resolver_tests {
         assert_eq!(git_bash.args, ["-c"]);
     }
 
+    /// #12408 (`findGitBashOfGitOnPath`, shell.ts:90-99 @ fb0fe823): Git's
+    /// report maps to the `<root>\bin\bash.exe` launcher for any install
+    /// directory, separator case and trailing newline; anything else is not
+    /// a Git for Windows shell.
+    #[test]
+    fn git_bash_of_git_on_path_maps_git_shell_path_to_the_launcher() {
+        assert_eq!(
+            git_bash_from_git_shell_path("D:\\Tools\\Git\\usr\\bin\\sh.exe\n").as_deref(),
+            Some("D:\\Tools\\Git\\bin\\bash.exe")
+        );
+        assert_eq!(
+            git_bash_from_git_shell_path("C:/Program Files/Git/usr/bin/sh.exe").as_deref(),
+            Some("C:\\Program Files\\Git\\bin\\bash.exe")
+        );
+        assert_eq!(
+            git_bash_from_git_shell_path(
+                "C:\\Users\\me\\scoop\\apps\\git\\current\\usr\\bin\\SH.EXE"
+            )
+            .as_deref(),
+            Some("C:\\Users\\me\\scoop\\apps\\git\\current\\bin\\bash.exe")
+        );
+        assert_eq!(
+            git_bash_from_git_shell_path("/usr/bin/bash.exe"),
+            None,
+            "not a Git for Windows report"
+        );
+        assert_eq!(git_bash_from_git_shell_path(""), None);
+        // Never a live lookup off Windows.
+        if !cfg!(windows) {
+            assert_eq!(find_git_bash_of_git_on_path(), None);
+        }
+    }
+
+    /// #11889 (`killTrackedDetachedChildren`, shell.ts:241-259 @ fb0fe823):
+    /// every shell tree an owner tracked is killed on its shutdown — on
+    /// Unix the group of a real `sleep` is gone afterwards and the tracker
+    /// is empty; another owner's tracker is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn tracked_shell_children_are_killed_on_their_owners_shutdown() {
+        use std::os::unix::process::CommandExt;
+        let spawn_sleep = || {
+            std::process::Command::new("sleep")
+                .arg("300")
+                .process_group(0)
+                .spawn()
+                .expect("spawn sleep")
+        };
+        let owner = ShellTracker::default();
+        let other = ShellTracker::default();
+        let mut child = spawn_sleep();
+        let tracked = TrackedShellPid::track(&owner, child.id());
+        let mut other_child = spawn_sleep();
+        let other_tracked = TrackedShellPid::track(&other, other_child.id());
+        assert_eq!(owner.tracked(), vec![child.id()]);
+        // Another owner's shutdown leaves this owner's shell alone.
+        other_child.kill().unwrap();
+        other_child.wait().unwrap();
+        drop(other_tracked);
+        ShellTracker::default().kill_tracked_children();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => panic!("an unrelated shutdown must not kill this shell"),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        // This owner's shutdown kills it.
+        owner.kill_tracked_children();
+        assert!(owner.tracked().is_empty(), "tracker drained");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    assert!(!status.success(), "killed, not exited cleanly: {status}");
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => panic!("tracked sleep survived kill_tracked_children"),
+            }
+        }
+        drop(tracked);
+        // Empty tracker: nothing to do.
+        owner.kill_tracked_children();
+    }
+
+    /// #11889: the Windows invocation kills every tracked tree in one call
+    /// from the trusted System32 `taskkill.exe`.
+    #[test]
+    fn windows_taskkill_tree_invocation_lists_every_pid() {
+        let (taskkill, args) = windows_taskkill_tree_invocation(&[11, 22]);
+        let components: Vec<_> = taskkill
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            components.ends_with(&["System32".to_owned(), "taskkill.exe".to_owned()]),
+            "{taskkill:?}"
+        );
+        assert_eq!(
+            args,
+            vec!["/F", "/T", "/PID", "11", "/PID", "22"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// #9501: Git Bash is searched in both Program Files roots.
     #[test]
     fn git_bash_candidates_cover_both_program_files_roots() {
@@ -1101,5 +1484,71 @@ mod shell_resolver_tests {
         let missing = std::env::temp_dir().join("rpi-no-such-shell-xyz");
         let err = get_shell_config(Some(missing.to_str().unwrap())).expect_err("missing shell");
         assert!(format!("{err}").contains("Custom shell path not found"));
+    }
+}
+
+#[cfg(test)]
+mod full_output_tests {
+    use super::*;
+
+    fn truncated_snapshot(file: Option<OutputFileResult>) -> OutputSnapshot {
+        OutputSnapshot {
+            text: "tail\n".to_owned(),
+            truncation: crate::tools::truncate::TruncationResult {
+                content: "tail\n".to_owned(),
+                truncated: true,
+                truncated_by: Some(TruncatedBy::Lines),
+                total_lines: 3000,
+                total_bytes: 30_000,
+                output_lines: 10,
+                output_bytes: 50,
+                last_line_partial: false,
+                first_line_exceeds_limit: false,
+                max_lines: 2000,
+                max_bytes: 50_000,
+            },
+            full_output_path: match &file {
+                Some(OutputFileResult::Saved { path }) => Some(path.clone()),
+                _ => None,
+            },
+            full_output_file: file,
+        }
+    }
+
+    /// #10585 (bash.ts:374-381 @ fb0fe823): the model context names the
+    /// file, or why the full output could not be saved, and the details
+    /// carry `fullOutputPath` or `fullOutputError` respectively.
+    #[test]
+    fn format_output_reports_the_file_or_why_it_could_not_be_saved() {
+        let saved = truncated_snapshot(Some(OutputFileResult::Saved {
+            path: PathBuf::from("/tmp/rpi-bash-1.log"),
+        }));
+        let (text, details) = format_output(&saved, 0, "(no output)");
+        assert!(
+            text.ends_with("[Showing lines 2991-3000 of 3000. Full output: /tmp/rpi-bash-1.log]"),
+            "{text}"
+        );
+        assert_eq!(details["fullOutputPath"], "/tmp/rpi-bash-1.log");
+        assert!(details.get("fullOutputError").is_none());
+
+        let failed = truncated_snapshot(Some(OutputFileResult::Failed {
+            error: "No space left on device (os error 28)".to_owned(),
+        }));
+        let (text, details) = format_output(&failed, 0, "(no output)");
+        assert!(
+            text.ends_with(
+                "[Showing lines 2991-3000 of 3000. Could not save the full output: No space left on device (os error 28)]"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            details["fullOutputError"],
+            "No space left on device (os error 28)"
+        );
+        assert!(details.get("fullOutputPath").is_none());
+        assert!(
+            text.starts_with("tail"),
+            "the truncated output stays: {text}"
+        );
     }
 }

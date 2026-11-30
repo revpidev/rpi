@@ -142,6 +142,11 @@ struct HuggingFaceSearch {
     selected_index: usize,
     query: String,
     status: String,
+    /// `selectionTouched` (ui.ts:114 @ fb0fe823, #12465): the user moved
+    /// the selection since the query last changed — a typed
+    /// `owner/repository[:quant]` then no longer wins over the highlighted
+    /// row on Enter.
+    selection_touched: bool,
     /// Lowercase-query result cache (`LlamaView.searchCache`, ui.ts:280) —
     /// inherited across searches within one mounted view.
     cache: HashMap<String, Vec<HuggingFaceModel>>,
@@ -169,6 +174,7 @@ impl HuggingFaceSearch {
             results: Vec::new(),
             filtered_results: Vec::new(),
             selected_index: 0,
+            selection_touched: false,
             query: String::new(),
             status: "Type at least 2 characters".to_owned(),
             cache,
@@ -307,6 +313,7 @@ impl HuggingFaceSearch {
                 } else {
                     self.selected_index - 1
                 };
+                self.selection_touched = true;
             }
             return;
         }
@@ -317,11 +324,17 @@ impl HuggingFaceSearch {
                 } else {
                     self.selected_index + 1
                 };
+                self.selection_touched = true;
             }
             return;
         }
         if keybindings.matches_id(data, "tui.select.confirm") {
-            let exact = EXACT_MODEL_RE.is_match(&self.query);
+            // A typed owner/repository wins only until the user moves the
+            // selection to a result (#12465, ui.ts:290-292 @ fb0fe823):
+            // typing `bartowski/Orn`, highlighting another row and pressing
+            // Enter must confirm the highlighted row, not download
+            // `bartowski/Orn`.
+            let exact = !self.selection_touched && EXACT_MODEL_RE.is_match(&self.query);
             let selected = if exact {
                 Some(self.query.clone())
             } else {
@@ -344,6 +357,7 @@ impl HuggingFaceSearch {
             return;
         }
         self.query = query;
+        self.selection_touched = false;
         self.schedule_search();
     }
 
@@ -808,6 +822,117 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// #12465 (ui.ts:290-292 @ fb0fe823): a typed `owner/repository` wins
+    /// on Enter only while the selection has not moved; after an arrow key
+    /// the highlighted row is confirmed instead (typing `bartowski/Orn` and
+    /// arrowing to `bartowski/Ornith-1.5-9B-GGUF` used to download
+    /// `bartowski/Orn`, which does not exist).
+    #[test]
+    fn confirm_uses_the_typed_repo_only_until_the_selection_moves() {
+        crate::modes::interactive::interactive_mode::install_global_keybindings();
+        let keybindings = get_keybindings();
+        let keybindings = keybindings.read().unwrap_or_else(|e| e.into_inner());
+        let confirm =
+            |setup: fn(&mut HuggingFaceSearch), keys: &[&str]| -> (Option<String>, Vec<String>) {
+                let search_fn: HuggingFaceSearchFn =
+                    Arc::new(|_query, _token| Box::pin(async move { Ok(Vec::new()) }));
+                let shared = Arc::new(Mutex::new(LlamaViewState {
+                    content: LlamaContent::Loading,
+                    progress_waiters: Vec::new(),
+                }));
+                let (tx, rx) = oneshot::channel();
+                let resolution = Arc::new(Mutex::new(Some(tx)));
+                let mut search = HuggingFaceSearch::new(
+                    search_fn,
+                    Arc::clone(&shared),
+                    RenderHandle::new(|| {}),
+                    HashMap::new(),
+                    resolution,
+                );
+                setup(&mut search);
+                let ids: Vec<String> = search
+                    .filtered_results
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect();
+                for key in keys {
+                    search.handle_input(key, &keybindings);
+                }
+                (rx.blocking_recv().ok().flatten(), ids)
+            };
+        let seed = |search: &mut HuggingFaceSearch| {
+            search.query = "bartowski/Orn".to_owned();
+            search.results = vec![
+                HuggingFaceModel {
+                    id: "bartowski/Ornith-1.5-9B-GGUF".to_owned(),
+                    downloads: 1,
+                },
+                HuggingFaceModel {
+                    id: "bartowski/Ornith-2x9B-GGUF".to_owned(),
+                    downloads: 1,
+                },
+            ];
+            search.filter_results();
+        };
+        // Enter without browsing: the typed repository wins (unchanged).
+        let (picked, ids) = confirm(seed, &["\r"]);
+        assert_eq!(picked.as_deref(), Some("bartowski/Orn"));
+        assert_eq!(ids.len(), 2, "both results listed: {ids:?}");
+        // After moving the selection, the highlighted row is confirmed
+        // (the fuzzy filter's row order, not the seed order).
+        let (picked, _) = confirm(seed, &["\x1b[B", "\r"]);
+        assert_eq!(picked.as_deref(), Some(ids[1].as_str()));
+        let (picked, _) = confirm(seed, &["\x1b[B", "\x1b[B", "\r"]);
+        assert_eq!(picked.as_deref(), Some(ids[0].as_str()));
+        // A new query resets the flag: typing another exact repository
+        // after browsing wins again (the flag clears on every query change).
+        fn retype(search: &mut HuggingFaceSearch) {
+            search.query = "bartowski/Orn".to_owned();
+            search.results = vec![HuggingFaceModel {
+                id: "bartowski/Ornith-1.5-9B-GGUF".to_owned(),
+                downloads: 1,
+            }];
+            search.filter_results();
+            search.query = "bartowski/Ornith".to_owned();
+        }
+        assert_eq!(
+            confirm(retype, &["\r"]).0.as_deref(),
+            Some("bartowski/Ornith")
+        );
+        fn browse_then_type(search: &mut HuggingFaceSearch) {
+            search.query = "bartowski/Orn".to_owned();
+            search.results = vec![HuggingFaceModel {
+                id: "bartowski/Ornith-1.5-9B-GGUF".to_owned(),
+                downloads: 1,
+            }];
+            search.filter_results();
+        }
+        // Browse (flag set), then a query change through the input path
+        // clears it: the typed repository wins once more.
+        let mut search = {
+            let search_fn: HuggingFaceSearchFn =
+                Arc::new(|_query, _token| Box::pin(async move { Ok(Vec::new()) }));
+            let shared = Arc::new(Mutex::new(LlamaViewState {
+                content: LlamaContent::Loading,
+                progress_waiters: Vec::new(),
+            }));
+            let resolution = Arc::new(Mutex::new(None));
+            let mut search = HuggingFaceSearch::new(
+                search_fn,
+                shared,
+                RenderHandle::new(|| {}),
+                HashMap::new(),
+                resolution,
+            );
+            browse_then_type(&mut search);
+            search
+        };
+        search.handle_input("\x1b[B", &keybindings);
+        assert!(search.selection_touched);
+        search.handle_input("x", &keybindings);
+        assert!(!search.selection_touched, "a query change resets the flag");
     }
 
     /// `modelDescription` + `contextLabel` (ui.ts:32-52).

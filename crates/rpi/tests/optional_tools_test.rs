@@ -667,7 +667,10 @@ mod find_tool {
     // Contract: patterns containing `/` switch to full-path matching with a
     // `**/` prefix (find.ts:243-252).
     #[tokio::test]
-    async fn test_slash_pattern_uses_full_path_with_globstar_prefix() {
+    /// G2 expected change (V110-02 FR-D, #12066): a path pattern is
+    /// anchored at the search path like grep's `glob`; `**/` reaches any
+    /// depth; a leading `./` is ignored (#12020).
+    async fn test_slash_pattern_is_anchored_at_the_search_path() {
         let tmp = TempDir::new();
         tmp.write("sub/x.txt", "x");
         tmp.write("other/y.txt", "y");
@@ -681,9 +684,30 @@ mod find_tool {
         .expect("find");
         let lines = result_lines(&out);
         assert!(lines.contains(&"sub/x.txt"), "got: {out}");
+        // Anchored: `a/sub/b.ts` is NOT matched by `sub/*.txt`.
+        assert!(!lines.contains(&"a/sub/b.txt"), "got: {out}");
+        assert!(!lines.contains(&"other/y.txt"), "got: {out}");
+
         // The `**/` prefix lets the pattern match at any depth.
+        let out = run_tool(
+            &tool(tmp.path()),
+            json!({ "pattern": "**/sub/*.txt", "path": tmp.path().to_string_lossy() }),
+        )
+        .await
+        .expect("find");
+        let lines = result_lines(&out);
+        assert!(lines.contains(&"sub/x.txt"), "got: {out}");
         assert!(lines.contains(&"a/sub/b.txt"), "got: {out}");
         assert!(!lines.contains(&"other/y.txt"), "got: {out}");
+
+        // A leading `./` is ignored.
+        let out = run_tool(
+            &tool(tmp.path()),
+            json!({ "pattern": "./sub/*.txt", "path": tmp.path().to_string_lossy() }),
+        )
+        .await
+        .expect("find");
+        assert!(result_lines(&out).contains(&"sub/x.txt"), "got: {out}");
     }
 
     // Contract: node_modules and .git are always pruned (requirements §4.5).

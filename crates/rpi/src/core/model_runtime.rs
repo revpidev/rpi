@@ -2952,6 +2952,17 @@ impl ModelRuntime {
         read(&self.snapshot).auth.get(provider_id).cloned()
     }
 
+    /// A provider with a stored `auth.json` credential (`storedProviders`).
+    /// Together with [`Self::get_provider_auth_status`]: a stored provider
+    /// whose status is `None` owns the provider but does not resolve — a
+    /// failing `!command` key — so `/login` shows it as "stored key did not
+    /// resolve" and requests fail with "No API key found"
+    /// (`getProviderAuthStatus`, model-runtime.ts:655-662 @ fb0fe823,
+    /// #12164).
+    pub fn is_stored_provider(&self, provider_id: &str) -> bool {
+        read(&self.snapshot).stored_providers.contains(provider_id)
+    }
+
     /// `hasConfiguredAuth` (model-runtime.ts:370-372).
     pub fn has_configured_auth(&self, provider_id: &str) -> bool {
         read(&self.snapshot)
