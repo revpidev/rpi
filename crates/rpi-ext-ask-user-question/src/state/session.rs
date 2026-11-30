@@ -1490,7 +1490,12 @@ mod tests {
             blocked_message(&uk),
             uk_table["status.blocked"].as_str().unwrap()
         );
-        assert_eq!(blocked_message(&zh), "等待你的回答");
+        let zh_table: serde_json::Value =
+            serde_json::from_str(include_str!("../../locales/zh.json")).unwrap();
+        assert_eq!(
+            blocked_message(&zh),
+            zh_table["status.blocked"].as_str().unwrap()
+        );
         assert_ne!(blocked_message(&en), blocked_message(&zh));
         let stacked = mount_options("ctrl+]", true, Some("call-1"), &uk);
         assert_eq!(

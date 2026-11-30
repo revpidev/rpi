@@ -1052,6 +1052,12 @@ fn e2e_fixed_child_full_pipeline() {
     assert_eq!(result["details"]["results"][0]["exitCode"], 3);
 
     // ---- Scenario 7: raw non-JSON output on nonzero exit ---------------
+    // V110-04 R110-S07 (#3275): scout declares `output: context.md` (relative
+    // to the cwd = this crate). A stale report at the declared path is removed
+    // once the child starts and a failed run writes nothing, so the file must
+    // be gone after the failure — never the earlier report.
+    let scout_output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("context.md");
+    std::fs::write(&scout_output, "stale report from an earlier run").unwrap();
     rpi_test_env::set_var("RPI_E2E_MODE", "rawjunk");
     let result = execute(json!({
         "agent": "scout",
@@ -1066,8 +1072,15 @@ fn e2e_fixed_child_full_pipeline() {
             .unwrap()
             .contains("this is not json at all")
     );
+    assert!(
+        !scout_output.exists(),
+        "a failed run leaves no output file behind (stale report removed at start): {}",
+        std::fs::read_to_string(&scout_output).unwrap_or_default()
+    );
 
     // ---- Scenario 8: willRetry then settled ----------------------------
+    // R110-S07, the other half: a completed run writes the declared file.
+    std::fs::write(&scout_output, "stale report from an earlier run").unwrap();
     rpi_test_env::set_var("RPI_E2E_MODE", "willretry");
     let result = execute(json!({
         "agent": "scout",
@@ -1079,6 +1092,11 @@ fn e2e_fixed_child_full_pipeline() {
     assert_eq!(
         result["content"][0]["text"].as_str().unwrap(),
         "after retry"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&scout_output).unwrap_or_default(),
+        "after retry",
+        "a completed run replaces the stale report with its own output"
     );
 
     // ---- Scenario 8b (TE14, re-based at v0.70 #2270): provider failure

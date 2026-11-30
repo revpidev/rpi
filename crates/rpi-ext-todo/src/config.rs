@@ -264,11 +264,13 @@ pub fn get_max_widget_lines() -> usize {
     resolve_max_widget_lines(load_config().get("maxWidgetLines").cloned())
 }
 
-/// `getMaxWidgetLines` (config.ts:37-42 @ v2.16.0): `0` is the off sentinel
-/// (`=== 0`, so `0.0`/`"0"` do not count); otherwise the floor applies.
+/// `getMaxWidgetLines` (config.ts:37-42 @ v2.16.0): a JSON number equal to
+/// JS `0` (`=== 0`: `0`, `0.0` and `-0` all compare equal) is the off
+/// sentinel; the string `"0"` is not a number and falls back; otherwise the
+/// floor applies.
 fn resolve_max_widget_lines(lines: Option<Value>) -> usize {
     match lines {
-        Some(Value::Number(number)) if number.is_i64() && number.as_i64() == Some(0) => 0,
+        Some(Value::Number(number)) if number.as_f64() == Some(0.0) => 0,
         Some(Value::Number(number))
             if number
                 .as_i64()
@@ -485,23 +487,27 @@ mod tests {
     }
 
     /// V110-04 R110-TE58 (#344; upstream config.test.ts "`maxWidgetLines: 0`
-    /// turns the overlay off"): `0` is the off sentinel, `0.0`/`"0"`/other
-    /// sub-floor values fall back to the default.
+    /// turns the overlay off"): every JSON number equal to JS `0` (`0`, `0.0`,
+    /// `-0` and the JSON text `-0`) is the off sentinel; the string `"0"` and
+    /// other sub-floor values fall back to the default.
     #[test]
     fn max_widget_lines_zero_turns_the_overlay_off() {
-        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": 0 }))));
-        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
-        // JS `-0 === 0` is true: negative zero is the off sentinel too.
-        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": -0 }))));
-        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
-        for not_zero in [json!(0.0), json!("0")] {
-            let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": not_zero }))));
+        for zero in [json!(0), json!(0.0), json!(-0)] {
+            let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": zero }))));
             assert_eq!(
                 get_max_widget_lines_from(xdg.as_deref(), &home),
-                DEFAULT_MAX_WIDGET_LINES,
-                "{not_zero}"
+                0,
+                "{zero}"
             );
         }
+        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": -0.0 }))));
+        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
+        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": "0" }))));
+        assert_eq!(
+            get_max_widget_lines_from(xdg.as_deref(), &home),
+            DEFAULT_MAX_WIDGET_LINES,
+            "the string \"0\" is not a number"
+        );
     }
 
     #[test]
