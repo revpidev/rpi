@@ -423,6 +423,9 @@ pub struct ForegroundRunInput {
     /// another run's transcript. Explicit/shared roots stay `false`.
     pub session_dir_is_derived: bool,
     pub session_file: Option<PathBuf>,
+    /// V110-04 R110-S05: tracked-file snapshot of `cwd` taken before the
+    /// child starts; a timeout compares against it for the recovery summary.
+    pub mutation_snapshot: Option<crate::p1::mutation_evidence::TrackedMutationSnapshot>,
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub run_id: String,
@@ -1212,6 +1215,10 @@ pub async fn run_foreground(input: &ForegroundRunInput) -> ForegroundRunResult {
         model: input.model.clone(),
         thinking: input.thinking.clone(),
         started_at_ms: run_started,
+        // R110-S04: progress rows name the child's session file.
+        session_file: input.session_file.clone(),
+        session_dir: input.session_dir.clone(),
+        session_dir_is_derived: input.session_dir_is_derived,
     };
     let guard = GuardContext {
         control: input.control.clone(),
@@ -2216,6 +2223,8 @@ fn synthesize_exit_from_parts(
     }
 
     let mut final_output = final_output_raw;
+    // The explicit session file (fork/`sessionFile`/resume) known at launch.
+    let resolved_session_file = input.session_file.clone();
     // #2653 (9bc8f2d1): text still streaming when the child timed out or its
     // session/prompt failed never reached a completed message. The partial
     // text is kept for those two causes only; stop, interrupt, abort, and
@@ -2239,12 +2248,46 @@ fn synthesize_exit_from_parts(
         };
         output_partial = true;
     }
-    if timed_out && !final_output.trim().is_empty() {
+    // R110-S05 (#3287, execution.ts:1644-1665 @ f8248a7d): a timed-out child
+    // leaves a bounded recovery summary — the changed tracked files, or one
+    // line saying they are unavailable (a cwd outside Git never reads git's
+    // option reference) — between the timeout cause and any partial output.
+    if timed_out {
         let timeout_note = format!(
             "Subagent timed out after {}ms.",
             input.timeout_ms.unwrap_or_default()
         );
-        final_output = format!("{timeout_note}\n\nPartial output before timeout:\n{final_output}");
+        let evidence = match &input.mutation_snapshot {
+            Some(snapshot) => crate::p1::mutation_evidence::collect_tracked_mutation_evidence(
+                snapshot, &input.cwd,
+            ),
+            None => crate::p1::mutation_evidence::TrackedMutationEvidence::default(),
+        };
+        let summary = crate::p1::mutation_evidence::build_timeout_recovery_summary(
+            crate::p1::mutation_evidence::TimeoutRecoveryInput {
+                termination: "timed-out",
+                evidence,
+                // The output-file/structured-output report status is not
+                // known at this point of rpi's terminal synthesis (bounded
+                // port): the summary reads `not-requested`.
+                required_output_missing: None,
+                current_tool: state.current_tool.clone(),
+                current_tool_args: state
+                    .current_tool_args
+                    .as_ref()
+                    .map(|args| args.to_string()),
+                current_path: state.current_path.clone(),
+                session_file: resolved_session_file
+                    .as_ref()
+                    .map(|file| file.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        final_output = crate::p1::mutation_evidence::format_timeout_output(
+            &timeout_note,
+            &summary,
+            &final_output,
+        );
     }
 
     // A forced drain is exit 0 only when no child error won; the
@@ -2347,7 +2390,7 @@ fn synthesize_exit_from_parts(
         last_activity_at: state.last_activity_at,
         duration_ms,
         artifact_paths: None,
-        session_file: input.session_file.clone().or_else(|| {
+        session_file: resolved_session_file.clone().or_else(|| {
             // Fresh children get a host-assigned filename under the derived
             // per-run root; without this lookup a completed run had no
             // sessionFile to resume from. Explicit/shared roots are skipped
@@ -2680,6 +2723,8 @@ mod terminal_classification_tests {
                 mutates: false,
                 started_at: 0,
                 args: String::new(),
+                command: None,
+                command_truncated: false,
                 attention_emitted: false,
             },
         );
@@ -2691,6 +2736,8 @@ mod terminal_classification_tests {
                 mutates: true,
                 started_at: 50,
                 args: String::new(),
+                command: None,
+                command_truncated: false,
                 attention_emitted: false,
             },
         );
@@ -2749,6 +2796,8 @@ mod terminal_classification_tests {
                 mutates: false,
                 started_at: 50,
                 args: String::new(),
+                command: None,
+                command_truncated: false,
                 attention_emitted: false,
             },
         );
@@ -2800,6 +2849,7 @@ mod terminal_classification_tests {
             session_dir: None,
             session_dir_is_derived: false,
             session_file: None,
+            mutation_snapshot: None,
             model: None,
             thinking: None,
             run_id: "00000000".to_string(),

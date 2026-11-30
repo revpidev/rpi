@@ -11,7 +11,10 @@
 //! Upstream pushes every event plus a 1s activity-timer tick. The
 //! `deriveActivityState` engine is ported in TE51 (`runner/control.rs` +
 //! `runner/guard.rs`): `activityState`/`lastActivityAt` and `controlEvents`
-//! now carry `active_long_running`/`needs_attention` transitions.
+//! now carry `active_long_running`/`needs_attention` transitions. V110-04
+//! R110-S04 (#3289): progress rows name the child's session file.
+
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
@@ -42,6 +45,29 @@ pub struct StreamMeta {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub started_at_ms: u64,
+    /// V110-04 R110-S04 (#3289, execution.ts:519-524 @ f8248a7d): the
+    /// child's session file — explicit for fork/`sessionFile` launches; a
+    /// fresh child under a derived per-run `session_dir` gets a host-assigned
+    /// file that is discovered from the first update once it exists.
+    pub session_file: Option<PathBuf>,
+    pub session_dir: Option<PathBuf>,
+    pub session_dir_is_derived: bool,
+}
+
+impl StreamMeta {
+    /// The child's session file for `details.progress[].sessionFile`, or
+    /// `None` while the child has none (upstream "when the child has one").
+    /// Explicit/shared session roots are never scanned: the newest `.jsonl`
+    /// there may belong to another run.
+    fn resolve_session_file(&self) -> Option<PathBuf> {
+        if let Some(file) = &self.session_file {
+            return Some(file.clone());
+        }
+        if !self.session_dir_is_derived {
+            return None;
+        }
+        super::foreground_history::newest_session_file(self.session_dir.as_deref()?)
+    }
 }
 
 /// `appendRecentOutput` (execution.ts:220-226): append the non-blank lines
@@ -158,6 +184,14 @@ pub fn snapshot_progress(state: &ChildRunState, meta: &StreamMeta, now_ms: u64) 
     map.insert("agent".to_string(), json!(meta.agent));
     map.insert("status".to_string(), json!("running"));
     map.insert("task".to_string(), json!("[prompt redacted]"));
+    // R110-S04: every progress row names the child's session file from the
+    // first update, when the child has one.
+    if let Some(session_file) = meta.resolve_session_file() {
+        map.insert(
+            "sessionFile".to_string(),
+            json!(session_file.to_string_lossy()),
+        );
+    }
     if let Some(skills) = &meta.skills {
         map.insert("skills".to_string(), json!(skills));
     }
@@ -165,6 +199,14 @@ pub fn snapshot_progress(state: &ChildRunState, meta: &StreamMeta, now_ms: u64) 
         map.insert("currentTool".to_string(), json!(current_tool));
         if let Some(args) = &state.current_tool_args {
             map.insert("currentToolArgs".to_string(), json!(args));
+        }
+        // R110-S13: the whole `bash` command (one entry per line) rides the
+        // progress row so the Fleet widget can expand it.
+        if let Some(command) = &state.current_tool_command {
+            map.insert("currentToolCommand".to_string(), json!(command));
+            if state.current_tool_command_truncated {
+                map.insert("currentToolCommandTruncated".to_string(), json!(true));
+            }
         }
         if let Some(started_at) = state.current_tool_started_at {
             map.insert("currentToolStartedAt".to_string(), json!(started_at));
@@ -230,6 +272,14 @@ pub fn snapshot_stream_result(
     map.insert("context".to_string(), json!(context));
     map.insert("exitCode".to_string(), json!(0));
     map.insert("outputState".to_string(), json!("absent"));
+    // R110-S04 (execution.ts:866/:1003/:1044): the streamed result rows
+    // carry the same `sessionFile`.
+    if let Some(session_file) = meta.resolve_session_file() {
+        map.insert(
+            "sessionFile".to_string(),
+            json!(session_file.to_string_lossy()),
+        );
+    }
     map.insert("usage".to_string(), state.usage_json());
     if let Some(model) = state.model.clone().or_else(|| meta.model.clone()) {
         map.insert("model".to_string(), json!(model));
@@ -308,7 +358,60 @@ mod tests {
             model: None,
             thinking: Some("low".to_string()),
             started_at_ms: 1_000,
+            session_file: None,
+            session_dir: None,
+            session_dir_is_derived: false,
         }
+    }
+
+    /// V110-04 R110-S04 (#3289; upstream foreground-progress-session-file
+    /// .test.ts "names the child's session file in every progress update,
+    /// from the first" / "leaves the field out for a child without a
+    /// session file"): an explicit session file rides every progress row and
+    /// result row; a fresh child's host-assigned file appears from the first
+    /// update once it exists under the derived per-run dir; a shared session
+    /// root is never scanned.
+    #[test]
+    fn progress_rows_name_the_child_session_file() {
+        let state = ChildRunState::default();
+        // No session file → field absent.
+        let (_, details) = single_update_details(&state, &meta(), "fresh", 2_000);
+        assert!(details["progress"][0].get("sessionFile").is_none());
+        assert!(details["results"][0].get("sessionFile").is_none());
+        // Explicit session file (fork/`sessionFile` launch).
+        let mut fork_meta = meta();
+        fork_meta.session_file = Some(PathBuf::from("/tmp/sessions/fork.jsonl"));
+        let (first, details) = single_update_details(&state, &fork_meta, "fresh", 2_000);
+        assert_eq!(first, "(running...)", "the initial frame has no output yet");
+        assert_eq!(
+            details["progress"][0]["sessionFile"],
+            json!("/tmp/sessions/fork.jsonl")
+        );
+        assert_eq!(
+            details["results"][0]["sessionFile"],
+            json!("/tmp/sessions/fork.jsonl")
+        );
+        // Derived per-run dir: discovered once the child creates its file.
+        let dir = std::env::temp_dir().join(format!("rpi-sub-sf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("run-1")).unwrap();
+        let mut fresh_meta = meta();
+        fresh_meta.session_dir = Some(dir.clone());
+        fresh_meta.session_dir_is_derived = true;
+        let (_, details) = single_update_details(&state, &fresh_meta, "fresh", 2_000);
+        assert!(details["progress"][0].get("sessionFile").is_none());
+        let file = dir.join("run-1").join("2026-11-30T00-00-00_child.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let (_, details) = single_update_details(&state, &fresh_meta, "fresh", 2_000);
+        assert_eq!(
+            details["progress"][0]["sessionFile"],
+            json!(file.to_string_lossy())
+        );
+        // A shared root is never scanned (the newest file may be another run's).
+        fresh_meta.session_dir_is_derived = false;
+        let (_, details) = single_update_details(&state, &fresh_meta, "fresh", 2_000);
+        assert!(details["progress"][0].get("sessionFile").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn feed_tool_start(state: &mut ChildRunState, tool: &str, args: &Value) {

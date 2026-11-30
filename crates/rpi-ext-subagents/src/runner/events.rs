@@ -952,6 +952,12 @@ pub struct ChildRunState {
     // Streaming progress face (execution.ts:891-929 + :931-1006).
     pub current_tool: Option<String>,
     pub current_tool_args: Option<String>,
+    /// V110-04 R110-S13 (#3308): the current `bash` call's whole command,
+    /// one entry per line, sanitized but not collapsed (None for other
+    /// tools); `current_tool_command_truncated` marks a copy cut at
+    /// [`MAX_SAVED_COMMAND_BYTES`].
+    pub current_tool_command: Option<Vec<String>>,
+    pub current_tool_command_truncated: bool,
     pub current_tool_started_at: Option<u64>,
     pub current_path: Option<String>,
     /// Unbounded in memory; the streamed snapshot bounds it to the last 32
@@ -1012,6 +1018,36 @@ pub struct ChildRunState {
 }
 
 /// One in-flight tool call (`pendingToolResultsByCallId`).
+/// Most command text kept for the expanded Fleet view (R110-S13); upstream
+/// cuts an oversized `argsPayload` at the transcript size cap and shows what
+/// was saved with a truncation marker.
+pub const MAX_SAVED_COMMAND_BYTES: usize = 8 * 1024;
+/// Lines of a command the expanded Fleet view shows under a row.
+pub const TOOL_PREVIEW_LINES: usize = 7;
+
+/// The whole `bash` command split into display lines (CR/LF aware, each line
+/// sanitized) up to [`MAX_SAVED_COMMAND_BYTES`]; `truncated` is set when the
+/// copy was cut.
+pub fn saved_command_lines(command: Option<&str>) -> (Option<Vec<String>>, bool) {
+    let Some(command) = command else {
+        return (None, false);
+    };
+    let mut lines = Vec::new();
+    let mut saved = 0usize;
+    let mut truncated = false;
+    for raw in command.split("\r\n").flat_map(|part| part.split('\n')) {
+        let line = super::display::sanitize_display_text(raw);
+        let bytes = line.len();
+        if saved + bytes > MAX_SAVED_COMMAND_BYTES {
+            truncated = true;
+            break;
+        }
+        saved += bytes;
+        lines.push(line);
+    }
+    (Some(lines), truncated)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PendingToolCall {
     pub tool: String,
@@ -1020,6 +1056,10 @@ pub struct PendingToolCall {
     pub started_at: u64,
     /// Display preview captured at start (for `recentTools` on the call's end).
     pub args: String,
+    /// R110-S13: the full multi-line `bash` command captured at start (None
+    /// for other tools) and whether the saved copy was cut at the cap.
+    pub command: Option<Vec<String>>,
+    pub command_truncated: bool,
     /// The open-tool attention for this call was already evaluated in its
     /// own threshold window (upstream `attentionEmitted`); a parallel batch
     /// must not let the oldest call starve every later call.
@@ -1096,6 +1136,8 @@ impl Default for ChildRunState {
             partial_text: String::new(),
             current_tool: None,
             current_tool_args: None,
+            current_tool_command: None,
+            current_tool_command_truncated: false,
             current_tool_started_at: None,
             current_path: None,
             recent_tools: Vec::new(),
@@ -1291,6 +1333,15 @@ impl ChildRunState {
                         }
                     }
                 }
+                // R110-S13: keep the whole `bash` command for the expanded
+                // Fleet view (every line, sanitized; cut at the saved cap).
+                let (command, command_truncated) = if tool_name.as_deref() == Some("bash") {
+                    saved_command_lines(
+                        tool_args.get("command").and_then(serde_json::Value::as_str),
+                    )
+                } else {
+                    (None, false)
+                };
                 outcome.tool_start = Some(ToolStartSignal {
                     tool_call_id: tool_call_id.clone(),
                     tool: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
@@ -1304,6 +1355,8 @@ impl ChildRunState {
                         mutates,
                         started_at: now_ms,
                         args: super::display::extract_tool_args_preview(&tool_args),
+                        command: command.clone(),
+                        command_truncated,
                         attention_emitted: false,
                     },
                 );
@@ -1315,6 +1368,8 @@ impl ChildRunState {
                     .current_tool
                     .as_ref()
                     .map(|_| super::display::extract_tool_args_preview(&tool_args));
+                self.current_tool_command = command;
+                self.current_tool_command_truncated = command_truncated;
                 self.current_tool_started_at = Some(now_ms);
                 self.current_path = path;
                 self.refresh_tool_budget_projection();
@@ -1421,6 +1476,8 @@ impl ChildRunState {
                         self.current_tool_call_id = Some(id);
                         self.current_tool = Some(pending.tool);
                         self.current_tool_args = Some(pending.args);
+                        self.current_tool_command = pending.command;
+                        self.current_tool_command_truncated = pending.command_truncated;
                         self.current_tool_mutates = pending.mutates;
                         self.current_tool_attention_emitted = pending.attention_emitted;
                         self.current_tool_started_at = Some(pending.started_at);
@@ -1429,6 +1486,8 @@ impl ChildRunState {
                         self.current_tool_call_id = None;
                         self.current_tool = None;
                         self.current_tool_args = None;
+                        self.current_tool_command = None;
+                        self.current_tool_command_truncated = false;
                         self.current_tool_mutates = false;
                         self.current_tool_attention_emitted = false;
                         self.current_tool_started_at = None;
@@ -1933,6 +1992,69 @@ pub fn truncate_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V110-04 R110-S13: a `bash` tool start keeps the whole multi-line
+    /// command (CR/LF split, sanitized per line) for the expanded Fleet view,
+    /// cut at the saved cap; other tools keep none; the end event and the
+    /// pending-call restore both carry it.
+    #[test]
+    fn bash_tool_start_keeps_the_whole_command() {
+        let mut state = ChildRunState::default();
+        state.process_line(
+            &serde_json::json!({
+                "type": "tool_execution_start",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "args": { "command": "cat <<'EOF'\r\nfirst  line\u{0007}\nsecond\nEOF" }
+            })
+            .to_string(),
+            1_000,
+        );
+        assert_eq!(
+            state.current_tool_command.as_deref(),
+            Some(
+                ["cat <<'EOF'", "first line", "second", "EOF",]
+                    .iter()
+                    .map(|line| (*line).to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            )
+        );
+        assert!(!state.current_tool_command_truncated);
+        assert_eq!(
+            state.current_tool_args.as_deref(),
+            Some("cat <<'EOF' first line second EOF")
+        );
+        // Oversized: cut at the cap with the truncated flag.
+        let (lines, truncated) = saved_command_lines(Some(&format!(
+            "{}\n{}",
+            "x".repeat(MAX_SAVED_COMMAND_BYTES),
+            "tail"
+        )));
+        assert_eq!(
+            lines.as_deref(),
+            Some(vec!["x".repeat(MAX_SAVED_COMMAND_BYTES)].as_slice())
+        );
+        assert!(truncated);
+        assert_eq!(saved_command_lines(None), (None, false));
+        assert_eq!(
+            saved_command_lines(Some("")),
+            (Some(vec![String::new()]), false)
+        );
+        // Another tool keeps no command.
+        let mut state = ChildRunState::default();
+        state.process_line(
+            &serde_json::json!({
+                "type": "tool_execution_start",
+                "toolCallId": "c2",
+                "toolName": "read",
+                "args": { "path": "a.ts" }
+            })
+            .to_string(),
+            1_000,
+        );
+        assert_eq!(state.current_tool_command, None);
+    }
 
     #[test]
     fn byte_tail_keeps_utf8_boundary() {

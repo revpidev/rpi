@@ -1343,6 +1343,10 @@ pub async fn run_child_async(
         session_dir,
         session_dir_is_derived: ctx.session_root_is_derived,
         session_file,
+        // R110-S05: tracked-file snapshot before the child starts.
+        mutation_snapshot: Some(crate::p1::mutation_evidence::snapshot_tracked_mutations(
+            &effective_cwd,
+        )),
         model: candidates.first().cloned(),
         thinking,
         run_id: ctx.run_id.clone(),

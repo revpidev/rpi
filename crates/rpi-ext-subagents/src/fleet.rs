@@ -107,6 +107,11 @@ pub struct FleetRow {
     /// S36: latest `contact_supervisor(progress_update)` text and age.
     pub progress: Option<String>,
     pub progress_age_ms: Option<u64>,
+    /// V110-04 R110-S13 (#3308): the whole multi-line `bash` command of the
+    /// row's current/last tool call (one entry per line) and whether the
+    /// saved copy was cut at the cap — expanded view only.
+    pub command_lines: Option<Vec<String>>,
+    pub command_truncated: bool,
 }
 
 /// Everything one push renders from.
@@ -303,6 +308,35 @@ fn fleet_row(run_id: &str, status: &Value, started_ms: u64, now_ms: u64) -> Flee
         ),
         None => (None, None),
     };
+    // R110-S13: the running child's — else the last finished step's — bash
+    // command, kept on the step after completion.
+    let command_step = steps
+        .iter()
+        .find(|step| {
+            step["status"].as_str() == Some(STATE_RUNNING)
+                && step.get("currentToolCommand").is_some()
+        })
+        .or_else(|| {
+            steps
+                .iter()
+                .rev()
+                .find(|step| step.get("currentToolCommand").is_some())
+        });
+    let command_lines = command_step
+        .and_then(|step| step.get("currentToolCommand"))
+        .and_then(Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .filter(|lines: &Vec<String>| !lines.is_empty());
+    let command_truncated = command_step
+        .and_then(|step| step.get("currentToolCommandTruncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     FleetRow {
         run_id: run_id.to_string(),
         mode,
@@ -314,6 +348,8 @@ fn fleet_row(run_id: &str, status: &Value, started_ms: u64, now_ms: u64) -> Flee
         activity_state,
         progress,
         progress_age_ms,
+        command_lines,
+        command_truncated,
     }
 }
 
@@ -476,6 +512,41 @@ pub fn fleet_tree(snapshot: &FleetSnapshot, expanded: bool) -> Value {
             "type": "text",
             "props": { "text": text, "fg": fg, "truncate": true },
         }));
+        // R110-S13 (`renderExpandedTool`, fleet-transcript.ts:46-56 @
+        // f8248a7d): the bash call's whole command, every line under the
+        // row (`$ ` on the first), while it runs and after it finishes; an
+        // oversized command shows what was saved and says it was truncated.
+        if let Some(lines) = &row.command_lines {
+            for (index, line) in lines
+                .iter()
+                .take(crate::runner::events::TOOL_PREVIEW_LINES)
+                .enumerate()
+            {
+                let prefix = if index == 0 { "$ " } else { "  " };
+                children.push(json!({
+                    "type": "text",
+                    "props": {
+                        "text": format!("  {prefix}{line}"),
+                        "fg": "dim",
+                        "truncate": true,
+                    },
+                }));
+            }
+            let hidden = lines
+                .len()
+                .saturating_sub(crate::runner::events::TOOL_PREVIEW_LINES);
+            if row.command_truncated || hidden > 0 {
+                let note = if row.command_truncated {
+                    "  … arguments truncated; showing what was saved".to_string()
+                } else {
+                    format!("  … {hidden} more command lines")
+                };
+                children.push(json!({
+                    "type": "text",
+                    "props": { "text": note, "fg": "dim", "truncate": true },
+                }));
+            }
+        }
     }
     if snapshot.run_count() > rows.len() {
         children.push(json!({
@@ -664,6 +735,8 @@ mod tests {
             activity_state: None,
             progress: None,
             progress_age_ms: None,
+            command_lines: None,
+            command_truncated: false,
         }
     }
 
@@ -742,6 +815,120 @@ mod tests {
             0,
         );
         assert_eq!(row.agent_label, "echo");
+    }
+
+    /// V110-04 R110-S13 (#3308; upstream fleet-transcript.test.ts "shows a
+    /// running bash tool's full multiline command when tools are expanded"):
+    /// the expanded view shows the whole command under the row (`$ ` on the
+    /// first line) while the child runs and after it finished; the collapsed
+    /// view never does; an oversized command shows what was saved and says
+    /// it was truncated.
+    #[test]
+    fn expanded_tree_shows_the_whole_bash_command() {
+        let command = "python3 - <<'PY'\nfrom pathlib import Path\nimport json\nprint(json.dumps({'cwd': '.'}))\nPY";
+        let mut status = json!({
+            "mode": "single",
+            "state": "running",
+            "steps": [{ "agent": "echo", "status": "running", "currentTool": "bash",
+                        "currentToolCommand": command.split('\n').collect::<Vec<_>>(),
+                        "currentToolArgs": "python3 - <<'PY' from pathlib import Path import json..."}]
+        });
+        let running = fleet_row("run-1", &status, 0, 1_000);
+        let lines: Vec<String> = command.split('\n').map(str::to_string).collect();
+        assert_eq!(running.command_lines.as_deref(), Some(lines.as_slice()));
+        assert!(!running.command_truncated);
+        let tree = fleet_tree(
+            &FleetSnapshot {
+                active: vec![running],
+                lingering: vec![],
+                limit: None,
+                earlier_done: 0,
+            },
+            true,
+        );
+        let texts: Vec<&str> = tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["props"]["text"].as_str().unwrap())
+            .collect();
+        assert!(
+            texts.contains(&"  $ python3 - <<'PY'")
+                && texts.contains(&"    from pathlib import Path")
+                && texts.contains(&"    import json")
+                && texts.contains(&"    PY"),
+            "{texts:?}"
+        );
+        // Collapsed: the one-line summary only.
+        let collapsed = fleet_tree(
+            &FleetSnapshot {
+                active: vec![fleet_row("run-1", &status, 0, 1_000)],
+                lingering: vec![],
+                limit: None,
+                earlier_done: 0,
+            },
+            false,
+        );
+        assert_eq!(collapsed["children"].as_array().unwrap().len(), 1);
+        // After the child finished the command stays on the step (it is not
+        // a live field) and still renders under the lingering row.
+        status["steps"][0]["status"] = json!("complete");
+        let object = status["steps"][0].as_object_mut().unwrap();
+        for key in ["currentTool", "currentToolArgs"] {
+            object.remove(key);
+        }
+        let done = fleet_row("run-1", &status, 0, 1_000);
+        assert_eq!(done.command_lines.as_ref().map(Vec::len), Some(5));
+        assert!(done.current_tool.is_none());
+        // Oversized command: saved lines plus the truncation note.
+        let mut oversized = json!({
+            "mode": "single",
+            "state": "running",
+            "steps": [{ "agent": "echo", "status": "running",
+                        "currentToolCommand": (0..12).map(|i| format!("line {i}")).collect::<Vec<_>>(),
+                        "currentToolCommandTruncated": true}]
+        });
+        let big = fleet_row("run-1", &oversized, 0, 1_000);
+        assert!(big.command_truncated);
+        let tree = fleet_tree(
+            &FleetSnapshot {
+                active: vec![big],
+                lingering: vec![],
+                limit: None,
+                earlier_done: 0,
+            },
+            true,
+        );
+        let texts: Vec<&str> = tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["props"]["text"].as_str().unwrap())
+            .collect();
+        assert!(
+            texts.contains(&"  … arguments truncated; showing what was saved"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("line 7")), "{texts:?}");
+        // A long but complete command counts the hidden lines instead.
+        oversized["steps"][0]["currentToolCommandTruncated"] = json!(false);
+        let long = fleet_row("run-1", &oversized, 0, 1_000);
+        let tree = fleet_tree(
+            &FleetSnapshot {
+                active: vec![long],
+                lingering: vec![],
+                limit: None,
+                earlier_done: 0,
+            },
+            true,
+        );
+        let texts: Vec<&str> = tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["props"]["text"].as_str().unwrap())
+            .collect();
+        assert!(texts.contains(&"  … 5 more command lines"), "{texts:?}");
     }
 
     #[test]

@@ -293,6 +293,48 @@ mod te18_gate_tests {
         );
     }
 
+    /// V110-04 R110-S03 (#3291/#3296, fork-tool-declarations.test.ts "fails
+    /// before the provider gets a request whose tools an extension replaced"
+    /// / "leaves out an allowlisted tool an extension keeps inactive"): rpi's
+    /// pre-spawn gate is the equivalent — a tool an extension swapped out of
+    /// the registry fails the launch before any spawn (hence before the first
+    /// model request) and is named; a tool the extension merely keeps
+    /// inactive stays registered and does not count as missing.
+    #[test]
+    fn gate_names_replaced_tools_and_keeps_inactive_registered_ones() {
+        // pi-fabric's code mode replaced `read` with `fabric_exec`.
+        let replaced: Vec<String> = ["bash", "fabric_exec"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let error = check_host_tool_face(
+            &["read".to_string(), "bash".to_string()],
+            &[],
+            Ok(&replaced[..]),
+            "scout",
+        )
+        .expect_err("replaced tool must fail before launch");
+        assert!(
+            error.starts_with("Agent 'scout' requested unavailable child tools: read."),
+            "{error}"
+        );
+        // An extension keeps `web_enable` inactive on purpose (pi-web-access):
+        // it is still registered, so the allowlisted child may launch.
+        let inactive_registered: Vec<String> = ["read", "bash", "web_enable"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            check_host_tool_face(
+                &["read".to_string(), "web_enable".to_string()],
+                &[],
+                Ok(&inactive_registered[..]),
+                "scout"
+            ),
+            Ok(())
+        );
+    }
+
     #[test]
     fn gate_fails_closed_with_adr0017_wording() {
         let host: Vec<String> = ["read"].iter().map(|s| s.to_string()).collect();

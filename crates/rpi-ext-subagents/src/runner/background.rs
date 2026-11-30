@@ -1014,6 +1014,25 @@ pub fn start_run(run_id: &str, session_id: Option<&str>, body: &AsyncBody) -> Ar
                 .collect(),
         };
         current["steps"] = Value::Array(step_agents);
+        // R110-S04 (#3290): a child launched against a known session file
+        // (fork/explicit `sessionFile`, resume) names it from the start; a
+        // fresh child's host-assigned file lands on its step with the result.
+        let step_session_files: Vec<Option<PathBuf>> = match body {
+            AsyncBody::Single { spec, .. } => vec![spec.session_file.clone()],
+            AsyncBody::Tasks { entries, .. } => entries
+                .iter()
+                .map(|entry| entry.spec.session_file.clone())
+                .collect(),
+            // Chain steps always start a fresh child (no session file).
+            AsyncBody::Steps { steps, .. } => steps.iter().map(|_| None).collect(),
+        };
+        if let Some(steps) = current["steps"].as_array_mut() {
+            for (step, session_file) in steps.iter_mut().zip(step_session_files) {
+                if let Some(session_file) = session_file {
+                    step["sessionFile"] = json!(session_file.to_string_lossy());
+                }
+            }
+        }
     }
     update_status(&handle, |_| {});
     append_event(&run_dir, "run.started", json!({ "runId": run_id }));
@@ -1885,6 +1904,9 @@ pub(crate) fn project_step_activity(handle: &Arc<AsyncRunHandle>, index: u32, ac
     set_step_field(handle, index as usize, |step| {
         step["currentTool"] = activity["currentTool"].clone();
         step["currentPath"] = activity["currentPath"].clone();
+        // R110-S13: the whole `bash` command for the expanded Fleet view.
+        step["currentToolCommand"] = activity["currentToolCommand"].clone();
+        step["currentToolCommandTruncated"] = activity["currentToolCommandTruncated"].clone();
         if let Some(started_at) = activity["currentToolStartedAt"].as_u64() {
             step["currentToolStartedAt"] = json!(started_at);
         }
