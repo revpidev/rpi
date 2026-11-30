@@ -129,7 +129,9 @@ impl Component for ExtensionEditorComponent {
         // Key hints (extension-editor.ts:83-90).
         let hint = format!(
             "{}  {}  {}  {}",
-            key_hint(&self.theme, "tui.select.confirm", "submit"),
+            // #12518: the editor submits with `tui.input.submit`, not the
+            // select-confirm key (extension-editor.ts:96 @ fb0fe823).
+            key_hint(&self.theme, "tui.input.submit", "submit"),
             key_hint(&self.theme, "tui.input.newLine", "newline"),
             key_hint(&self.theme, "tui.select.cancel", "cancel"),
             key_hint(&self.theme, "app.editor.external", "external editor"),

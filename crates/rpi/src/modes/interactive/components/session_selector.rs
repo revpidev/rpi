@@ -600,6 +600,11 @@ pub struct SessionList {
     /// (session-selector.ts:291, 360-371).
     selection_touched: bool,
     search_input: Input,
+    /// `pendingSelectedPath` (session-selector.ts @ fb0fe823, #12106): the
+    /// session to select once it appears, while a progressive reload has
+    /// not yet delivered it — `/resume` no longer adopts an unrelated
+    /// session after deleting or renaming while the list reloads.
+    pending_selected_path: Option<String>,
     show_cwd: bool,
     sort_mode: SortMode,
     name_filter: NameFilter,
@@ -626,6 +631,7 @@ impl SessionList {
             selected_index: 0,
             selection_touched: false,
             search_input: Input::new(),
+            pending_selected_path: None,
             show_cwd,
             sort_mode,
             name_filter,
@@ -658,8 +664,25 @@ impl SessionList {
     /// user has moved the selection; untouched lists follow the newest
     /// entry (index 0).
     pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionInfo>, show_cwd: bool) {
+        self.set_sessions_with_partial(sessions, show_cwd, false);
+    }
+
+    /// `setSessions(sessions, showCwd, partial)` (session-selector.ts
+    /// :358-380 @ fb0fe823, #12106): `partial` is true when more sessions
+    /// are still loading; a selected session missing from a partial list
+    /// stays the selection target until it arrives.
+    pub(crate) fn set_sessions_with_partial(
+        &mut self,
+        sessions: Vec<SessionInfo>,
+        show_cwd: bool,
+        partial: bool,
+    ) {
+        let pending_path = self
+            .selection_touched
+            .then(|| self.pending_selected_path.clone())
+            .flatten();
         let selected_path = if self.selection_touched {
-            self.get_selected_session_path()
+            pending_path.or_else(|| self.get_selected_session_path())
         } else {
             None
         };
@@ -676,6 +699,14 @@ impl SessionList {
                 .position(|node| node.session.path.to_string_lossy() == selected_path);
             if let Some(selected_index) = selected_index {
                 self.selected_index = selected_index;
+                self.pending_selected_path = None;
+            } else if partial {
+                // The selected session may not have loaded yet: keep it as
+                // the target instead of adopting whichever session the index
+                // now points to.
+                self.pending_selected_path = Some(selected_path);
+            } else {
+                self.pending_selected_path = None;
             }
         }
     }
@@ -853,11 +884,26 @@ impl SessionList {
         else if kb.matches_id(data, "tui.select.cancel") {
             return Some(SessionListEvent::Cancel);
         }
-        // Pass everything else to the search input (session-selector.ts:633-636).
+        // Pass everything else to the search input (session-selector.ts
+        // :653-666 @ fb0fe823, #12245): a changed, non-empty query selects
+        // the top row — the best match, as `/model` does; cursor keys leave
+        // the query and the selection as they are.
         else {
+            let previous_query = self.search_input.get_value().to_string();
             self.search_input.handle_input(data);
             let query = self.search_input.get_value().to_string();
+            if query == previous_query {
+                return None;
+            }
             self.filter_sessions(&query);
+            if query.trim().is_empty() {
+                return None;
+            }
+            self.selected_index = 0;
+            // Untouched, sessions that are still loading keep the selection
+            // on the top row instead of on this session.
+            self.selection_touched = false;
+            self.pending_selected_path = None;
         }
         None
     }
@@ -1401,8 +1447,11 @@ impl SessionSelectorComponent {
                     let Some(partial) = partial else { continue };
                     *self.sessions_slot(scope) = Some(partial.clone());
                     if self.scope == scope {
-                        self.session_list
-                            .set_sessions(partial, scope == SessionScope::All);
+                        self.session_list.set_sessions_with_partial(
+                            partial,
+                            scope == SessionScope::All,
+                            true,
+                        );
                         self.header.set_progress(loaded, total);
                         changed = true;
                     }
@@ -1614,6 +1663,7 @@ impl SessionSelectorComponent {
         };
         let show_cwd = self.scope == SessionScope::All;
         self.session_list.set_sessions(sessions, show_cwd);
+        self.session_list.pending_selected_path = None;
 
         let message = match result.method {
             DeleteMethod::Trash => "Session moved to trash",
@@ -1764,9 +1814,11 @@ impl SessionSelectorComponent {
             lines.push(String::new()); // Spacer(1)
             lines.extend(self.rename_input.render(width));
             lines.push(String::new()); // Spacer(1)
+            // #12518 (session-selector.ts:922 @ fb0fe823): the rename
+            // input saves with `tui.input.submit`.
             let hint = format!(
                 "{} to save · {} to cancel",
-                key_text("tui.select.confirm"),
+                key_text("tui.input.submit"),
                 key_text("tui.select.cancel")
             );
             lines.extend(Text::new(self.theme.fg("muted", &hint), 1, 0, None).render(width));
@@ -3210,6 +3262,96 @@ mod tests {
             Some("/sessions/new.jsonl"),
             "touched selection preserves the selected path"
         );
+    }
+
+    /// #12106 (session-selector.ts:358-380 @ fb0fe823): a selected session
+    /// missing from a PARTIAL reload stays the selection target until it
+    /// arrives; it is not replaced by whichever session the index points to.
+    /// #12245 (session-selector.ts:653-666): a changed, non-empty query
+    /// selects the best match on row 0.
+    #[test]
+    fn partial_reload_keeps_the_selected_session_as_target() {
+        install_global_keybindings();
+        let mut list = SessionList::new(
+            Vec::new(),
+            false,
+            SortMode::Recent,
+            NameFilter::All,
+            None,
+            theme(),
+        );
+        list.set_sessions(
+            vec![
+                info("/sessions/a.jsonl", "a", 3_000),
+                info("/sessions/b.jsonl", "b", 2_000),
+                info("/sessions/c.jsonl", "c", 1_000),
+            ],
+            false,
+        );
+        list.process_input("\x1b[B"); // Down → b
+        list.process_input("\x1b[B"); // Down → c
+        assert_eq!(
+            list.get_selected_session_path().as_deref(),
+            Some("/sessions/c.jsonl")
+        );
+        // A partial reload after a delete has not delivered "c" yet: the
+        // selection must not drift onto "b".
+        list.set_sessions_with_partial(
+            vec![
+                info("/sessions/a.jsonl", "a", 3_000),
+                info("/sessions/b.jsonl", "b", 2_000),
+            ],
+            false,
+            true,
+        );
+        assert_eq!(
+            list.pending_selected_path.as_deref(),
+            Some("/sessions/c.jsonl"),
+            "the target is kept while the list is partial"
+        );
+        // The final publish delivers it: selected again.
+        list.set_sessions_with_partial(
+            vec![
+                info("/sessions/a.jsonl", "a", 3_000),
+                info("/sessions/c.jsonl", "c", 1_000),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            list.get_selected_session_path().as_deref(),
+            Some("/sessions/c.jsonl")
+        );
+        assert_eq!(list.pending_selected_path, None);
+        // A final publish without it clears the target.
+        list.set_sessions_with_partial(vec![info("/sessions/a.jsonl", "a", 3_000)], false, false);
+        assert_eq!(list.pending_selected_path, None);
+
+        // Search: a changed, non-empty query selects the best match (row 0);
+        // cursor keys inside the query do not move the selection.
+        let mut list = SessionList::new(
+            Vec::new(),
+            false,
+            SortMode::Recent,
+            NameFilter::All,
+            None,
+            theme(),
+        );
+        list.set_sessions(
+            vec![
+                info("/sessions/alpha.jsonl", "alpha", 3_000),
+                info("/sessions/beta.jsonl", "beta", 2_000),
+            ],
+            false,
+        );
+        list.process_input("\x1b[B"); // → beta
+        assert_eq!(list.selected_index, 1);
+        list.process_input("a");
+        assert_eq!(list.selected_index, 0, "typing selects the best match");
+        list.process_input("\x1b[B"); // cursor down inside the query? no: it moves the list
+        assert_eq!(list.selected_index, 1);
+        list.process_input("\x1b[D"); // left in the query: selection kept
+        assert_eq!(list.selected_index, 1);
     }
 
     #[test]

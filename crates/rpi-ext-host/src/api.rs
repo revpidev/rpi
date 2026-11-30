@@ -893,13 +893,52 @@ pub trait HostActions: Send + Sync {
 // UI bridge (ExtensionUIContext, types.ts:130-281)
 // ============================================================================
 
-/// `ExtensionUIDialogOptions` (types.ts:95-100). `signal` is not
+/// `blockedKind` (types.ts:120-125 @ fb0fe823, Pi v1.6.1 #12439): what an
+/// extension dialog waits for, reported as the `kind` of the blocked
+/// program status (OSC 7501). Defaults to `permission` for `confirm()` and
+/// `question` for `select()`/`input()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiBlockedKind {
+    Permission,
+    #[default]
+    Question,
+    /// A sign-in dialog (`/login` reports `auth`).
+    Auth,
+}
+
+impl UiBlockedKind {
+    /// The OSC 7501 `kind` token (`ProgramStatus["kind"]`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiBlockedKind::Permission => "permission",
+            UiBlockedKind::Question => "question",
+            UiBlockedKind::Auth => "auth",
+        }
+    }
+
+    /// Parse the `kind` token; `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "permission" => Some(UiBlockedKind::Permission),
+            "question" => Some(UiBlockedKind::Question),
+            "auth" => Some(UiBlockedKind::Auth),
+            _ => None,
+        }
+    }
+}
+
+/// `ExtensionUIDialogOptions` (types.ts:95-126 @ fb0fe823). `signal` is not
 /// serializable; programmatic dismiss lands with the W4 bridges.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiDialogOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// Additive (Pi v1.6.1): the blocked program-status kind; `None` keeps
+    /// the per-method default (see [`UiBlockedKind`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<UiBlockedKind>,
 }
 
 /// `notify` type parameter (types.ts:141).

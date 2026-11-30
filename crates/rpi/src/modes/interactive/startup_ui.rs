@@ -33,12 +33,15 @@ use rpi_tui::tui::{Component, Focusable, TuiStopOptions, shared_component_from_b
 use rpi_tui::tui_handle::TuiHandle;
 use rpi_tui::tui_main_screen::TuiMainScreen;
 
+use crate::config::APP_NAME;
 use crate::core::agent_session_runtime::AgentSessionRuntime;
 use crate::core::themes::load_theme;
 use crate::error::RpiError;
 
 use super::components::extension_selector::ExtensionSelectorComponent;
-use super::components::first_time_setup::{FirstTimeSetupComponent, FirstTimeSetupResult};
+use super::components::first_time_setup::{
+    FIRST_TIME_SETUP_QUESTION, FirstTimeSetupComponent, FirstTimeSetupResult,
+};
 use super::theme_watcher::detect_terminal_theme_for_auto;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -99,6 +102,22 @@ impl Focusable for SetupRegion {
     }
 }
 
+/// `ui.terminal.setProgramStatus({ state: "blocked", app: APP_NAME, ...blocked })`
+/// for a startup dialog (`showStartupDialog`, startup-ui.ts:124-135 @
+/// fb0fe823): the terminal re-reports it once the OSC 7501 probe reply
+/// arrives, and `stop()` clears it.
+pub(crate) fn report_startup_blocked(
+    ui: &TuiHandle,
+    kind: rpi_tui::program_status::ProgramStatusKind,
+    title: &str,
+) {
+    use rpi_tui::program_status::ProgramStatus;
+    let blocked = super::program_status::dialog_blocked_status(kind, title);
+    let mut status = ProgramStatus::blocked(blocked.kind, blocked.message);
+    status.app = Some(APP_NAME.to_owned());
+    ui.with_terminal(|terminal| terminal.set_program_status(&status));
+}
+
 /// `showFirstTimeSetup` (startup-ui.ts:202-227 @ fb0fe823) on the process terminal.
 pub(crate) async fn run_first_time_setup(runtime: &AgentSessionRuntime) -> Result<bool, RpiError> {
     run_first_time_setup_with_terminal(runtime, Box::new(ProcessTerminal::new())).await
@@ -130,6 +149,13 @@ pub(crate) async fn run_first_time_setup_with_terminal(
     // DSR replies are delivered by `pump` (startup-ui.ts starts the TUI
     // before detecting, lines 186-188).
     ui.start();
+    // First-time setup reports `kind=permission` with the question's first
+    // line (startup-ui.ts:225 @ fb0fe823, #12439).
+    report_startup_blocked(
+        &ui,
+        rpi_tui::program_status::ProgramStatusKind::Permission,
+        FIRST_TIME_SETUP_QUESTION,
+    );
     // §8.5: a panic inside the setup window (theme detection, component
     // render) must not leave the terminal in raw mode. Chained hook — the
     // interactive mode installs its own after this window closes; stop on
@@ -267,12 +293,23 @@ impl Focusable for SelectorRegion {
 ///   are not ported — same exemption as the first-time setup dialog.
 /// - `clearStartupTui`'s 25ms repaint delay is dropped; `ui.stop(TuiStopOptions::default())` restores
 ///   the terminal.
+///
+/// The startup selector with the default `blockedKind` of `question`
+/// (`showStartupSelector`, startup-ui.ts:186-204 @ fb0fe823); the
+/// project-trust prompt passes `permission` (#12439) through the terminal
+/// variant.
 pub(crate) fn run_startup_selector(
     settings: &crate::core::settings_manager::SettingsManager,
     title: &str,
     options: &[String],
 ) -> Option<String> {
-    run_startup_selector_with_terminal(settings, title, options, Box::new(ProcessTerminal::new()))
+    run_startup_selector_with_terminal(
+        settings,
+        title,
+        options,
+        rpi_tui::program_status::ProgramStatusKind::Question,
+        Box::new(ProcessTerminal::new()),
+    )
 }
 
 /// Terminal-injectable variant (test seam).
@@ -280,6 +317,7 @@ pub(crate) fn run_startup_selector_with_terminal(
     settings: &crate::core::settings_manager::SettingsManager,
     title: &str,
     options: &[String],
+    blocked_kind: rpi_tui::program_status::ProgramStatusKind,
     terminal: Box<dyn rpi_tui::terminal::Terminal + Send>,
 ) -> Option<String> {
     super::interactive_mode::install_global_keybindings();
@@ -306,6 +344,11 @@ pub(crate) fn run_startup_selector_with_terminal(
     ui_main.set_clear_on_shrink(settings.get_clear_on_shrink());
     let ui = TuiHandle::from_main(ui_main);
     ui.start();
+    // `showStartupDialog` (startup-ui.ts:124-135 @ fb0fe823, #12439): a
+    // dialog shown before interactive mode starts reports rpi as blocked on
+    // it (OSC 7501) — the first line of the title; stopping the startup TUI
+    // clears the report (terminal `stop()`).
+    report_startup_blocked(&ui, blocked_kind, title);
     let stop = Arc::new(AtomicBool::new(false));
     let driver_ui = ui.clone();
     let driver_stop = Arc::clone(&stop);
@@ -471,6 +514,41 @@ mod tests {
         assert!(analytics, "analytics opt-in persisted (default selection)");
     }
 
+    /// #12439: first-time setup reports `kind=permission` with the question's
+    /// first line.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // test env-guard held across awaits
+    async fn first_time_setup_reports_blocked_permission_status() {
+        let _env_guard = lock(&crate::modes::interactive::test_support::TEST_ENV_LOCK);
+        let _experimental = EnvGuard::set(crate::core::environment::ENV_EXPERIMENTAL, "1");
+        let _agent_dir = EnvGuard::remove(crate::config::ENV_AGENT_DIR);
+        let harness = build_test_session().await;
+        let terminal = StdArc::new(TestTerminal::new());
+        let terminal_box: Box<dyn Terminal + Send> = Box::new(TestTerminal::clone(&terminal));
+        let setup = tokio::spawn(async move {
+            run_first_time_setup_with_terminal(&harness.runtime, terminal_box).await
+        });
+        while !terminal.is_started() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        terminal.feed("\x1b");
+        assert!(!setup.await.expect("setup task").expect("no setup error"));
+        let blocked = terminal
+            .program_statuses()
+            .into_iter()
+            .find(|status| status.state == rpi_tui::program_status::ProgramStatusState::Blocked)
+            .expect("blocked status reported");
+        assert_eq!(
+            blocked.kind,
+            Some(rpi_tui::program_status::ProgramStatusKind::Permission)
+        );
+        assert_eq!(
+            blocked.message.as_deref(),
+            Some(super::super::components::first_time_setup::FIRST_TIME_SETUP_QUESTION)
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // test env-guard held across awaits
     async fn first_time_setup_cancel_skips_persisting() {
@@ -516,6 +594,7 @@ mod tests {
                 &settings,
                 "Trust project folder?",
                 &options,
+                rpi_tui::program_status::ProgramStatusKind::Permission,
                 terminal_box,
             )
         });
@@ -532,6 +611,46 @@ mod tests {
         assert_eq!(selected.as_deref(), Some("Do not trust"));
     }
 
+    /// #12439 (startup-ui.ts:124-135, 225 @ fb0fe823): a startup dialog
+    /// reports rpi as blocked on it — the first line of the title — and the
+    /// first-time setup / trust prompt report `kind=permission`.
+    #[test]
+    fn startup_selector_reports_blocked_program_status() {
+        let settings = crate::core::settings_manager::SettingsManager::in_memory(
+            crate::core::settings_manager::Settings::new(),
+            crate::core::settings_manager::SettingsManagerCreateOptions::default(),
+        );
+        let terminal = StdArc::new(TestTerminal::new());
+        let terminal_box: Box<dyn Terminal + Send> = Box::new(TestTerminal::clone(&terminal));
+        let options = vec!["Trust".to_string(), "Do not trust".to_string()];
+        let selector = std::thread::spawn(move || {
+            run_startup_selector_with_terminal(
+                &settings,
+                "Trust project folder?\n/home/me/project\nExtensions run code.",
+                &options,
+                rpi_tui::program_status::ProgramStatusKind::Permission,
+                terminal_box,
+            )
+        });
+        while !terminal.is_started() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        terminal.feed("\r");
+        assert_eq!(selector.join().expect("selector").as_deref(), Some("Trust"));
+        let statuses = terminal.program_statuses();
+        let blocked = statuses
+            .iter()
+            .find(|status| status.state == rpi_tui::program_status::ProgramStatusState::Blocked)
+            .expect("blocked status reported");
+        assert_eq!(
+            blocked.kind,
+            Some(rpi_tui::program_status::ProgramStatusKind::Permission)
+        );
+        assert_eq!(blocked.message.as_deref(), Some("Trust project folder?"));
+        assert_eq!(blocked.app.as_deref(), Some(crate::config::APP_NAME));
+    }
+
     #[test]
     fn startup_selector_escape_cancels() {
         let settings = crate::core::settings_manager::SettingsManager::in_memory(
@@ -542,7 +661,13 @@ mod tests {
         let terminal_box: Box<dyn Terminal + Send> = Box::new(TestTerminal::clone(&terminal));
 
         let selector = std::thread::spawn(move || {
-            run_startup_selector_with_terminal(&settings, "t", &["a".to_string()], terminal_box)
+            run_startup_selector_with_terminal(
+                &settings,
+                "t",
+                &["a".to_string()],
+                rpi_tui::program_status::ProgramStatusKind::Question,
+                terminal_box,
+            )
         });
 
         while !terminal.is_started() {

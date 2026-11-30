@@ -291,9 +291,15 @@ impl OAuthSelectorComponent {
                 )
             })
         };
-        self.selected_index = self
-            .selected_index
-            .min(self.filtered_providers.len().saturating_sub(1));
+        // #12245 (oauth-selector.ts:176-177 @ fb0fe823): a query moves the
+        // selection to the top row, so the best match is highlighted and
+        // Enter picks it instead of whichever entry was scrolled there.
+        self.selected_index = if query.is_empty() {
+            self.selected_index
+                .min(self.filtered_providers.len().saturating_sub(1))
+        } else {
+            0
+        };
     }
 
     /// `updateList` (oauth-selector.ts:114-162): rows for the visible window
@@ -476,11 +482,17 @@ impl Component for OAuthSelectorComponent {
         else if kb.matches_id(data, "tui.select.cancel") {
             (self.on_cancel)();
         }
-        // Pass everything else to search input (oauth-selector.ts:209-212)
+        // Pass everything else to search input (oauth-selector.ts:209-212);
+        // cursor keys leave the query as it is and must not move the
+        // selection (#12245).
         else {
             drop(kb);
+            let previous_query = self.search_input.get_value().to_string();
             self.search_input.handle_input(data);
             let query = self.search_input.get_value().to_string();
+            if query == previous_query {
+                return;
+            }
             self.filter_providers(&query);
         }
     }

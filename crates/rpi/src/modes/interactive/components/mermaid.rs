@@ -19,7 +19,10 @@
 //!   width is recomputed from `plain_lines` via `visible_width`, and the
 //!   upstream non-streaming warnings fallback (mermaid.ts:77-82) has no
 //!   counterpart because the ported renderer never reports warnings — it
-//!   falls back to a boxed source for anything it cannot draw.
+//!   falls back to a boxed source for anything it cannot draw. The
+//!   width-overflow note (#12324, mermaid.ts:89-96 @ fb0fe823) is kept: a
+//!   diagram wider than the terminal stays as source with a line saying how
+//!   many columns it needs, instead of silently falling back.
 //! - The renderer always needs `MermaidStyles`; with no theme the styles
 //!   are neutral (default terminal colors) and `plain_lines` are emitted,
 //!   mirroring upstream's `options.theme ? styled : plain` choice.
@@ -490,7 +493,27 @@ pub fn create_mermaid_markdown_transformer(
             let Some(art) = render(&code_block.literal, &styles, None) else {
                 continue;
             };
-            if art_width(&art) > context.available_width {
+            let width = art_width(&art);
+            if width > context.available_width {
+                // #12324 (mermaid.ts:89-96 @ fb0fe823): while streaming the
+                // raw fence stays as is; once final, a note says how many
+                // columns the diagram needs.
+                if context.is_streaming {
+                    continue;
+                }
+                let warning = format!(
+                    "Mermaid diagram not rendered: needs {width} columns, {} available",
+                    context.available_width
+                );
+                let styled_warning = theme
+                    .as_deref()
+                    .map(|theme| theme.fg("warning", &warning))
+                    .unwrap_or(warning);
+                // The raw fence plus the note replaces the block (the splice
+                // consumes the block's lines; the note is appended after the
+                // closing fence as upstream's `withWarning` does).
+                let note = format!("\n{}  \n", code_span(&styled_warning));
+                replacements.push((sp.start.line, sp.end.line, note));
                 continue;
             }
             let lines: Vec<String> = if theme.is_some() {
@@ -528,11 +551,17 @@ pub fn create_mermaid_markdown_transformer(
             return markdown;
         }
 
-        // Splice bottom-up so earlier spans' offsets stay valid.
+        // Splice bottom-up so earlier spans' offsets stay valid. A note-only
+        // replacement (#12324) keeps the raw block and inserts itself after
+        // the block's last line.
         let mut out = markdown.clone();
         for (start_line, end_line, replacement) in replacements.into_iter().rev() {
             let (start, end) = line_span(&out, start_line, end_line);
-            out.replace_range(start..end, &replacement);
+            if let Some(note) = replacement.strip_prefix('\n') {
+                out.insert_str(end, note);
+            } else {
+                out.replace_range(start..end, &replacement);
+            }
         }
         cache
             .lock()
@@ -642,13 +671,28 @@ mod tests {
         assert!(out.ends_with("\n\nafter paragraph\n"));
     }
 
+    /// G2 expected change (V110-02, #12324 — mermaid.ts:89-96 @ fb0fe823): a
+    /// final diagram wider than the terminal keeps its raw fenced source and
+    /// gains a note naming the columns it needs; while streaming the raw
+    /// block stays as is.
     #[test]
-    fn width_overflow_keeps_raw_block() {
-        // mermaid.ts:76: `art.width > availableWidth` keeps the raw fenced
-        // source.
+    fn width_overflow_keeps_raw_block_with_a_needed_columns_note() {
         let markdown = markdown_with_mermaid();
         let f = create_mermaid_markdown_transformer(move || MermaidRenderingMode::Streaming, None);
-        assert_eq!(apply(&f, markdown.clone(), false, "assistant", 4), markdown);
+        // Streaming: untouched.
+        assert_eq!(apply(&f, markdown.clone(), true, "assistant", 4), markdown);
+        // Final: raw block plus the note; surrounding prose intact.
+        let out = apply(&f, markdown.clone(), false, "assistant", 4);
+        assert!(out.starts_with("intro paragraph\n\n```mermaid\n"), "{out}");
+        assert!(
+            out.contains("\n```\n`Mermaid diagram not rendered: needs "),
+            "{out}"
+        );
+        assert!(out.contains(" columns, 4 available`  \n"), "{out}");
+        assert!(out.ends_with("after paragraph\n"), "{out}");
+        // Wide enough: rendered, no note.
+        let rendered = apply(&f, markdown, false, "assistant", 200);
+        assert!(!rendered.contains("not rendered"), "{rendered}");
     }
 
     #[test]

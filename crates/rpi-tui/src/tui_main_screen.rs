@@ -1565,13 +1565,18 @@ impl TuiMainScreenInner {
                 1
             };
             if image_reserved_rows > 1 {
-                let image_start_screen_row = i - viewport_top;
-                if image_start_screen_row < 0
-                    || image_start_screen_row + image_reserved_rows as i32 > height
-                {
+                // #12548 / #12597 (tui-main-screen.ts:500-507 @ fb0fe823):
+                // pre-clearing may scroll the screen when the image is
+                // appended at the bottom, like any appended line. Moving
+                // back up to the image's first row only fails when the image
+                // is taller than the screen — the same condition the full
+                // redraw uses for its own row reservation. The former
+                // "would scroll" fallback cleared the screen and scrollback
+                // on practically every image append.
+                if image_reserved_rows > height as usize {
                     self.log_redraw(
                         &format!(
-                            "kitty image pre-clear would scroll ({image_start_screen_row} + {image_reserved_rows} > {height})"
+                            "kitty image taller than screen ({image_reserved_rows} > {height})"
                         ),
                         new_lines.len(),
                         height,
@@ -2364,8 +2369,61 @@ mod tests {
         tui.stop(TuiStopOptions::default());
     }
 
+    /// #12548 / #12597 (tui-render.test.ts "appends Kitty images that
+    /// scroll the screen without a full redraw" @ fb0fe823): an appended
+    /// image that reaches past the bottom of the screen scrolls like any
+    /// appended line — the differential render reserves its rows, writes
+    /// neither `\x1b[2J` nor `\x1b[3J`, and keeps later output differential.
     #[test]
-    fn kitty_falls_back_to_full_redraw_when_pre_clear_would_scroll() {
+    fn kitty_appends_images_that_scroll_the_screen_without_a_full_redraw() {
+        let _lock = state_lock();
+        let _caps = CapsGuard::kitty(10.0);
+        let terminal = VirtualTerminal::new(40, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&["l0", "l1", "l2", "l3", "l4"]);
+        tui.add_child(component);
+        tui.start();
+        settle(&tui);
+        let redraws_before_image = tui.full_redraws();
+        terminal.clear_writes();
+
+        let image_lines = kitty_image_lines(3, 3);
+        let image_sequence = image_lines[0].clone();
+        let mut new_lines = vec![
+            "l0".to_string(),
+            "l1".to_string(),
+            "l2".to_string(),
+            "l3".to_string(),
+            "l4".to_string(),
+        ];
+        new_lines.extend(image_lines);
+        new_lines.push("after".to_string());
+        *lock_shared(&lines) = new_lines;
+        tui.request_render(false);
+        settle(&tui);
+
+        let writes = terminal.get_writes();
+        assert_eq!(
+            tui.full_redraws(),
+            redraws_before_image,
+            "appended image stays differential"
+        );
+        assert!(
+            !writes.contains("\x1b[2J") && !writes.contains("\x1b[3J"),
+            "no screen/scrollback clear: {writes:?}"
+        );
+        assert!(
+            writes.contains(&format!(
+                "\x1b[2K\r\n\x1b[2K\r\n\x1b[2K\x1b[2A{image_sequence}\x1b[2B"
+            )),
+            "reserved rows scroll into view before the image placement: {writes:?}"
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    /// The fallback stays for an image taller than the screen.
+    #[test]
+    fn kitty_falls_back_to_full_redraw_when_the_image_is_taller_than_the_screen() {
         let _lock = state_lock();
         let _caps = CapsGuard::kitty(10.0);
         let terminal = VirtualTerminal::new(40, 2);
@@ -2387,7 +2445,7 @@ mod tests {
 
         assert!(
             tui.full_redraws() > redraws_before_image,
-            "unsafe image pre-clear should force a full redraw"
+            "an image taller than the screen forces a full redraw"
         );
         assert!(
             terminal.get_writes().contains("\x1b[2J"),
@@ -2418,13 +2476,16 @@ mod tests {
         new_lines.extend(image_lines);
         new_lines.push("after".to_string());
         *lock_shared(&lines) = new_lines;
-        tui.request_render(false);
+        // #12597: the scrolling append itself stays differential; the full
+        // redraw is forced here (as upstream's test does) to exercise its
+        // own row reservation.
+        tui.request_render(true);
         settle(&tui);
 
         let writes = terminal.get_writes();
         assert!(
             tui.full_redraws() > redraws_before_image,
-            "scrolling image append should force a full redraw"
+            "forced render should be a full redraw"
         );
         assert!(
             writes.contains(&format!("\r\n\r\n\x1b[2A{image_sequence}\x1b[2B")),
@@ -6766,6 +6827,44 @@ mod tests {
             "header: {log}"
         );
         let _ = std::fs::remove_file(&crash_path);
+    }
+
+    /// #10585 (tui-render.test.ts @ fb0fe823): a crash-log write that fails
+    /// (an unwritable log directory, a full disk) neither replaces the
+    /// overwide-line handling nor leaves the terminal in raw mode — the
+    /// render continues truncated and `stop()` restores the terminal.
+    #[test]
+    fn overwide_crash_log_write_failure_keeps_rendering_and_restores_terminal() {
+        let _lock = state_lock();
+        // A FILE as the log directory: `create_dir_all` fails and the write
+        // fails with ENOTDIR — without touching the real temp dir.
+        let blocker =
+            std::env::temp_dir().join(format!("rpi-crash-log-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, "not a directory").expect("blocker file");
+        let offending = format!("{}-{}", "q".repeat(50), std::process::id());
+        let terminal = VirtualTerminal::new(40, 6);
+        let tui =
+            TuiMainScreen::with_options(Box::new(terminal.clone()), None, Some(blocker.clone()));
+        let (component, _lines) = test_component(&["short", &offending, "after"]);
+        tui.add_child(component);
+        tui.start();
+        render_and_flush(&tui);
+        let viewport = terminal.get_viewport();
+        assert!(viewport[1].starts_with(&"q".repeat(39)), "{viewport:?}");
+        assert_eq!(
+            viewport[2], "after",
+            "rendering continued past the offending line"
+        );
+        // Dedup is skipped when the write failed, so the line is retried
+        // next frame — harmless (the write fails again silently).
+        render_and_flush(&tui);
+        tui.stop(TuiStopOptions::default());
+        let writes = terminal.get_writes();
+        assert!(
+            writes.contains("\x1b[?1049l") || writes.contains("\x1b[?25h"),
+            "terminal restored on stop: {writes:?}"
+        );
+        let _ = std::fs::remove_file(&blocker);
     }
 
     /// A line measured exactly the terminal width that contains

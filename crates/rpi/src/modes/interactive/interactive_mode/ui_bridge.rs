@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use rpi_ext_host::api::{
     ExtensionWidgetOptions, NotifyType, SetThemeResult, TerminalInputHandler, TerminalInputResult,
-    ThemeInfo, UiBridge, UiDialogOptions, UiOutputError, Unsubscribe, WidgetContent,
+    ThemeInfo, UiBlockedKind, UiBridge, UiDialogOptions, UiOutputError, Unsubscribe, WidgetContent,
     WidgetPlacement, WorkingIndicatorOptions,
 };
 use rpi_ext_host::interactive_ui::{
@@ -47,7 +47,7 @@ use crate::modes::interactive::components::extension_input::ExtensionInputCompon
 use crate::modes::interactive::components::extension_selector::{
     ExtensionSelectorComponent, ExtensionSelectorOptions,
 };
-use crate::modes::interactive::program_status::BlockedStatus;
+use crate::modes::interactive::program_status::{BlockedStatus, dialog_blocked_status};
 use rpi_tui::program_status::ProgramStatusKind;
 
 fn sanitized_terminal_title(title: &str) -> String {
@@ -412,6 +412,20 @@ impl InteractiveUiBridge {
     }
 }
 
+/// `opts?.blockedKind ?? <default>` (interactive-mode.ts:2976/2990/3036 @
+/// fb0fe823): the extension's kind, else the per-method default.
+fn blocked_kind_or(
+    opts: Option<&UiDialogOptions>,
+    default: ProgramStatusKind,
+) -> ProgramStatusKind {
+    match opts.and_then(|opts| opts.blocked_kind) {
+        Some(UiBlockedKind::Permission) => ProgramStatusKind::Permission,
+        Some(UiBlockedKind::Question) => ProgramStatusKind::Question,
+        Some(UiBlockedKind::Auth) => ProgramStatusKind::Auth,
+        None => default,
+    }
+}
+
 #[async_trait]
 impl UiBridge for InteractiveUiBridge {
     /// `showExtensionSelector` (interactive-mode.ts:2207-2260).
@@ -421,16 +435,11 @@ impl UiBridge for InteractiveUiBridge {
         options: &[String],
         opts: Option<UiDialogOptions>,
     ) -> Option<String> {
-        self.show_extension_selector(
-            title,
-            options,
-            opts,
-            BlockedStatus {
-                kind: ProgramStatusKind::Question,
-                message: title.to_owned(),
-            },
-        )
-        .await
+        // `dialogBlockedStatus(opts?.blockedKind ?? "question", title)`
+        // (interactive-mode.ts:2976 @ fb0fe823).
+        let kind = blocked_kind_or(opts.as_ref(), ProgramStatusKind::Question);
+        self.show_extension_selector(title, options, opts, dialog_blocked_status(kind, title))
+            .await
     }
 
     /// `showExtensionConfirm` (interactive-mode.ts:2262-2269): a Yes/No
@@ -438,14 +447,12 @@ impl UiBridge for InteractiveUiBridge {
     /// `permission` with just the title.
     async fn confirm(&self, title: &str, message: &str, opts: Option<UiDialogOptions>) -> bool {
         let combined = format!("{title}\n{message}");
+        let kind = blocked_kind_or(opts.as_ref(), ProgramStatusKind::Permission);
         self.show_extension_selector(
             &combined,
             &["Yes".to_owned(), "No".to_owned()],
             opts,
-            BlockedStatus {
-                kind: ProgramStatusKind::Permission,
-                message: title.to_owned(),
-            },
+            dialog_blocked_status(kind, title),
         )
         .await
         .as_deref()
@@ -485,16 +492,9 @@ impl UiBridge for InteractiveUiBridge {
             None,
         )));
         let entry = super::shared_component_from_boxed(Box::new(DialogRegion(input)));
-        self.mount_dialog(
-            entry,
-            opts,
-            rx,
-            BlockedStatus {
-                kind: ProgramStatusKind::Question,
-                message: title.to_owned(),
-            },
-        )
-        .await
+        let kind = blocked_kind_or(opts.as_ref(), ProgramStatusKind::Question);
+        self.mount_dialog(entry, opts, rx, dialog_blocked_status(kind, title))
+            .await
     }
 
     /// `showExtensionEditor` (interactive-mode.ts:2332-2400).
@@ -530,10 +530,7 @@ impl UiBridge for InteractiveUiBridge {
             entry,
             None,
             rx,
-            BlockedStatus {
-                kind: ProgramStatusKind::Question,
-                message: title.to_owned(),
-            },
+            dialog_blocked_status(ProgramStatusKind::Question, title),
         )
         .await
     }

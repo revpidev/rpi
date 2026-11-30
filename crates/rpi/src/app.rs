@@ -1165,9 +1165,15 @@ async fn run_app_inner(launch: Launch) -> i32 {
                             ProjectTrustContext {
                                 has_ui: true,
                                 select_async: None,
+                                // The trust prompt reports
+                                // `kind=permission` (#12439).
                                 select: Some(Box::new(move |title, options| {
-                                    crate::modes::interactive::startup_ui::run_startup_selector(
-                                        &settings, title, options,
+                                    crate::modes::interactive::startup_ui::run_startup_selector_with_terminal(
+                                        &settings,
+                                        title,
+                                        options,
+                                        rpi_tui::program_status::ProgramStatusKind::Permission,
+                                        Box::new(rpi_tui::terminal::ProcessTerminal::new()),
                                     )
                                 })),
                             }

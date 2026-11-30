@@ -2134,10 +2134,12 @@ impl SettingsSelectorComponent {
             SettingItem {
                 id: "fullscreen-copy-on-select".to_string(),
                 label: "Fullscreen copy on select".to_string(),
-                description: Some(
-                    "Automatically copy selected text in fullscreen mode; disable to copy selections with Ctrl+X"
-                        .to_string(),
-                ),
+                // #12518 (settings-selector.ts:778 @ fb0fe823): the
+                // description names the configured copy key.
+                description: Some(format!(
+                    "Automatically copy selected text in fullscreen mode; disable to copy selections with {}",
+                    key_display_text("app.message.copy")
+                )),
                 current_value: if options.fullscreen_copy_on_select {
                     "true".to_string()
                 } else {
@@ -2712,7 +2714,8 @@ mod tests {
         // Values render (false for the boolean rows, a number for padding).
         assert!(joined.contains("false"));
         assert!(joined.contains("Autocomplete max items"));
-        assert!(joined.contains("Enter/Space to change · Esc to cancel"));
+        // #12245: the hint names the configured keys (default table).
+        assert!(joined.contains("enter/space to change · escape/ctrl+c to cancel"));
         // Scroll hint shows the item count (31 items without image rows, 33
         // with them before V110-02; +fullscreen-copy-on-select, 4e4949299;
         // +cache warming row #9668/V15-05; V110-02 FR-A removed

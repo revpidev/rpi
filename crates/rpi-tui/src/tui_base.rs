@@ -1366,8 +1366,17 @@ impl TuiBase {
 
         let viewport_start = 0.max(working_height - term_height);
 
-        // Composite each overlay.
+        // Composite each overlay, back to front (#11584: hiding images per
+        // overlay also hides images drawn by overlays below it).
         for rendered_overlay in &rendered {
+            hide_images_under_overlay(
+                &mut result,
+                rendered_overlay.row,
+                rendered_overlay.col,
+                rendered_overlay.width,
+                rendered_overlay.overlay_lines.len() as i32,
+                viewport_start,
+            );
             for (i, overlay_line) in rendered_overlay.overlay_lines.iter().enumerate() {
                 let index = viewport_start + rendered_overlay.row + i as i32;
                 if index >= 0 && (index as usize) < result.len() {
@@ -1449,6 +1458,12 @@ impl TuiBase {
     /// building the terminal callbacks.
     pub(crate) fn start_common(&mut self, on_input: InputHandler, on_resize: ResizeHandler) {
         self.stopped = false;
+        // `this.ownsTerminal = true; this.updateSuspendSignalListener()`
+        // (tui.ts:1055-1056 @ fb0fe823, #12283): an external SIGTSTP while
+        // the TUI owns the terminal runs the suspend handler instead of
+        // stopping the process with the terminal in raw mode.
+        #[cfg(unix)]
+        crate::suspend_signal::on_terminal_start(self as *mut Self as usize);
         self.terminal().start(on_input, on_resize);
         self.terminal().hide_cursor();
         if self.terminal_color_scheme_notifications_enabled {
@@ -1477,6 +1492,12 @@ impl TuiBase {
         if self.terminal_color_scheme_notifications_enabled {
             self.terminal().write("\x1b[?2031l");
         }
+        // The SIGTSTP listener goes last (tui.ts:1139-1140 @ fb0fe823): a
+        // SIGTSTP during the restore above is caught and dropped with the
+        // listener, and a child that owns the terminal afterwards is
+        // suspended normally.
+        #[cfg(unix)]
+        crate::suspend_signal::on_terminal_stop(self as *mut Self as usize);
     }
 
     /// `TuiBase.stop` common tail (tui.ts:752-753 @ 4181f66), run after the
@@ -2203,5 +2224,127 @@ mod fake_cursor_tests {
     fn marker_without_fake_pair_is_untouched() {
         let line = format!("a{CURSOR_MARKER}b");
         assert_eq!(resolve_fake_cursor_line(line.clone(), true), line);
+    }
+}
+
+/// `hideImagesUnderOverlay` (tui.ts @ fb0fe823, #11584): drop image
+/// placements that intersect an overlay rectangle (`row` is viewport
+/// relative). Terminals draw images above text, so an overlay cannot paint
+/// over them. The renderers delete a placement once its line changes and
+/// draw it again when the overlay no longer covers it. Images beside the
+/// overlay stay; on the row holding such an image's sequence the overlay is
+/// not drawn, because `composite_tui_line` passes image lines through.
+pub(crate) fn hide_images_under_overlay(
+    lines: &mut [String],
+    overlay_row: i32,
+    overlay_col: i32,
+    overlay_width: i32,
+    overlay_height: i32,
+    viewport_start: i32,
+) {
+    use crate::terminal_image::{
+        get_image_line_extent, get_max_kitty_image_rows, strip_image_sequences,
+    };
+    if overlay_height == 0 {
+        return;
+    }
+    // Kitty images extend downward, so an image line above the viewport can
+    // still reach into it.
+    let max_rows = get_max_kitty_image_rows() as i32;
+    let start = (viewport_start - max_rows).max(0);
+    for index in start..lines.len() as i32 {
+        let Some(extent) = get_image_line_extent(&lines[index as usize]) else {
+            continue;
+        };
+        let first_row = index + extent.first_row - viewport_start;
+        let last_row = index + extent.last_row - viewport_start;
+        let start_col = extent.start_col as i32;
+        let end_col = extent.end_col.map(|col| col as i32).unwrap_or(i32::MAX);
+        if first_row < overlay_row + overlay_height
+            && last_row >= overlay_row
+            && start_col < overlay_col + overlay_width
+            && end_col > overlay_col
+        {
+            lines[index as usize] = strip_image_sequences(&lines[index as usize]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_image_tests {
+    use super::hide_images_under_overlay;
+    use crate::terminal_image::{
+        KittyEncodeOptions, KittyImageMetadata, allocate_image_id, encode_kitty,
+        register_kitty_image_metadata,
+    };
+
+    fn kitty_line(columns: u32, rows: u32) -> String {
+        let image_id = allocate_image_id();
+        let line = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(columns),
+                rows: Some(rows),
+                image_id: Some(image_id),
+                move_cursor: Some(false),
+            },
+        );
+        register_kitty_image_metadata(KittyImageMetadata {
+            image_id,
+            columns,
+            rows,
+            width_px: 100.0,
+            height_px: 100.0,
+        });
+        line
+    }
+
+    /// #11584 (overlay-terminal-image.test.ts @ fb0fe823): an image an
+    /// overlay overlaps by row and column is removed while the overlay is
+    /// open (the overlay would otherwise draw under it); an image beside
+    /// the overlay — a sidebar — stays visible.
+    #[test]
+    fn overlay_hides_intersecting_images_and_keeps_beside_ones() {
+        let covered = kitty_line(10, 2);
+        let beside = kitty_line(4, 2);
+        let mut lines = vec![
+            format!("text {covered}"),
+            String::new(),
+            beside.clone(),
+            "plain".to_string(),
+        ];
+        // Overlay at viewport row 0, col 0, 20 wide, 1 tall.
+        hide_images_under_overlay(&mut lines, 0, 0, 20, 1, 0);
+        assert_eq!(lines[0], "text ", "the covered placement is stripped");
+        assert_eq!(lines[2], beside, "the image below the overlay stays");
+
+        // A sidebar overlay on the right (col 30) hides nothing on the left.
+        let mut lines = vec![kitty_line(10, 2), beside.clone()];
+        hide_images_under_overlay(&mut lines, 0, 30, 10, 2, 0);
+        assert!(lines[0].contains("\x1b_G"), "left image stays: {lines:?}");
+        assert_eq!(lines[1], beside);
+
+        // A zero-height overlay hides nothing.
+        let mut lines = vec![kitty_line(10, 2)];
+        hide_images_under_overlay(&mut lines, 0, 0, 80, 0, 0);
+        assert!(lines[0].contains("\x1b_G"));
+    }
+
+    /// The extent reader and the sequence stripper behind the overlay rule.
+    #[test]
+    fn image_line_extent_and_strip_cover_kitty_and_iterm2() {
+        use crate::terminal_image::{get_image_line_extent, strip_image_sequences};
+        let kitty = kitty_line(10, 3);
+        let extent = get_image_line_extent(&format!("ab{kitty}")).expect("kitty extent");
+        assert_eq!((extent.first_row, extent.last_row), (0, 2));
+        assert_eq!((extent.start_col, extent.end_col), (2, Some(12)));
+        assert_eq!(strip_image_sequences(&format!("ab{kitty}cd")), "abcd");
+        let iterm2 = "\x1b]1337;File=inline=1;width=6;height=2:AAAA\x07";
+        let line = format!("x\x1b[2A{iterm2}");
+        let extent = get_image_line_extent(&line).expect("iterm2 extent");
+        assert_eq!((extent.first_row, extent.last_row), (-2, 0));
+        assert_eq!(extent.start_col, 1, "the cursor-up prefix is not text");
+        assert_eq!(extent.end_col, Some(7));
+        assert_eq!(strip_image_sequences(&line), "x");
     }
 }

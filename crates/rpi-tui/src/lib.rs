@@ -46,6 +46,8 @@ pub mod program_resume;
 pub mod program_status;
 pub mod recovery;
 pub mod stdin_buffer;
+#[cfg(unix)]
+pub mod suspend_signal;
 pub mod terminal;
 pub mod terminal_colors;
 pub mod terminal_image;

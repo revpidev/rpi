@@ -793,7 +793,15 @@ fn tokenize_inline_latex(source: &str) -> Option<LatexInlineToken<'_>> {
     }
 
     let pending_source = &source[opening.len()..];
-    if opening.starts_with('\\') || looks_like_pending_dollar_math(pending_source) {
+    // #12389 (markdown.ts:95-106 @ fb0fe823): a closed dollar formula cannot
+    // span lines, and `$` before a digit is usually currency — neither can
+    // be a formula still streaming, so leave the rest of the paragraph to
+    // Markdown instead of rendering it as raw text.
+    if opening.starts_with('\\')
+        || (!pending_source.starts_with(|c: char| c.is_ascii_digit())
+            && !pending_source.contains('\n')
+            && looks_like_pending_dollar_math(pending_source))
+    {
         return Some(LatexInlineToken {
             raw: source,
             text: pending_source,
@@ -1837,14 +1845,29 @@ impl Markdown {
             .as_ref()
             .and_then(|s| s.bg_color.as_ref());
         let mut lines: Vec<String> = Vec::new();
-        for line in self.render_token(
-            block,
-            source,
-            index,
-            content_width,
-            next_token_type,
-            style_context,
-        ) {
+        // #12017 (markdown.ts @ fb0fe823): image lines skip wrapping, so
+        // split them here — hard breaks after an image must stay separate
+        // rows, otherwise the text after a multi-row inline image drew over
+        // the image.
+        let token_lines: Vec<String> = self
+            .render_token(
+                block,
+                source,
+                index,
+                content_width,
+                next_token_type,
+                style_context,
+            )
+            .into_iter()
+            .flat_map(|line| {
+                if is_image_line(&line) {
+                    line.split('\n').map(str::to_owned).collect::<Vec<_>>()
+                } else {
+                    vec![line]
+                }
+            })
+            .collect();
+        for line in token_lines {
             if is_image_line(&line) {
                 lines.push(line);
                 continue;
@@ -3878,6 +3901,57 @@ mod tests {
         let extracted: String = lines.join("").replace(['│', '├', '┤', '─', ' '], "");
         assert!(extracted.contains("prefix"));
         assert!(extracted.contains(url));
+    }
+
+    /// #12389 (markdown.test.ts @ fb0fe823): an unclosed `$` before a number
+    /// (`+$50`) is currency, not a pending formula — the rest of the
+    /// paragraph stays Markdown instead of rendering as raw text.
+    #[test]
+    fn unclosed_dollar_before_a_digit_is_not_pending_latex() {
+        let markdown = md("Cost rose +$50 per **unit** today");
+        let lines = plain(&markdown, 80);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Cost rose +$50 per unit today"),
+            "{joined:?}"
+        );
+        assert!(
+            !joined.contains("**unit**"),
+            "the rest of the paragraph is still Markdown: {joined:?}"
+        );
+        // A genuine pending formula is still recognized as pending LaTeX
+        // by the tokenizer (the `$` is followed by a formula, not a digit).
+        assert!(tokenize_inline_latex("$x_1 + \\frac{a}{b}").is_some_and(|token| token.pending));
+        assert!(tokenize_inline_latex("$50 per unit").is_none());
+        assert!(
+            tokenize_inline_latex("$x\nrest").is_none(),
+            "cannot span lines"
+        );
+    }
+
+    /// #12017 (markdown.test.ts "keeps hard breaks after an inline image as
+    /// separate rows" @ fb0fe823): image lines skip wrapping, so the hard
+    /// breaks after a multi-row inline image must still become separate rows
+    /// — otherwise the text after the image drew over it.
+    #[test]
+    fn keeps_hard_breaks_after_an_inline_image_as_separate_rows() {
+        let _lock = TEST_CAPS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kitty = caps(false);
+        kitty.images = Some(crate::terminal_image::ImageProtocol::Kitty);
+        set_capabilities(kitty);
+        let image = "\x1b_Ga=T,f=100,q=2,c=20,r=3,C=1;AAAA\x1b\\";
+        let markdown = md(&format!("`{image}`  \n` `  \n` `\n\n- one"));
+        let lines = markdown.render(80);
+        reset_capabilities_cache();
+        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
+        assert!(lines[0].contains(image), "{lines:?}");
+        let rest: Vec<String> = lines[1..]
+            .iter()
+            .map(|line| strip_ansi(line).trim().to_owned())
+            .collect();
+        assert_eq!(rest, vec!["", "", "", "- one"], "{lines:?}");
     }
 
     #[test]

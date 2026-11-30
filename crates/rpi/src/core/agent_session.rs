@@ -6757,8 +6757,19 @@ impl AgentSession {
         let last_assistant = self.messages().into_iter().rev().find(|message| {
             match message {
                 AgentMessage::Assistant(assistant) => {
-                    // Skip aborted messages with no content.
-                    !(assistant.stop_reason == StopReason::Aborted && assistant.content.is_empty())
+                    // Skip messages without text from a turn that did not end
+                    // normally: aborted, failed or only calling tools
+                    // (#12119, agent-session.ts @ fb0fe823) — `/copy` after Esc
+                    // during a tool call or after a provider error copies the
+                    // previous answer. A reply that ended normally stays the
+                    // last reply even without text.
+                    assistant.stop_reason == StopReason::Stop
+                        || assistant.content.iter().any(|content| {
+                            matches!(
+                                content,
+                                rpi_ai::types::AssistantContent::Text(text) if !text.text.trim().is_empty()
+                            )
+                        })
                 }
                 _ => false,
             }

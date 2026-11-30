@@ -20,7 +20,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rpi_tui::components::editor::{BorderStatusProvider, Editor, EditorOptions, EditorTheme};
+use rpi_tui::components::editor::{
+    AutocompleteOutcome, BorderStatusProvider, Editor, EditorOptions, EditorTheme,
+};
 use rpi_tui::keybindings::get_keybindings;
 use rpi_tui::tui::{Component, Focusable, TuiMouseEvent, TuiMouseHandlerResult};
 use rpi_tui::tui_handle::TuiHandle;
@@ -268,7 +270,19 @@ impl CustomEditor {
             return;
         }
 
-        // All other app actions (custom-editor.ts:70-75).
+        // Alt+Enter follow-up with an open autocomplete menu applies the
+        // selected suggestion like Enter instead of queuing the half-typed
+        // text (#12518, custom-editor.ts:148-156 @ fb0fe823): a completed
+        // command name is queued by the follow-up itself; other completions
+        // are inserted without queuing.
+        if self.editor.is_showing_autocomplete()
+            && read.matches_id(data, "app.message.followUp")
+            && self.editor.confirm_autocomplete() == AutocompleteOutcome::Applied
+        {
+            return;
+        }
+
+        // All other app actions (custom-editor.ts:157-169).
         for (action, handler) in self.action_handlers.iter_mut() {
             if *action != "app.interrupt" && *action != "app.exit" && read.matches_id(data, action)
             {

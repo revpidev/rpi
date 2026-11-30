@@ -2877,10 +2877,11 @@ impl TuiAltScreenInner {
     }
 
     /// `handleRightClickPaste` (tui-alt-screen.ts:992-1010 @ 9841914):
-    /// unmodified secondary-button press on Windows, except under VS Code's
-    /// integrated terminal — `TERM_PROGRAM=vscode` terminals already paste
-    /// on right click themselves (`374e56e55`, #8186). Clipboard paste is
-    /// best-effort.
+    /// unmodified secondary-button press on Windows, except in terminals
+    /// that paste on right click themselves — VS Code's integrated
+    /// terminal (`374e56e55`, #8186) and Tabby (#12406: its default
+    /// `terminal.rightClick: 'clipboard'` pastes too, so rpi's synthetic
+    /// paste inserted the text twice). Clipboard paste is best-effort.
     /// `handleScrollToEndIndicatorMouseEvent` (tui-alt-screen.ts:1010-1017
     /// @ 9841914, 79680533c): a primary-button press (no motion bit) on the
     /// composited jump-to-end label scrolls to the bottom.
@@ -2903,7 +2904,7 @@ impl TuiAltScreenInner {
     fn handle_right_click_paste(&mut self, event: SgrMouseEvent) -> bool {
         if self.on_right_click_paste.is_none()
             || !self.win32
-            || self.is_vscode_term_program()
+            || self.terminal_pastes_on_right_click()
             || event.release
             || event.button != 2
         {
@@ -2915,18 +2916,22 @@ impl TuiAltScreenInner {
         true
     }
 
-    /// `process.env.TERM_PROGRAM?.toLowerCase() === "vscode"`
-    /// (tui-alt-screen.ts:996 @ 9841914): VS Code terminals (including
-    /// `code-serve` variants reporting plain `vscode`) handle right-click
-    /// paste natively. The environment read goes through
-    /// [`TuiAltScreenOptions::term_program_override`] when injected
-    /// (tests never touch the real environment, coding-standards §12.4).
-    fn is_vscode_term_program(&self) -> bool {
+    /// `terminalPastesOnRightClick()` (tui-alt-screen.ts @ fb0fe823,
+    /// #12406): terminals that forward the right-click to mouse-tracking
+    /// apps AND paste the clipboard themselves — VS Code and Tabby — where
+    /// rpi's synthetic paste would duplicate theirs.
+    fn terminal_pastes_on_right_click(&self) -> bool {
+        const RIGHT_CLICK_PASTING_TERMINALS: [&str; 2] = ["vscode", "tabby"];
+        self.term_program_name()
+            .is_some_and(|program| RIGHT_CLICK_PASTING_TERMINALS.contains(&program.as_str()))
+    }
+
+    fn term_program_name(&self) -> Option<String> {
         let term_program: Option<String> = match &self.term_program {
             Some(injected) => injected.clone(),
             None => std::env::var("TERM_PROGRAM").ok(),
         };
-        term_program.is_some_and(|program| program.to_lowercase() == "vscode")
+        term_program.map(|program| program.to_lowercase())
     }
 
     // --- scrollbar (tui-alt-screen.ts:1018-1108 @ 9841914) -------------
@@ -4199,11 +4204,16 @@ impl TuiAltScreenInner {
         if full_redraw {
             self.full_redraw_count += 1;
             if self.image_protocol == Some(ImageProtocol::Kitty) && had_uploaded_kitty_images {
+                // #12010 (tui-alt-screen.ts @ fb0fe823): Kitty frees image
+                // data without placements on ED 2, which would break
+                // placement-only reuse — fullscreen images disappeared after
+                // a resize. Every row is cleared with EL below, so keep the
+                // uploads and skip the screen clear.
                 buffer.push_str(&delete_all_kitty_placements());
             } else {
                 buffer.push_str(&self.delete_kitty_images());
+                buffer.push_str("\x1b[2J");
             }
-            buffer.push_str("\x1b[2J");
         } else if images_need_redraw {
             match self.image_protocol {
                 Some(ImageProtocol::ITerm2) => buffer.push_str("\x1b[2J"),
@@ -6912,6 +6922,74 @@ mod tests {
         );
     }
 
+    /// #12010 (tui-alt-screen.test.ts "keeps uploaded Kitty images across a
+    /// full redraw" @ fb0fe823): Kitty frees image data without placements
+    /// on ED 2, so a full redraw that deleted placements and then cleared the
+    /// screen left placement-only reuse pointing at nothing — fullscreen
+    /// images disappeared after a resize. The redraw re-places (`a=p`) the
+    /// uploaded image and writes neither a transmission nor `\x1b[2J`.
+    #[test]
+    fn full_redraw_keeps_uploaded_kitty_images() {
+        let _caps = CapsGuard::kitty();
+        let _wezterm_pane = EnvGuard::set("WEZTERM_PANE", None);
+        let _term_program = EnvGuard::set("TERM_PROGRAM", None);
+        let terminal = RecordingTerminal::new(20, 6);
+        let tui = TuiAltScreen::new(Box::new(terminal.clone()));
+        let image_id = 12010u32;
+        let image_line = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(2),
+                rows: Some(3),
+                image_id: Some(image_id),
+                move_cursor: Some(false),
+            },
+        );
+        register_kitty_image_metadata(KittyImageMetadata {
+            image_id,
+            columns: 2,
+            rows: 3,
+            width_px: 100.0,
+            height_px: 100.0,
+        });
+        let (root, root_lines) = test_text(&[
+            "before".to_string(),
+            image_line.clone(),
+            String::new(),
+            String::new(),
+            "after".to_string(),
+        ]);
+        tui.set_layout_root(Some(root));
+        tui.start();
+        settle(&tui);
+        let event_count = terminal.events().len();
+
+        terminal.resize(20, 8);
+        settle(&tui);
+        let redraw_writes: String = terminal.events()[event_count..]
+            .iter()
+            .filter_map(|event| match event {
+                VtEvent::Write(data) => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            redraw_writes.contains("\x1b_Ga=p,q=2"),
+            "placement-only reuse after the resize: {redraw_writes:?}"
+        );
+        assert!(
+            !redraw_writes.contains("\x1b_Ga=T"),
+            "no re-transmission: {redraw_writes:?}"
+        );
+        assert!(
+            !redraw_writes.contains("\x1b[2J"),
+            "no screen clear: {redraw_writes:?}"
+        );
+        set_lines(&root_lines, &[]);
+        tui.request_render(false);
+        settle(&tui);
+    }
+
     // tui-alt-screen.test.ts: "redraws WezTerm Kitty images after writes to
     // covered rows" (#10319, 672000c80): a scrollbar update below an
     // unchanged image anchor must redraw the image.
@@ -7853,9 +7931,11 @@ mod tests {
         // FR-F (374e56e55 #8186): VS Code's terminal handles right-click
         // paste itself; rpi must not double-paste under TERM_PROGRAM=vscode.
         let _caps = CapsGuard::lock_only();
+        // #12406: Tabby pastes on right click itself too.
         for (term_program, expect_paste) in [
             (Some(Some("vscode".to_string())), false),
             (Some(Some("VSCode".to_string())), false),
+            (Some(Some("Tabby".to_string())), false),
             (Some(Some("code.cmd".to_string())), true),
             (Some(None), true),
             (None, true),

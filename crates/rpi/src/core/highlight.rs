@@ -413,7 +413,12 @@ fn render_range(text: &str, stack: &ScopeStack, theme: &Theme) -> String {
         .rev()
         .find_map(|scope| style_for_scope(&scope.to_string()))
     else {
-        return text.to_string();
+        // #11092 (theme.ts:891-894 @ fb0fe823 `buildCliHighlightTheme`):
+        // unscoped text takes the theme's `text` colour instead of
+        // inheriting the terminal foreground, which became unreadable on
+        // contrasting tool cards (dark theme on a light terminal and vice
+        // versa). Style only — the highlighting path itself is unchanged.
+        return theme.fg("text", text);
     };
     match style {
         Style::Fg(color) => theme.fg(color, text),

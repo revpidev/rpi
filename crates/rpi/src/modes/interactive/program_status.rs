@@ -44,6 +44,29 @@ fn first_line(text: Option<&str>) -> String {
     }
 }
 
+/// `dialogBlockedStatus` (program-status-reporter.ts:8-10 @ fb0fe823,
+/// #12439): a dialog's blocked status — the kind it waits for and the FIRST
+/// LINE of its title only (`Trust project folder?` instead of the folder
+/// path and explanation on the following lines).
+pub fn dialog_blocked_status(kind: ProgramStatusKind, title: &str) -> BlockedStatus {
+    BlockedStatus {
+        kind,
+        message: dialog_title_first_line(title),
+    }
+}
+
+/// `title.split(/\r?\n/, 1)[0]`.
+pub fn dialog_title_first_line(title: &str) -> String {
+    title
+        .split("\r\n")
+        .next()
+        .unwrap_or(title)
+        .split('\n')
+        .next()
+        .unwrap_or(title)
+        .to_owned()
+}
+
 /// `ProgramStatusReporter` (program-status-reporter.ts:17-111).
 #[derive(Debug)]
 pub struct ProgramStatusReporter {
@@ -483,5 +506,19 @@ mod tests {
         harness.reporter.reset();
         harness.report();
         assert_eq!(harness.last().state, ProgramStatusState::Idle);
+    }
+
+    /// #12439 (program-status-reporter.ts:8-10 @ fb0fe823): the blocked
+    /// message is the dialog title's first line only.
+    #[test]
+    fn dialog_blocked_status_takes_the_first_title_line() {
+        let status = dialog_blocked_status(
+            ProgramStatusKind::Permission,
+            "Trust project folder?\r\n/home/me/project\nExtensions run code.",
+        );
+        assert_eq!(status.kind, ProgramStatusKind::Permission);
+        assert_eq!(status.message, "Trust project folder?");
+        assert_eq!(dialog_title_first_line("single line"), "single line");
+        assert_eq!(dialog_title_first_line(""), "");
     }
 }

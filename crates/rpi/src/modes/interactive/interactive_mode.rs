@@ -7509,6 +7509,20 @@ impl InteractiveMode {
         // are answered by `pump`.
         self.init_auto_theme().await;
 
+        // An external SIGTSTP (`kill -TSTP`) suspends as with Ctrl+Z and
+        // redraws on `fg` (interactive-mode.ts:1136 @ fb0fe823, #12283):
+        // while the TUI owns the terminal the signal is caught, the TUI is
+        // stopped (terminal restored) and the process group then stops with
+        // the default action; the SIGCONT handler below restarts the TUI.
+        #[cfg(unix)]
+        {
+            let suspend_ui = self.ui.clone();
+            self.ui.set_suspend_signal_handler(Some(Arc::new(move || {
+                suspend_ui.stop(TuiStopOptions::default());
+                rpi_tui::suspend_signal::suspend_process_group();
+            })));
+        }
+
         // Resume handler for Ctrl+Z suspend (interactive-mode.ts:3707-3712):
         // restore the TUI when the process group is continued.
         #[cfg(unix)]

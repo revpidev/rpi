@@ -315,6 +315,15 @@ impl TuiHandle {
         }
     }
 
+    /// `setSuspendSignalHandler()` (tui.ts:1098-1102 @ fb0fe823, #12283):
+    /// the handler called when the process receives SIGTSTP while this TUI
+    /// owns the terminal (from `start()` until `stop()`); `None` clears it.
+    /// Additive; off unix it is a no-op.
+    #[cfg(unix)]
+    pub fn set_suspend_signal_handler(&self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
+        crate::suspend_signal::set_suspend_signal_handler(handler);
+    }
+
     /// Upstream `stop(options)` (tui.ts:309).
     pub fn stop(&self, options: TuiStopOptions) {
         match self.renderer_clone() {

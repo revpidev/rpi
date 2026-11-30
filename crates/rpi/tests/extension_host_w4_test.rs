@@ -172,7 +172,10 @@ async fn w4_rpc_dialog_timeout_auto_resolves_default() {
             .select(
                 "t",
                 &["a".to_owned()],
-                Some(UiDialogOptions { timeout: Some(40) }),
+                Some(UiDialogOptions {
+                    timeout: Some(40),
+                    ..Default::default()
+                }),
             )
             .await
     });
@@ -188,7 +191,14 @@ async fn w4_rpc_dialog_timeout_auto_resolves_default() {
     let bridge = rig.bridge.clone();
     let task = tokio::spawn(async move {
         bridge
-            .confirm("t", "m", Some(UiDialogOptions { timeout: Some(40) }))
+            .confirm(
+                "t",
+                "m",
+                Some(UiDialogOptions {
+                    timeout: Some(40),
+                    ..Default::default()
+                }),
+            )
             .await
     });
     let _ = rig.next_frame().await;

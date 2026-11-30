@@ -589,6 +589,18 @@ enum LastAction {
     TypeWord,
 }
 
+/// Outcome of [`Editor::confirm_autocomplete`] (editor.ts:2446-2449 @
+/// fb0fe823).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutocompleteOutcome {
+    /// No completion was applied.
+    None,
+    /// Inserted without submitting.
+    Applied,
+    /// A slash command name was completed and should be submitted.
+    Submit,
+}
+
 /// Character jump direction (upstream `jumpMode`, editor.ts:326).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JumpDirection {
@@ -854,6 +866,12 @@ impl Editor {
         // Don't add consecutive duplicates.
         if self.history.first().is_some_and(|first| *first == trimmed) {
             return;
+        }
+        // #12279 (editor.ts @ fb0fe823): a prompt already in history moves to
+        // the most recent position instead of being stored again — `/tree`
+        // navigation no longer repeats the branch's prompts on every visit.
+        if let Some(existing) = self.history.iter().position(|entry| *entry == trimmed) {
+            self.history.remove(existing);
         }
         self.history.insert(0, trimmed);
         // Limit history size.
@@ -2787,6 +2805,75 @@ impl Editor {
         self.tui.request_render(false);
     }
 
+    /// `confirmAutocomplete()` (editor.ts:2450-2465 @ fb0fe823): apply the
+    /// currently selected autocomplete suggestion. `None` if no completion
+    /// was applied, `Applied` if inserted without submitting, `Submit` if a
+    /// slash command name was completed and should be submitted.
+    ///
+    /// Enter runs a slash command only from the command-name menu (#12309 /
+    /// #12312): path and argument menus can also have a `/` prefix
+    /// (`look at /tmp/fi`, `/open /tm`), so the prefix alone does not
+    /// identify the menu — the context BEFORE applying the completion is
+    /// read instead (the completed `/model ` already contains a space).
+    /// Subclasses (the coding agent's custom editor) call this for keys
+    /// that must honor an open menu, such as `app.message.followUp`.
+    pub fn confirm_autocomplete(&mut self) -> AutocompleteOutcome {
+        let selected = self
+            .autocomplete_ui
+            .borrow()
+            .list
+            .as_ref()
+            .and_then(|list| list.get_selected_item())
+            .cloned();
+        let Some(selected) = selected else {
+            return AutocompleteOutcome::None;
+        };
+        let Some(provider) = self.autocomplete_provider.clone() else {
+            return AutocompleteOutcome::None;
+        };
+        let current_line = self
+            .state
+            .lines
+            .get(self.state.cursor_line)
+            .cloned()
+            .unwrap_or_default();
+        let before_cursor =
+            current_line[..char_to_byte(&current_line, self.state.cursor_col)].to_string();
+        let prefix = self.autocomplete_ui.borrow().prefix.clone();
+        let submits_command =
+            prefix.starts_with('/') && self.is_in_slash_command_name_context(&before_cursor);
+        let item = AutocompleteItem {
+            value: selected.value,
+            label: selected.label,
+            description: selected.description,
+        };
+        self.push_undo_snapshot();
+        self.last_action = None;
+        let result = provider.apply_completion(
+            &self.state.lines,
+            self.state.cursor_line,
+            self.state.cursor_col,
+            &item,
+            &prefix,
+        );
+        self.state.lines = result.lines;
+        self.state.cursor_line = result.cursor_line;
+        self.set_cursor_col(result.cursor_col);
+        self.cancel_autocomplete();
+        if submits_command {
+            return AutocompleteOutcome::Submit;
+        }
+        self.notify_change();
+        AutocompleteOutcome::Applied
+    }
+
+    /// `isInSlashCommandNameContext` (editor.ts @ fb0fe823): a slash command
+    /// name is being typed (`/mo`), not `/model cla` or `/open /tm`.
+    pub fn is_in_slash_command_name_context(&self, text_before_cursor: &str) -> bool {
+        self.is_in_slash_command_context(text_before_cursor)
+            && !text_before_cursor.trim_start().contains(' ')
+    }
+
     /// `setAutocompleteTriggerCharacters` (editor.ts:2219-2230).
     fn set_autocomplete_trigger_characters(&mut self, trigger_characters: &[char]) {
         let mut next: Vec<char> = DEFAULT_AUTOCOMPLETE_TRIGGER_CHARACTERS.to_vec();
@@ -3610,43 +3697,12 @@ impl Component for Editor {
             }
 
             if kb.matches(&data, Keybinding::SelectConfirm) {
-                let selected = self
-                    .autocomplete_ui
-                    .borrow()
-                    .list
-                    .as_ref()
-                    .and_then(|list| list.get_selected_item())
-                    .cloned();
-                if let (Some(selected), Some(provider)) =
-                    (selected, self.autocomplete_provider.clone())
-                {
-                    let item = AutocompleteItem {
-                        value: selected.value,
-                        label: selected.label,
-                        description: selected.description,
-                    };
-                    self.push_undo_snapshot();
-                    self.last_action = None;
-                    let prefix = self.autocomplete_ui.borrow().prefix.clone();
-                    let result = provider.apply_completion(
-                        &self.state.lines,
-                        self.state.cursor_line,
-                        self.state.cursor_col,
-                        &item,
-                        &prefix,
-                    );
-                    self.state.lines = result.lines;
-                    self.state.cursor_line = result.cursor_line;
-                    self.set_cursor_col(result.cursor_col);
-
-                    if prefix.starts_with('/') {
-                        self.cancel_autocomplete();
-                        // Fall through to submit.
-                    } else {
-                        self.cancel_autocomplete();
-                        self.notify_change();
-                        return;
-                    }
+                match self.confirm_autocomplete() {
+                    // Nothing selected: fall through like before.
+                    AutocompleteOutcome::None => {}
+                    // A completed slash command name: fall through to submit.
+                    AutocompleteOutcome::Submit => {}
+                    AutocompleteOutcome::Applied => return,
                 }
             }
         }
@@ -4191,6 +4247,48 @@ mod tests {
         assert_eq!(editor.get_text(), "first");
     }
 
+    /// #12279 (editor.ts `addToHistory` @ fb0fe823): a prompt already in
+    /// history moves to the most recent position instead of being stored
+    /// twice.
+    #[test]
+    fn add_to_history_moves_an_existing_entry_to_the_most_recent_position() {
+        let mut ed = editor();
+        ed.add_to_history("first");
+        ed.add_to_history("second");
+        ed.add_to_history("third");
+        ed.add_to_history("first");
+        ed.handle_input("\x1b[A");
+        assert_eq!(ed.get_text(), "first", "re-added entry is most recent");
+        ed.handle_input("\x1b[A");
+        assert_eq!(ed.get_text(), "third");
+        ed.handle_input("\x1b[A");
+        assert_eq!(ed.get_text(), "second");
+        // "second" is the oldest entry now: "first" was moved, not copied.
+        ed.handle_input("\x1b[A");
+        assert_eq!(ed.get_text(), "second", "no duplicate at the oldest slot");
+    }
+
+    /// #12279: the consecutive-duplicate rule is unchanged — re-adding the
+    /// most recent entry stores nothing.
+    #[test]
+    fn add_to_history_still_ignores_consecutive_duplicates() {
+        let mut editor = editor();
+        editor.add_to_history("first");
+        editor.add_to_history("third");
+        editor.add_to_history("second");
+        editor.add_to_history("second");
+        // Three entries only: Up x3 walks second → third → first and the
+        // fourth Up stays at the oldest.
+        editor.handle_input("\x1b[A");
+        assert_eq!(editor.get_text(), "second");
+        editor.handle_input("\x1b[A");
+        assert_eq!(editor.get_text(), "third");
+        editor.handle_input("\x1b[A");
+        assert_eq!(editor.get_text(), "first", "no duplicate entry");
+        editor.handle_input("\x1b[A");
+        assert_eq!(editor.get_text(), "first");
+    }
+
     #[test]
     fn jumps_to_start_before_entering_history_from_a_non_empty_draft() {
         let mut editor = editor();
@@ -4352,21 +4450,24 @@ mod tests {
     }
 
     #[test]
-    fn allows_non_consecutive_duplicates_in_history() {
+    fn non_consecutive_duplicates_move_instead_of_duplicating() {
+        // G2 expected change (V110-02, #12279): re-adding "first" moves the
+        // existing entry to the most recent position; the history holds
+        // [first, second] instead of [first, second, first].
         let mut editor = editor();
 
         editor.add_to_history("first");
         editor.add_to_history("second");
-        editor.add_to_history("first"); // Not consecutive, should be added
+        editor.add_to_history("first"); // moved, not added
 
         editor.handle_input("\x1b[A"); // "first"
         assert_eq!(editor.get_text(), "first");
 
-        editor.handle_input("\x1b[A"); // "second"
+        editor.handle_input("\x1b[A"); // "second" (oldest)
         assert_eq!(editor.get_text(), "second");
 
-        editor.handle_input("\x1b[A"); // "first" (older one)
-        assert_eq!(editor.get_text(), "first");
+        editor.handle_input("\x1b[A"); // stays at "second"
+        assert_eq!(editor.get_text(), "second");
     }
 
     #[test]
@@ -7280,6 +7381,97 @@ mod tests {
         flush_autocomplete(&mut editor);
         assert_eq!(editor.get_text(), "");
         assert!(!editor.is_showing_autocomplete());
+    }
+
+    /// #12309 / #12312 (editor.ts:2450-2465 @ fb0fe823): Enter on a Tab path
+    /// menu whose prefix contains a `/` — an absolute path (`look at /tmp/fi`)
+    /// or a slash command argument (`/open /tm`) — applies the completion
+    /// without submitting; only a completed command NAME submits.
+    #[test]
+    fn enter_on_a_path_or_argument_menu_applies_without_submitting() {
+        for (typed, prefix, value, expected) in [
+            (
+                "look at /tmp/fi",
+                "/tmp/fi",
+                "/tmp/file.txt",
+                "look at /tmp/file.txt",
+            ),
+            ("/open /tm", "/tm", "/tmp", "/open /tmp"),
+        ] {
+            let mut ed = editor();
+            let submitted = Arc::new(std::sync::Mutex::new(false));
+            let captured = Arc::clone(&submitted);
+            ed.on_submit = Some(Box::new(move |_| {
+                *captured.lock().unwrap() = true;
+            }));
+            let provider = MockProvider::new(move |lines, _cursor_line, cursor_col, _force| {
+                let text = lines.first().cloned().unwrap_or_default();
+                let before_cursor = text[..char_to_byte(&text, cursor_col)].to_string();
+                (before_cursor.ends_with(prefix)).then(|| AutocompleteSuggestions {
+                    // Two items: a forced Tab with a single item applies it
+                    // directly, and the menu under test must be open.
+                    items: vec![
+                        AutocompleteItem {
+                            value: value.to_string(),
+                            label: value.to_string(),
+                            description: None,
+                        },
+                        AutocompleteItem {
+                            value: format!("{value}-other"),
+                            label: format!("{value}-other"),
+                            description: None,
+                        },
+                    ],
+                    prefix: prefix.to_string(),
+                })
+            });
+            ed.set_autocomplete_provider(Arc::new(provider));
+            type_text(&mut ed, typed);
+            flush_autocomplete(&mut ed);
+            // The Tab menu (the coding agent forces path completion on Tab;
+            // the base editor's Tab trigger stands in here). A slash-command
+            // argument menu opens while typing already.
+            if !ed.is_showing_autocomplete() {
+                ed.handle_input("\t");
+                flush_autocomplete(&mut ed);
+            }
+            assert!(ed.is_showing_autocomplete(), "menu open for {typed:?}");
+            ed.handle_input("\r");
+            assert!(!*submitted.lock().unwrap(), "{typed:?}: must not submit");
+            assert_eq!(ed.get_text(), expected, "{typed:?}");
+            assert!(!ed.is_showing_autocomplete(), "{typed:?}: menu closed");
+        }
+        // A completed command name still submits.
+        let mut ed = editor();
+        let submitted = Arc::new(std::sync::Mutex::new(false));
+        let captured = Arc::clone(&submitted);
+        ed.on_submit = Some(Box::new(move |_| {
+            *captured.lock().unwrap() = true;
+        }));
+        let provider = MockProvider::new(|_lines, _cursor_line, _cursor_col, _force| {
+            Some(AutocompleteSuggestions {
+                items: vec![AutocompleteItem {
+                    value: "/model ".to_string(),
+                    label: "model".to_string(),
+                    description: None,
+                }],
+                prefix: "/mod".to_string(),
+            })
+        });
+        ed.set_autocomplete_provider(Arc::new(provider));
+        type_text(&mut ed, "/mod");
+        flush_autocomplete(&mut ed);
+        assert!(ed.is_showing_autocomplete());
+        ed.handle_input("\r");
+        assert!(
+            *submitted.lock().unwrap(),
+            "a completed command name submits"
+        );
+        // Submit clears the editor (upstream Enter behavior).
+        assert_eq!(ed.get_text(), "");
+        // The additive hook answers the three outcomes.
+        let mut ed = editor();
+        assert_eq!(ed.confirm_autocomplete(), AutocompleteOutcome::None);
     }
 
     #[test]

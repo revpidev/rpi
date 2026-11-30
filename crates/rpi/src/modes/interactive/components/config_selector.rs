@@ -436,7 +436,7 @@ impl ConfigSelectorHeader {
         };
         let hint = format!(
             "{switch_hint}{action_hint}{sep}{}",
-            raw_key_hint(&self.theme, "esc", "close")
+            key_hint(&self.theme, "tui.select.cancel", "close")
         );
         let spacing = 1usize.max(
             width

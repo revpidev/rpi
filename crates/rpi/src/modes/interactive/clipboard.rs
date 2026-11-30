@@ -164,7 +164,11 @@ pub(crate) fn copy_to_clipboard_via(
                 commands.push(("termux-clipboard-set", vec![]));
             }
             if env.wayland {
-                commands.push(("wl-copy", vec![]));
+                // #12446: `wl-copy -t text/plain` — without an explicit
+                // type wl-copy guesses one from the text (`application/x-ruby`
+                // for text starting with `def`), which clipboard managers
+                // such as Klipper discard.
+                commands.push(("wl-copy", vec!["-t", "text/plain"]));
             }
             if env.x11 {
                 commands.push(("xclip", vec!["-selection", "clipboard"]));
@@ -578,6 +582,31 @@ mod tests {
             )
         );
         assert_eq!(recorder.names(), vec!["wl-copy", "xclip", "xsel"]);
+    }
+
+    /// #12446: `wl-copy` is told to copy as `text/plain` — an inferred type
+    /// such as `application/x-ruby` for text starting with `def` is dropped
+    /// by Klipper.
+    #[test]
+    fn wl_copy_copies_as_text_plain() {
+        let mut env = env(ClipboardPlatform::Linux);
+        env.wayland = true;
+        env.x11 = false;
+        let mut recorder = Recorder::new(&["wl-copy"]);
+        let result = copy_to_clipboard_via(
+            "def foo",
+            &env,
+            &mut |p, a, i, t| recorder.run(p, a, i, t),
+            &mut |_| panic!("no fallback expected"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            recorder.calls,
+            vec![(
+                "wl-copy".to_string(),
+                vec!["-t".to_string(), "text/plain".to_string()]
+            )]
+        );
     }
 
     #[test]

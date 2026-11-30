@@ -98,6 +98,33 @@ pub struct SettingsListOptions {
 /// value, `Some((id, value))` writes the value back to the item.
 type SubmenuResult = Option<(String, String)>;
 
+/// `addHintLine`'s key text (settings-list.ts:325-326 @ fb0fe823):
+/// `<confirm keys>/space to change · <cancel keys> to cancel`, with the key
+/// ids resolved from the global keybinding table (`getKeys().join("/")`).
+pub fn settings_list_keys_hint() -> String {
+    let (confirm, cancel) = match crate::keybindings::get_keybindings().read() {
+        Ok(manager) => (
+            manager.get_keys_by_id("tui.select.confirm"),
+            manager.get_keys_by_id("tui.select.cancel"),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+    settings_list_keys_hint_from(&confirm, &cancel)
+}
+
+/// [`settings_list_keys_hint`] over explicit key lists (test seam).
+pub fn settings_list_keys_hint_from(confirm: &[String], cancel: &[String]) -> String {
+    let mut confirm_parts = confirm.to_vec();
+    confirm_parts.push("space".to_owned());
+    let confirm = confirm_parts.join("/");
+    let cancel = cancel.join("/");
+    if cancel.is_empty() {
+        format!("{confirm} to change")
+    } else {
+        format!("{confirm} to change · {cancel} to cancel")
+    }
+}
+
 /// Settings list component (upstream `SettingsList`, settings-list.ts:34).
 pub struct SettingsList {
     items: Vec<SettingItem>,
@@ -287,16 +314,19 @@ impl SettingsList {
         self.selected_index = 0;
     }
 
-    /// `addHintLine` (settings-list.ts:237-249).
+    /// `addHintLine` (settings-list.ts:323-334 @ fb0fe823, #12245): the hint
+    /// names the configured `tui.select.confirm` / `tui.select.cancel` keys
+    /// instead of a hardcoded Enter/Esc, so it follows remapped keys.
     fn add_hint_line(&self, lines: &mut Vec<String>, width: usize) {
         lines.push(String::new());
+        let keys_hint = settings_list_keys_hint();
         let hint = if self.search_enabled {
-            "  Type to search · Enter/Space to change · Esc to cancel"
+            format!("  Type to search · {keys_hint}")
         } else {
-            "  Enter/Space to change · Esc to cancel"
+            format!("  {keys_hint}")
         };
         lines.push(truncate_to_width(
-            &(self.theme.hint)(hint),
+            &(self.theme.hint)(&hint),
             width,
             "...",
             false,
@@ -610,10 +640,16 @@ impl Component for SettingsList {
             && let Some(search_input) = self.search_input.as_mut()
         {
             // The query is forwarded verbatim — spaces included
-            // (settings-list.ts:192-195 @ 4181f66, bf4a90d81).
+            // (settings-list.ts:192-195 @ 4181f66, bf4a90d81). Cursor keys
+            // leave the query as it is and must not move the selection
+            // (#12245, settings-list.ts:255-260 @ fb0fe823): the filter is
+            // re-applied only when the query changed.
+            let previous_query = search_input.get_value().to_string();
             search_input.handle_input(data);
             let query = search_input.get_value().to_string();
-            self.apply_filter(&query);
+            if query != previous_query {
+                self.apply_filter(&query);
+            }
         }
     }
 
@@ -675,6 +711,42 @@ mod tests {
             .collect()
     }
 
+    /// #12245 (settings-list.ts:323-334 @ fb0fe823): the hint names the
+    /// configured `tui.select.confirm` / `tui.select.cancel` keys, so it
+    /// follows remapped keys; the default table reads enter/space · esc.
+    #[test]
+    fn hint_names_the_configured_select_keys() {
+        let keys = |ids: &[&str]| ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            settings_list_keys_hint_from(&keys(&["ctrl+y"]), &keys(&["ctrl+q"])),
+            "ctrl+y/space to change · ctrl+q to cancel"
+        );
+        assert_eq!(
+            settings_list_keys_hint_from(&keys(&["enter", "ctrl+g"]), &keys(&["esc"])),
+            "enter/ctrl+g/space to change · esc to cancel"
+        );
+        // The default global table, as the component renders it (no global
+        // mutation: the registry is process-wide and tests run in
+        // parallel).
+        // rpi's default table binds cancel to escape/ctrl+c.
+        assert_eq!(
+            settings_list_keys_hint(),
+            "enter/space to change · escape/ctrl+c to cancel"
+        );
+        let searched = list(
+            vec![item("a", "alpha", "one")],
+            Some(SettingsListOptions {
+                enable_search: true,
+            }),
+        )
+        .render(80)
+        .join("\n");
+        assert!(
+            searched.contains("Type to search · enter/space to change · escape/ctrl+c to cancel"),
+            "{searched}"
+        );
+    }
+
     #[test]
     fn renders_items_with_aligned_labels() {
         let mut settings = list(
@@ -685,13 +757,14 @@ mod tests {
             ],
             None,
         );
-        let lines = plain(settings.render(40));
+        let lines = plain(settings.render(80));
         // Label column width = widest label (5) + 2-space separator.
         assert!(lines[0].starts_with("→ alpha  one"));
         assert!(lines[1].starts_with("  beta   two"));
         assert!(lines[2].starts_with("  gamma  three"));
         assert!(lines[3].is_empty()); // description gap
-        assert!(lines[4].contains("Enter/Space to change"));
+        // #12245: the hint names the configured keys (default table).
+        assert!(lines[4].contains("enter/space to change · escape/ctrl+c"));
 
         // Moving down changes the cursor row.
         settings.handle_input("\x1b[B");
@@ -815,6 +888,60 @@ mod tests {
         settings.handle_input("z");
         let lines = plain(settings.render(40));
         assert!(lines[2].contains("No matching settings"));
+    }
+
+    /// #12245 (settings-list.ts:255-260 @ fb0fe823): with search enabled,
+    /// moving the cursor in the search field (Left/Right/Home/End) leaves
+    /// the query and the selection alone — Enter picks the row the user
+    /// moved to, not the first entry.
+    #[test]
+    fn search_field_cursor_keys_do_not_reset_the_selection() {
+        let mut settings = list(
+            vec![
+                item("a", "alpha", "1"),
+                item("b", "alphabet", "2"),
+                item("c", "alpine", "3"),
+            ],
+            Some(SettingsListOptions {
+                enable_search: true,
+            }),
+        );
+        settings.handle_input("a");
+        settings.handle_input("l");
+        assert_eq!(
+            settings.selected_item().map(|item| item.id.as_str()),
+            Some("a")
+        );
+        settings.handle_input("\x1b[B"); // down → "alphabet"
+        assert_eq!(
+            settings.selected_item().map(|item| item.id.as_str()),
+            Some("b")
+        );
+        // Cursor keys inside the query keep the selection.
+        settings.handle_input("\x1b[D"); // left
+        assert_eq!(
+            settings.selected_item().map(|item| item.id.as_str()),
+            Some("b")
+        );
+        settings.handle_input("\x1b[H"); // home
+        settings.handle_input("\x1b[F"); // end
+        settings.handle_input("\x1b[C"); // right
+        assert_eq!(
+            settings.selected_item().map(|item| item.id.as_str()),
+            Some("b")
+        );
+        // Editing the query re-filters and resets the selection ("alpi" is
+        // a subsequence of "alpine" only).
+        settings.handle_input("p");
+        settings.handle_input("i");
+        assert_eq!(
+            settings.selected_item().map(|item| item.id.as_str()),
+            Some("c")
+        );
+        let rendered = plain(settings.render(60)).join("\n");
+        assert!(rendered.contains("alpine"), "{rendered}");
+        assert!(!rendered.contains("alpha"), "{rendered}");
+        assert!(!rendered.contains("alphabet"), "{rendered}");
     }
 
     /// `SettingsList` space handling (settings-list.test.ts @ 4181f66,

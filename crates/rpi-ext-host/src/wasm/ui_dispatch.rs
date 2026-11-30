@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::HostState;
 use super::host_call::{block_on, bool_arg, str_arg};
 use crate::api::{
-    ExtensionWidgetOptions, NotifyType, UiDialogOptions, WidgetContent, WidgetPlacement,
-    WorkingIndicatorOptions,
+    ExtensionWidgetOptions, NotifyType, UiBlockedKind, UiDialogOptions, WidgetContent,
+    WidgetPlacement, WorkingIndicatorOptions,
 };
 
 type CallResult = Result<Value, (&'static str, String)>;
@@ -165,11 +165,20 @@ fn dispatch_interactive_ui(
 }
 
 fn dialog_options(args: &Value) -> Option<UiDialogOptions> {
-    args.get("timeout")
-        .and_then(Value::as_u64)
-        .map(|timeout| UiDialogOptions {
-            timeout: Some(timeout),
-        })
+    // `blockedKind` (types.ts:120-125 @ fb0fe823) rides the same options
+    // object as `timeout`; an unknown kind is ignored (the default applies).
+    let timeout = args.get("timeout").and_then(Value::as_u64);
+    let blocked_kind = args
+        .get("blockedKind")
+        .and_then(Value::as_str)
+        .and_then(UiBlockedKind::parse);
+    if timeout.is_none() && blocked_kind.is_none() {
+        return None;
+    }
+    Some(UiDialogOptions {
+        timeout,
+        blocked_kind,
+    })
 }
 
 fn widget_content(args: &Value) -> Option<WidgetContent> {
@@ -481,6 +490,45 @@ mod tests {
             memory_limiter: crate::wasm::MemoryLimiter,
         };
         (state, runtime)
+    }
+
+    /// #12439 (`blockedKind`, types.ts:120-125 @ fb0fe823): the dialog
+    /// options object carries the blocked kind beside `timeout`; an unknown
+    /// kind falls back to the default (`None`), and no options at all stay
+    /// `None`.
+    #[test]
+    fn dialog_options_parse_timeout_and_blocked_kind() {
+        assert_eq!(dialog_options(&serde_json::json!({})), None);
+        let options = dialog_options(&serde_json::json!({ "timeout": 40 })).expect("timeout");
+        assert_eq!(options.timeout, Some(40));
+        assert_eq!(options.blocked_kind, None);
+        let options = dialog_options(&serde_json::json!({
+            "timeout": 40,
+            "blockedKind": "auth",
+        }))
+        .expect("both");
+        assert_eq!(options.timeout, Some(40));
+        assert_eq!(options.blocked_kind, Some(UiBlockedKind::Auth));
+        let options =
+            dialog_options(&serde_json::json!({ "blockedKind": "permission" })).expect("kind only");
+        assert_eq!(options.timeout, None);
+        assert_eq!(options.blocked_kind, Some(UiBlockedKind::Permission));
+        // An unknown kind is ignored: with nothing else set there are no
+        // options, so the per-method default applies.
+        assert_eq!(
+            dialog_options(&serde_json::json!({ "blockedKind": "nonsense" })),
+            None
+        );
+        let options = dialog_options(&serde_json::json!({ "timeout": 5, "blockedKind": "x" }))
+            .expect("timeout kept");
+        assert_eq!((options.timeout, options.blocked_kind), (Some(5), None));
+        // Wire shape: camelCase `blockedKind`, lowercase tokens.
+        let wire = serde_json::to_value(UiDialogOptions {
+            timeout: None,
+            blocked_kind: Some(UiBlockedKind::Question),
+        })
+        .expect("json");
+        assert_eq!(wire, serde_json::json!({ "blockedKind": "question" }));
     }
 
     /// Same host state but on the wasm (L1) carrier (V14-22 C2 tests): the

@@ -506,7 +506,19 @@ impl Component for ScopedModelsSelectorComponent {
         // 367-369). The keybinding read guard was already dropped at the end
         // of the matching block above (Input::handle_input takes its own
         // read lock on the same global).
+        // #12245 (scoped-models-selector.ts:404-412 @ fb0fe823): a new
+        // query moves the selection to the top row, so the best match is
+        // highlighted; cursor keys leave the query as it is and must not
+        // move the selection.
+        let previous_query = self.search_input.get_value().to_string();
         self.search_input.handle_input(data);
+        let query = self.search_input.get_value().to_string();
+        if query == previous_query {
+            return;
+        }
+        if !query.is_empty() {
+            self.selected_index = 0;
+        }
         self.refresh();
     }
 

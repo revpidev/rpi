@@ -632,6 +632,10 @@ impl InteractiveUi {
         let yank_pop = key_display_text("tui.editor.yankPop");
         let undo = key_display_text("tui.editor.undo");
         let tab = key_display_text("tui.input.tab");
+        // #12518 (interactive-mode.ts:7117 @ fb0fe823): autocomplete is
+        // cancelled with `tui.select.cancel`; `app.interrupt` only aborts
+        // streaming or a running bash command.
+        let cancel_autocomplete = key_display_text("tui.select.cancel");
 
         // App keybindings.
         let interrupt = key_display_text("app.interrupt");
@@ -683,7 +687,8 @@ impl InteractiveUi {
 | Key | Action |
 |-----|--------|
 | `{tab}` | Path completion / accept autocomplete |
-| `{interrupt}` | Cancel autocomplete / abort streaming |
+| `{cancel_autocomplete}` | Cancel autocomplete |
+| `{interrupt}` | Abort streaming or running bash command |
 | `{clear}` | Clear editor (first) / exit (second) |
 | `{exit}` | Exit (when editor is empty) |
 | `{suspend}` | Suspend to background |

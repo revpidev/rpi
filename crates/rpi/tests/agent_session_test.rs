@@ -2032,6 +2032,79 @@ mod session_scoped_mutations {
         session_fixture(Vec::new(), options, settings).await
     }
 
+    /// #12119 / #12121 (agent-session.ts `getLastAssistantText` @
+    /// fb0fe823): a reply without text from a turn that did not end
+    /// normally — aborted by Esc during a tool call, or ended by a provider
+    /// error after a tool call — is skipped, so `/copy` and RPC
+    /// `get_last_assistant_text` answer with the previous reply. A reply
+    /// that ended normally stays the last reply even without text.
+    #[tokio::test]
+    async fn get_last_assistant_text_skips_non_normal_turns_without_text() {
+        let fixture = fixture(vec![
+            faux_assistant_message("the answer", FauxAssistantOptions::default()).into(),
+        ])
+        .await;
+        fixture
+            .session
+            .prompt("q", Default::default())
+            .await
+            .expect("prompt");
+        fixture.session.wait_for_idle().await;
+        assert_eq!(
+            fixture.session.get_last_assistant_text().as_deref(),
+            Some("the answer")
+        );
+        let agent = fixture.session.agent();
+        let mut messages = agent.state().messages.clone();
+        // An aborted turn that only called tools: skipped.
+        messages.push(AgentMessage::Assistant(rpi_ai::types::AssistantMessage {
+            content: vec![rpi_ai::types::AssistantContent::ToolCall(
+                rpi_ai::types::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({ "path": "x" })
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                    ..rpi_ai::types::ToolCall::default()
+                },
+            )],
+            stop_reason: rpi_ai::types::StopReason::Aborted,
+            ..faux_assistant_message("", FauxAssistantOptions::default())
+        }));
+        agent.set_messages(messages);
+        assert_eq!(
+            fixture.session.get_last_assistant_text().as_deref(),
+            Some("the answer"),
+            "an aborted tool-only turn is skipped"
+        );
+        let mut messages = agent.state().messages.clone();
+        messages.push(AgentMessage::Assistant(rpi_ai::types::AssistantMessage {
+            content: Vec::new(),
+            stop_reason: rpi_ai::types::StopReason::Error,
+            error_message: Some("boom".to_owned()),
+            ..faux_assistant_message("", FauxAssistantOptions::default())
+        }));
+        agent.set_messages(messages);
+        assert_eq!(
+            fixture.session.get_last_assistant_text().as_deref(),
+            Some("the answer"),
+            "a provider error turn is skipped"
+        );
+        let mut messages = agent.state().messages.clone();
+        messages.push(AgentMessage::Assistant(rpi_ai::types::AssistantMessage {
+            content: Vec::new(),
+            stop_reason: rpi_ai::types::StopReason::Stop,
+            ..faux_assistant_message("", FauxAssistantOptions::default())
+        }));
+        agent.set_messages(messages);
+        assert_eq!(
+            fixture.session.get_last_assistant_text(),
+            None,
+            "a normally ended reply without text IS the last reply"
+        );
+    }
+
     /// The persisted global settings.json content (raw).
     fn persisted_settings(fixture: &SessionFixture) -> serde_json::Value {
         let raw = std::fs::read_to_string(fixture.agent_dir.join("settings.json"))

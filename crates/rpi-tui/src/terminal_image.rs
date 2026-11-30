@@ -539,9 +539,11 @@ pub fn is_image_line(line: &str) -> bool {
     line.contains(KITTY_PREFIX) || line.contains(ITERM2_PREFIX)
 }
 
-/// `allocateImageId` (terminal-image.ts:155-163): random ID in range
-/// [1, 0xfffffffe] to avoid collisions between different module instances
-/// (e.g., main app vs extensions).
+/// `allocateImageId` (terminal-image.ts:280-289 @ fb0fe823): random ID in
+/// range [1, 0x7fffffff] to avoid collisions between different module
+/// instances (e.g., main app vs extensions). Konsole parses Kitty graphics
+/// keys as signed 32-bit integers; larger IDs read as 0, so the image is
+/// never stored and `d=I` deletes every such placement (#12548).
 pub fn allocate_image_id() -> u32 {
     let counter = IMAGE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -550,8 +552,8 @@ pub fn allocate_image_id() -> u32 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(counter);
     hasher.write_u64(nanos);
-    // `Math.floor(Math.random() * 0xfffffffe) + 1` (terminal-image.ts:162).
-    hasher.finish() as u32 % 0xffff_fffe + 1
+    // `Math.floor(Math.random() * 0x7fffffff) + 1` (terminal-image.ts:288).
+    hasher.finish() as u32 % 0x7fff_ffff + 1
 }
 
 static IMAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -719,6 +721,9 @@ struct KittyImageMetadataRegistry {
     /// `kittyTransmissionGeneration` (terminal-image.ts:296): incremented on
     /// every registration and assigned to the registered entry.
     transmission_generation: u64,
+    /// `maxKittyImageRows` (terminal-image.ts:415 @ fb0fe823): never lowered
+    /// by eviction — the overlay image scan only needs an upper bound.
+    max_rows: u32,
 }
 
 impl KittyImageMetadataRegistry {
@@ -727,6 +732,7 @@ impl KittyImageMetadataRegistry {
             map: HashMap::new(),
             order: VecDeque::new(),
             transmission_generation: 0,
+            max_rows: 0,
         }
     }
 }
@@ -769,6 +775,9 @@ pub fn register_kitty_image_metadata(metadata: KittyImageMetadata) {
         },
     );
     registry.order.push_back(metadata.image_id);
+    // `maxKittyImageRows = Math.max(maxKittyImageRows, metadata.rows)`
+    // (terminal-image.ts:419 @ fb0fe823).
+    registry.max_rows = registry.max_rows.max(metadata.rows);
     if registry.map.len() > KITTY_IMAGE_METADATA_LIMIT
         && let Some(oldest_image_id) = registry.order.pop_front()
     {
@@ -831,6 +840,141 @@ fn get_kitty_image_rows_from_controls(controls: &str, fallback_rows: u32) -> u32
 /// `getKittyImageMetadata` (terminal-image.ts:315-325 @ 4181f66).
 pub fn get_kitty_image_metadata(line: &str) -> Option<KittyImageMetadata> {
     get_registered_kitty_image_metadata(line).map(|registered| registered.metadata)
+}
+
+/// `ImageLineExtent` (terminal-image.ts @ fb0fe823, #11584): the cells an
+/// image line draws over. Rows are relative to the line (Kitty places the
+/// image at the line and extends it downward; iTerm2 lines move the cursor
+/// up before drawing, so the image ends at the line). Columns are absolute,
+/// with `end_col` exclusive and `None` when the image width cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageLineExtent {
+    pub first_row: i32,
+    pub last_row: i32,
+    pub start_col: usize,
+    pub end_col: Option<usize>,
+}
+
+/// `getImageLineExtent` (terminal-image.ts @ fb0fe823, #11584).
+pub fn get_image_line_extent(line: &str) -> Option<ImageLineExtent> {
+    if let Some(kitty_start) = line.find(KITTY_PREFIX) {
+        let (_, controls, _) = find_kitty_command(line)?;
+        let column_value = controls
+            .split(',')
+            .filter_map(|control| control.strip_prefix("c="))
+            .find(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|value| value.parse::<usize>().ok());
+        let columns = column_value.or_else(|| {
+            get_registered_kitty_image_metadata_from_controls(controls)
+                .map(|metadata| metadata.metadata.columns as usize)
+        });
+        let start_col = crate::utils::visible_width(&line[..kitty_start]);
+        let rows = get_kitty_image_placement_rows(line).unwrap_or(1);
+        return Some(ImageLineExtent {
+            first_row: 0,
+            last_row: rows as i32 - 1,
+            start_col,
+            end_col: columns.map(|columns| start_col + columns),
+        });
+    }
+    let iterm2_start = line.find(ITERM2_PREFIX)?;
+    let before = &line[..iterm2_start];
+    // Only a plain cell count is a known width; `auto`, pixel and percent
+    // widths depend on the image.
+    let rest = &line[iterm2_start..];
+    let column_value = rest
+        .split([';', ':'])
+        .find_map(|part| part.strip_prefix("width="))
+        .and_then(|value| value.parse::<usize>().ok());
+    // `visible_width` counts the cursor-up sequence as text, so measure only
+    // what precedes it.
+    let (move_up, measured) = match cursor_up_prefix_len(before) {
+        Some(prefix_len) => {
+            let index = before.len() - prefix_len;
+            let rows = before[index + 2..before.len() - 1].parse::<i32>().ok();
+            (rows, &before[..index])
+        }
+        None => (None, before),
+    };
+    let start_col = crate::utils::visible_width(measured);
+    Some(ImageLineExtent {
+        first_row: move_up.map(|rows| -rows).unwrap_or(0),
+        last_row: 0,
+        start_col,
+        end_col: column_value.map(|columns| start_col + columns),
+    })
+}
+
+/// `stripImageSequences` (terminal-image.ts @ fb0fe823, #11584): remove Kitty
+/// and iTerm2 image sequences, including iTerm2's cursor-up prefix, keeping
+/// the text.
+pub fn strip_image_sequences(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(index) = rest.find(KITTY_PREFIX) {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        match rest.find("\x1b\\") {
+            Some(end) => rest = &rest[end + 2..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    // iTerm2: an optional cursor-up prefix (`\x1b[<n>A`) immediately before
+    // the file sequence, then the sequence up to BEL.
+    while let Some(index) = out.find(ITERM2_PREFIX) {
+        let mut start = index;
+        if let Some(prefix_len) = cursor_up_prefix_len(&out[..index]) {
+            start = index - prefix_len;
+        }
+        let end = out[start..]
+            .find('\x07')
+            .map(|end| start + end + 1)
+            .unwrap_or(out.len());
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// Length of a trailing `\x1b[<digits>A` cursor-up sequence in `text`
+/// (`None` when the text does not end in one).
+fn cursor_up_prefix_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.last() != Some(&b'A') {
+        return None;
+    }
+    let mut cursor = bytes.len() - 1;
+    while cursor > 0 && bytes[cursor - 1].is_ascii_digit() {
+        cursor -= 1;
+    }
+    if cursor >= 2
+        && bytes[cursor - 1] == b'['
+        && bytes[cursor - 2] == 0x1b
+        && cursor - 2 < bytes.len() - 1
+    {
+        Some(bytes.len() - (cursor - 2))
+    } else {
+        None
+    }
+}
+
+/// `getMaxKittyImageRows` (terminal-image.ts:415-431 @ fb0fe823): the
+/// largest registered image height in rows, for scanning lines above the
+/// viewport.
+pub fn get_max_kitty_image_rows() -> usize {
+    lock_kitty_image_metadata()
+        .as_ref()
+        .map(|registry| {
+            registry
+                .map
+                .values()
+                .map(|metadata| metadata.metadata.rows)
+                .max()
+                .unwrap_or(0) as usize
+        })
+        .unwrap_or(0)
 }
 
 /// `KittyImagePlacement` (terminal-image.ts:336-344 @ 4181f66, `rows` since
@@ -1297,8 +1441,19 @@ pub fn render_image(
     })
 }
 
-/// `hyperlink` (terminal-image.ts:468-480).
+/// Longest URL that [`hyperlink`] wraps in an OSC 8 sequence
+/// (`MAX_HYPERLINK_URL_LENGTH`, terminal-image.ts:796-797 @ fb0fe823).
+/// Real links are far shorter.
+pub const MAX_HYPERLINK_URL_LENGTH: usize = 8192;
+
+/// `hyperlink` (terminal-image.ts:799-817 @ fb0fe823). URLs longer than
+/// [`MAX_HYPERLINK_URL_LENGTH`] are not linked (#12416): wrapping re-opens
+/// the link on every line with the full URL, so a multi-megabyte URL would
+/// grow memory quadratically.
 pub fn hyperlink(text: &str, url: &str) -> String {
+    if url.chars().count() > MAX_HYPERLINK_URL_LENGTH {
+        return text.to_owned();
+    }
     format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
 }
 
@@ -2223,6 +2378,23 @@ mod tests {
         );
     }
 
+    /// #12416 (terminal-image.ts:806-815 @ fb0fe823): a bare URL that runs
+    /// into a multi-megabyte line is not wrapped in OSC 8 hyperlinks — the
+    /// text is returned as is.
+    #[test]
+    fn test_hyperlink_skips_urls_longer_than_the_limit() {
+        let long_url = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_HYPERLINK_URL_LENGTH)
+        );
+        assert_eq!(hyperlink("link", &long_url), "link");
+        let at_limit = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_HYPERLINK_URL_LENGTH - "https://example.com/".len())
+        );
+        assert!(hyperlink("link", &at_limit).starts_with("\x1b]8;;"));
+    }
+
     #[test]
     fn test_hyperlink_preserves_ansi_styling_inside_the_hyperlink() {
         let styled = "\x1b[4m\x1b[34mclick me\x1b[0m";
@@ -2700,12 +2872,14 @@ mod tests {
         );
     }
 
+    /// #12548 (terminal-image.ts:280-289 @ fb0fe823): IDs fit a signed
+    /// 32-bit integer, which Konsole requires.
     #[test]
     fn test_allocate_image_id_returns_ids_in_range() {
         for _ in 0..1000 {
             let id = allocate_image_id();
             assert!(id >= 1);
-            assert!(id <= 0xffff_fffe);
+            assert!(id <= 0x7fff_ffff, "signed 32-bit range: {id}");
         }
     }
 
