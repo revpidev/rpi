@@ -254,7 +254,12 @@ fn wait_for_process_exit(pid: u32) -> bool {
 }
 
 fn assert_no_rpi_subagent_children() -> bool {
-    // Best-effort: any fixed-child process still alive?
+    // Best-effort: any fixed-child process of THIS test process still alive?
+    // Scoped to our own children (PPid == this pid): the workspace suite runs
+    // the other e2e binaries concurrently and their fixed children are not
+    // ours to reclaim (a system-wide scan produced a false positive under
+    // the full parallel suite — V110-04 final gates).
+    let me = std::process::id().to_string();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return true;
     };
@@ -263,9 +268,22 @@ fn assert_no_rpi_subagent_children() -> bool {
         if !name.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        if let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline"))
-            && cmdline.contains("rpi-subagents-fixed-child")
-        {
+        let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if !cmdline.contains("rpi-subagents-fixed-child") {
+            continue;
+        }
+        let parent_is_me = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.to_string()))
+            .and_then(|rest| {
+                rest.split_whitespace()
+                    .nth(1)
+                    .and_then(|ppid| ppid.parse::<u32>().ok())
+            })
+            .is_some_and(|ppid| ppid.to_string() == me);
+        if parent_is_me {
             return false;
         }
     }
