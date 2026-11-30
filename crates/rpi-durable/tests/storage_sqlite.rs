@@ -63,8 +63,8 @@ async fn batched_commit_128_conversations_and_run_counted() {
         )
         .await
         .expect("commit 128 conversations");
-    assert_eq!(result.stored, 1);
-    assert!(result.refused.is_none());
+    assert_eq!(result.stored_count(), 1);
+    assert!(result.refused().is_none());
     assert_eq!(receipts.len(), 1);
     let queries = database.query_count() - queries_before;
     assert!(
@@ -124,8 +124,9 @@ async fn batched_commit_128_single_conversation_batches_uses_constant_statements
         )
         .await
         .expect("commit 128 batches");
-    assert_eq!(result.stored, 128);
-    assert!(result.refused.is_none());
+    assert_eq!(result.stored_count(), 128);
+    assert_eq!(result.kind(), "stored", "no refusal: the stored tag");
+    assert!(result.refused().is_none());
     assert_eq!(receipts.len(), 128);
     let queries = database.query_count() - queries_before;
     assert!(
@@ -200,7 +201,7 @@ async fn batched_commit_128_document_deltas_uses_constant_statements() {
         )
         .await
         .expect("commit 128 document batches");
-    assert_eq!(result.stored, 128);
+    assert_eq!(result.stored_count(), 128);
     assert_eq!(receipts.len(), 128);
     let queries = database.query_count() - queries_before;
     assert!(

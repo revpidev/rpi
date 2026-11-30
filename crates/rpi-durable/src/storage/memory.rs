@@ -893,9 +893,9 @@ impl Storage for MemoryStorage {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(crate::types::CommitResult {
-            stored: seqs.len(),
-            refused,
+        Ok(match refused {
+            Some(refused) => crate::types::CommitResult::with_refusal(seqs.len(), refused),
+            None => crate::types::CommitResult::all_stored(seqs.len()),
         })
     }
 

@@ -265,10 +265,7 @@ impl Writer {
             .count();
         let mut seqs = vec![None; stored];
         let outcome = if stored == 0 {
-            Ok(CommitResult {
-                stored: 0,
-                refused: None,
-            })
+            Ok(CommitResult::all_stored(0))
         } else {
             let batches = parts
                 .iter()
@@ -336,8 +333,8 @@ impl Writer {
                     take_storage_error(&mut storage_error, storage_cause)
                 } else {
                     let refusal = result.as_mut().and_then(|result| {
-                        (result.stored == index.expect("stored index"))
-                            .then(|| result.refused.take())
+                        (result.stored_count() == index.expect("stored index"))
+                            .then(|| result.take_refused())
                             .flatten()
                     });
                     match refusal {

@@ -1007,11 +1007,73 @@ pub struct StoredEntry {
 // Storage trait
 // ---------------------------------------------------------------------------
 
-/// Number of durable batches and the first validation refusal, if any.
+/// Outcome of [`Storage::commit`]: a tagged union, so a caller that needs the
+/// refusal cannot read past it by mistake (durable
+/// `32c71a6d4` "tagged unions instead of `in` checks" @ fb0fe823).
+///
+/// `Stored` — every batch is durable; `Refused` — `stored` batches before the
+/// first validation refusal are durable and nothing after it was written.
+/// [`CommitResult::stored_count`] and [`CommitResult::refused`] keep the
+/// field reads of the former struct shape.
 #[derive(Debug)]
-pub struct CommitResult {
-    pub stored: usize,
-    pub refused: Option<StorageError>,
+#[non_exhaustive]
+pub enum CommitResult {
+    Stored {
+        stored: usize,
+    },
+    Refused {
+        stored: usize,
+        refused: StorageError,
+    },
+}
+
+impl CommitResult {
+    /// Every batch stored.
+    pub fn all_stored(stored: usize) -> Self {
+        CommitResult::Stored { stored }
+    }
+
+    /// `stored` batches durable, then the first validation refusal.
+    pub fn with_refusal(stored: usize, refused: StorageError) -> Self {
+        CommitResult::Refused { stored, refused }
+    }
+
+    /// The number of durable batches.
+    pub fn stored_count(&self) -> usize {
+        match self {
+            CommitResult::Stored { stored } | CommitResult::Refused { stored, .. } => *stored,
+        }
+    }
+
+    /// The first validation refusal, if any.
+    pub fn refused(&self) -> Option<&StorageError> {
+        match self {
+            CommitResult::Stored { .. } => None,
+            CommitResult::Refused { refused, .. } => Some(refused),
+        }
+    }
+
+    /// Take the refusal out, leaving the count.
+    pub fn take_refused(&mut self) -> Option<StorageError> {
+        match self {
+            CommitResult::Stored { .. } => None,
+            CommitResult::Refused { stored, .. } => {
+                let stored = *stored;
+                match std::mem::replace(self, CommitResult::Stored { stored }) {
+                    CommitResult::Refused { refused, .. } => Some(refused),
+                    CommitResult::Stored { .. } => None,
+                }
+            }
+        }
+    }
+
+    /// The tag a host serializes (`"stored"` / `"refused"`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CommitResult::Stored { .. } => "stored",
+            CommitResult::Refused { .. } => "refused",
+        }
+    }
 }
 
 /// Async durable storage contract (upstream `Storage`, `types.ts:1015`).
@@ -1161,13 +1223,13 @@ pub trait StorageExt: Storage {
     ) -> StorageResult<Seq> {
         let batches = vec![writes.to_vec()];
         let mut seq = None;
-        let result = self
+        let mut result = self
             .commit(&batches, &mut |_, received| seq = Some(received), context)
             .await?;
-        if let Some(refused) = result.refused {
+        if let Some(refused) = result.take_refused() {
             return Err(refused);
         }
-        if result.stored != 1 {
+        if result.stored_count() != 1 {
             return Err(StorageError::message("Storage did not store the commit"));
         }
         seq.ok_or_else(|| StorageError::message("Storage omitted the durability receipt"))

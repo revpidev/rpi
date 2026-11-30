@@ -3981,12 +3981,17 @@ fn case_25_ordered_batch_refusal(storage: Arc<dyn Storage>) -> ConformanceFuture
             )
             .await
             .map_err(|error| error.to_string())?;
-        check_eq!(result.stored, 2);
+        check_eq!(result.stored_count(), 2);
         check_eq!(receipts.len(), 2);
         check_eq!(receipts[0].0, 0);
         check_eq!(receipts[1].0, 1);
         check!(receipts[0].1 < receipts[1].1, "receipts follow batch order");
-        check!(result.refused.is_some(), "duplicate ID must be refused");
+        assert!(
+            matches!(result, crate::types::CommitResult::Refused { .. }),
+            "duplicate ID must be refused"
+        );
+        check_eq!(result.kind(), "refused");
+        assert!(result.refused().is_some(), "the refusal is readable");
         check!(
             storage
                 .entry(id_from_number(2), &BACKGROUND_CONTEXT)

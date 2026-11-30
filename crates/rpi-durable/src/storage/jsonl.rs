@@ -1117,10 +1117,10 @@ impl Storage for JsonlStorage {
                     match self.memory.prepare_commit(writes.clone(), None) {
                         Ok(prepared) => prepared,
                         Err(refused) => {
-                            return Ok(crate::types::CommitResult {
-                                stored: seqs.len(),
-                                refused: Some(refused),
-                            });
+                            return Ok(crate::types::CommitResult::with_refusal(
+                                seqs.len(),
+                                refused,
+                            ));
                         }
                     };
                 let encoded = self.encode_commit(prepared.seq(), prepared.writes())?;
@@ -1160,10 +1160,7 @@ impl Storage for JsonlStorage {
                 self.adopt_sidecar_state(prepared.writes())?;
                 self.reclaim_sidecars(&reclamations, context).await;
             }
-            Ok(crate::types::CommitResult {
-                stored: seqs.len(),
-                refused: None,
-            })
+            Ok(crate::types::CommitResult::all_stored(seqs.len()))
         }
         .await;
         for (index, seq) in seqs.iter().copied().enumerate() {
