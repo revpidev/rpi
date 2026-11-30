@@ -12,6 +12,7 @@ pub mod edit_diff;
 pub mod env;
 pub mod file_mutation_queue;
 pub mod image;
+pub mod image_fit;
 pub mod image_processor;
 pub mod path_utils;
 pub mod read;
@@ -31,6 +32,10 @@ pub use env::require_env;
 pub use file_mutation_queue::with_file_mutation_queue;
 pub use image::{
     ByteSource, detect_supported_image_mime_type, detect_supported_image_mime_type_of,
+};
+pub use image_fit::{
+    FittedImage, FittedImages, create_fit_images_extension, fit_image, fit_images, image_limits,
+    prepared_notes,
 };
 pub use image_processor::{BuiltinImageProcessor, ImageLimits, ImageProcessor, PreparedImage};
 pub use path_utils::{resolve_read_tool_path, resolve_tool_path};

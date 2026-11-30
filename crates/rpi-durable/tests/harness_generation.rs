@@ -2477,3 +2477,189 @@ async fn on_abort_keep_survives_a_conversation_abort_and_the_next_input_places_i
         .expect("final abort");
     opened.harness.close(&context()).await.expect("close");
 }
+
+// ---------------------------------------------------------------------------
+// images/fit: the fit-images extension (durable `76c79d8bb` @ fb0fe823)
+// ---------------------------------------------------------------------------
+
+/// A PNG of `width` x `height`, as the model takes it.
+fn picture(width: u32, height: u32) -> rpi_ai::types::ImageContent {
+    let image = image::DynamicImage::new_rgb8(width, height);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("encode png");
+    rpi_ai::types::ImageContent {
+        data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.get_ref()),
+        mime_type: "image/png".to_string(),
+    }
+}
+
+fn decoded_picture(data: &str) -> (u32, u32) {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("base64");
+    let image = image::load_from_memory(&bytes).expect("decode");
+    (image.width(), image.height())
+}
+
+struct PictureTool;
+
+#[async_trait]
+impl ToolExecute for PictureTool {
+    async fn execute(
+        &self,
+        _args: rpi_durable::chord::json::JsonObject,
+        api: &dyn ToolExecutionApi,
+        _context: &Context,
+    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+        if api.call_id() == "small" {
+            return Ok(ToolExecutionResult {
+                output: Some(vec![rpi_ai::types::ToolResultContent::Image(picture(8, 6))]),
+                ..ToolExecutionResult::default()
+            });
+        }
+        Ok(ToolExecutionResult {
+            output: Some(vec![
+                rpi_ai::types::ToolResultContent::Text(rpi_ai::types::TextContent {
+                    text: "here".to_string(),
+                    text_signature: None,
+                }),
+                rpi_ai::types::ToolResultContent::Image(picture(400, 100)),
+            ]),
+            diagnostics: Some(vec![ToolDiagnostic {
+                severity: DiagnosticSeverity::Info,
+                message: "the tool's own".to_string(),
+                code: None,
+            }]),
+            ..ToolExecutionResult::default()
+        })
+    }
+}
+
+fn picture_extension() -> Extension {
+    Extension {
+        name: "picture".to_string(),
+        tools: vec![ToolRegistration {
+            tool: AiTool {
+                name: "picture".to_string(),
+                description: "A picture".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                constrained_sampling: None,
+            },
+            replay: ToolReplay::Unsafe,
+            execution_mode: None,
+            prepare_arguments: None,
+            output_limits: None,
+            structured_output_schema: None,
+            callers: None,
+            deferred: false,
+            execute: Arc::new(PictureTool),
+        }],
+        ..Extension::default()
+    }
+}
+
+/// upstream: "fits a tool result's images to the conversation model's limits before it is committed".
+#[tokio::test]
+async fn fit_images_extension_fits_tool_result_images_to_the_model_limits() {
+    let mut model = generation_support::model();
+    model.input = vec![
+        rpi_ai::types::InputModality::Text,
+        rpi_ai::types::InputModality::Image,
+    ];
+    model.input_limits = Some(rpi_ai::types::ModelInputLimits {
+        max_request_bytes: None,
+        images: Some(rpi_ai::types::ModelImageInputLimits {
+            resize: Some(rpi_ai::types::ModelImageResizeOptions {
+                max_width: Some(100),
+                max_height: None,
+                max_bytes: None,
+                jpeg_quality: None,
+            }),
+            max_per_message: None,
+            max_per_request: None,
+        }),
+    });
+    let calls = {
+        let mut value =
+            serde_json::to_value(text_message("", StopReason::ToolUse)).expect("message");
+        value["content"] = serde_json::json!([
+            { "type": "toolCall", "id": "wide", "name": "picture", "arguments": {} },
+            { "type": "toolCall", "id": "small", "name": "picture", "arguments": {} }
+        ]);
+        serde_json::from_value(value).expect("assistant message")
+    };
+    let models = generation_support::test_models_with_model(
+        vec![
+            Script::Message(calls),
+            Script::Message(text_message("done", StopReason::Stop)),
+        ],
+        model,
+    );
+    let opened = open(
+        vec![
+            picture_extension(),
+            rpi_durable::tools::create_fit_images_extension(Arc::new(
+                rpi_durable::tools::BuiltinImageProcessor,
+            )),
+        ],
+        None,
+        models,
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "show").await;
+    assert!(matches!(
+        input_status(&submission.wait(&context()).await.expect("wait")),
+        Some(InputSubmissionStatus::Done { .. })
+    ));
+    let stored_entries = entries(&conversation).await;
+    let mut stored: std::collections::BTreeMap<&str, &Vec<rpi_ai::types::ToolResultContent>> =
+        std::collections::BTreeMap::new();
+    for entry in &stored_entries {
+        for message in entry.model.iter().flatten() {
+            if let Message::ToolResult(result) = message {
+                stored.insert(result.tool_call_id.as_str(), &result.content);
+            }
+        }
+    }
+    let wide = stored.get("wide").expect("wide stored");
+    assert!(matches!(
+        &wide[0],
+        rpi_ai::types::ToolResultContent::Text(text) if text.text == "here"
+    ));
+    let rpi_ai::types::ToolResultContent::Image(image) = &wide[1] else {
+        panic!("the fitted item is an image: {wide:?}");
+    };
+    assert_eq!(decoded_picture(&image.data), (100, 25));
+    let texts = tool_result_texts(&stored_entries);
+    let harness_note = texts
+        .iter()
+        .find(|text| text.contains("Resized from 400x100"))
+        .expect("the resize note is in the stored result");
+    assert!(
+        harness_note.contains("[info] the tool's own")
+            && harness_note.contains(
+                "[info] Resized from 400x100 to 100x25. Multiply coordinates by 4.00 to map them to the original."
+            ),
+        "{harness_note}"
+    );
+    // An image that fits is stored as the tool made it, without a note.
+    let small = stored.get("small").expect("small stored");
+    assert_eq!(small.len(), 1, "{small:?}");
+    let rpi_ai::types::ToolResultContent::Image(small_image) = &small[0] else {
+        panic!("{small:?}");
+    };
+    assert_eq!(decoded_picture(&small_image.data), (8, 6));
+    assert!(
+        !texts.join("\n").contains("8x6"),
+        "no note for a fitting image"
+    );
+    opened.harness.close(&context()).await.expect("close");
+}

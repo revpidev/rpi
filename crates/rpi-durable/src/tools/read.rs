@@ -256,25 +256,10 @@ async fn image_model(api: &dyn ToolExecutionApi, context: &Context) -> ImageMode
             image_unsupported_by_model: None,
         };
     };
-    let resize = model
-        .input_limits
-        .as_ref()
-        .and_then(|limits| limits.images.as_ref())
-        .and_then(|images| images.resize.as_ref());
     ImageModel {
         image_unsupported_by_model: (!model.input.contains(&rpi_ai::types::InputModality::Image))
             .then(|| model.id.clone()),
-        limits: crate::tools::image_processor::ImageLimits {
-            max_width: resize
-                .and_then(|resize| resize.max_width)
-                .unwrap_or(defaults.max_width),
-            max_height: resize
-                .and_then(|resize| resize.max_height)
-                .unwrap_or(defaults.max_height),
-            max_bytes: resize
-                .and_then(|resize| resize.max_bytes)
-                .unwrap_or(defaults.max_bytes),
-        },
+        limits: crate::tools::image_fit::image_limits(Some(&model)),
     }
 }
 
@@ -384,15 +369,7 @@ async fn read_image(
                 "{path} is an image ({mime_type}) that cannot be prepared for the model"
             )));
         };
-        if let Some(from) = &prepared.converted_from {
-            notes.push(format!("Converted from {from} to {}.", prepared.mime_type));
-        }
-        if let Some((from_w, from_h, to_w, to_h)) = prepared.resized {
-            let scale = (from_w as f64 / to_w as f64).max(0.01);
-            notes.push(format!(
-                "Resized from {from_w}x{from_h} to {to_w}x{to_h}. Multiply coordinates by {scale:.2} to map them to the original."
-            ));
-        }
+        notes.extend(crate::tools::image_fit::prepared_notes(&prepared));
         rpi_ai::types::ImageContent {
             data: prepared.data,
             mime_type: prepared.mime_type,

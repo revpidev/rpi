@@ -2085,6 +2085,8 @@ pub trait HookApi: Send + Sync {
     fn conversation_id(&self) -> ConversationId;
     /// pi-ai model catalog.
     fn models(&self) -> Models;
+    /// The asking conversation's agent, resolved as `TaskRuntime::agent`.
+    async fn agent(&self, context: &Context) -> Result<Agent, SessionError>;
     /// Read one memo.
     async fn memo(&self, name: &str, context: &Context) -> Result<Option<JsonValue>, SessionError>;
     /// Write one memo when absent, returning the retained value.
@@ -2137,6 +2139,10 @@ impl HookApi for RuntimeHookApi<'_> {
 
     fn models(&self) -> Models {
         self.runtime.models()
+    }
+
+    async fn agent(&self, context: &Context) -> Result<Agent, SessionError> {
+        self.runtime.agent(context).await
     }
 
     async fn memo(&self, name: &str, context: &Context) -> Result<Option<JsonValue>, SessionError> {
