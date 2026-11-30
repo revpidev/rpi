@@ -5108,6 +5108,12 @@ pub(crate) mod tests {
     /// same invariant.
     #[test]
     fn terminal_event_precedes_the_terminal_status_write() {
+        // The run registry is process-global: serialize with the other
+        // registry tests (an unlocked `start_run` here can leak a terminal row
+        // into `fleet::tests::capture_partitions_active_and_lingering`).
+        let _guard = REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (state, event) in [
             (STATE_COMPLETE, "run.finished"),
             (STATE_FAILED, "run.failed"),
@@ -5744,53 +5750,78 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn drained_failure_routes_to_stopped() {
-        let run_id = format!("drain-failed-{}", std::process::id());
-        let body = AsyncBody::Single {
-            spec: Box::new(crate::p1::launch_child::ChildSpec::default()),
-        };
-        let handle = start_run(&run_id, Some("s"), &body);
-        handle.control.request_drain();
-        let notify = AsyncNotify {
-            calls: None,
-            session_id: Some("s".to_string()),
-        };
-        finish_failed(&handle, "launch failed", &notify).await;
-        let status = status_snapshot(&handle);
-        assert_eq!(status["state"], json!(STATE_STOPPED));
-        assert_eq!(status["stoppedReason"], json!("drain-request"));
-        ASYNC_RUNS
+    #[test]
+    fn drained_failure_routes_to_stopped() {
+        // The run registry is process-global: serialize with the other
+        // registry tests (an unlocked `start_run` here can leak a terminal row
+        // into `fleet::tests::capture_partitions_active_and_lingering`). The
+        // guard is held on the test thread; the async finish runs on a
+        // current-thread runtime so no await crosses the lock.
+        let _guard = crate::runner::background::tests::REGISTRY_TEST_MUTEX
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&run_id);
-        let _ = std::fs::remove_dir_all(async_runs_dir().join(&run_id));
-        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let run_id = format!("drain-failed-{}", std::process::id());
+            let body = AsyncBody::Single {
+                spec: Box::new(crate::p1::launch_child::ChildSpec::default()),
+            };
+            let handle = start_run(&run_id, Some("s"), &body);
+            handle.control.request_drain();
+            let notify = AsyncNotify {
+                calls: None,
+                session_id: Some("s".to_string()),
+            };
+            finish_failed(&handle, "launch failed", &notify).await;
+            let status = status_snapshot(&handle);
+            assert_eq!(status["state"], json!(STATE_STOPPED));
+            assert_eq!(status["stoppedReason"], json!("drain-request"));
+            ASYNC_RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&run_id);
+            let _ = std::fs::remove_dir_all(async_runs_dir().join(&run_id));
+            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+        });
     }
 
-    #[tokio::test]
-    async fn drained_finish_marks_queued_steps_stopped() {
-        let run_id = format!("drain-finish-{}", std::process::id());
-        let body = AsyncBody::Single {
-            spec: Box::new(crate::p1::launch_child::ChildSpec::default()),
-        };
-        let handle = start_run(&run_id, Some("s"), &body);
-        handle.control.request_drain();
-        let notify = AsyncNotify {
-            calls: None,
-            session_id: Some("s".to_string()),
-        };
-        finish_with_handoff(&handle, STATE_FAILED, "child failed", None, &notify).await;
-        let status = status_snapshot(&handle);
-        assert_eq!(status["state"], json!(STATE_STOPPED));
-        assert_eq!(status["stoppedReason"], json!("drain-request"));
-        assert_eq!(status["steps"][0]["status"], json!("stopped"));
-        ASYNC_RUNS
+    #[test]
+    fn drained_finish_marks_queued_steps_stopped() {
+        // See `drained_failure_routes_to_stopped`: registry serialization on
+        // the test thread, async finish on a current-thread runtime.
+        let _guard = crate::runner::background::tests::REGISTRY_TEST_MUTEX
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&run_id);
-        let _ = std::fs::remove_dir_all(async_runs_dir().join(&run_id));
-        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let run_id = format!("drain-finish-{}", std::process::id());
+            let body = AsyncBody::Single {
+                spec: Box::new(crate::p1::launch_child::ChildSpec::default()),
+            };
+            let handle = start_run(&run_id, Some("s"), &body);
+            handle.control.request_drain();
+            let notify = AsyncNotify {
+                calls: None,
+                session_id: Some("s".to_string()),
+            };
+            finish_with_handoff(&handle, STATE_FAILED, "child failed", None, &notify).await;
+            let status = status_snapshot(&handle);
+            assert_eq!(status["state"], json!(STATE_STOPPED));
+            assert_eq!(status["stoppedReason"], json!("drain-request"));
+            assert_eq!(status["steps"][0]["status"], json!("stopped"));
+            ASYNC_RUNS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&run_id);
+            let _ = std::fs::remove_dir_all(async_runs_dir().join(&run_id));
+            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+        });
     }
 
     // ===== V110-03 FR-D (R5.4): interrupt pauses the run, never stops it =====
@@ -7342,42 +7373,56 @@ mod recovery_integration_tests {
         rpi_test_env::remove_var(crate::launch::args::SUBAGENT_PARENT_PATH_ENV);
     }
 
-    #[tokio::test]
-    async fn start_run_writes_the_trusted_record() {
-        let run_id = format!("recovery-start-{}", std::process::id());
-        let body = AsyncBody::Single {
-            spec: Box::new(crate::p1::launch_child::ChildSpec {
-                agent_name: "scout".into(),
-                task: "t".into(),
-                ..Default::default()
-            }),
-        };
-        let handle = start_run(&run_id, Some("session-a"), &body);
-        let record = crate::recovery::read_record(&run_id)
-            .expect("read")
-            .expect("record exists before children");
-        assert_eq!(record.mode, "single");
-        assert_eq!(record.parent_session_id.as_deref(), Some("session-a"));
-        assert_eq!(record.state, "running");
-        finish_failed(
-            &handle,
-            "test failure",
-            &AsyncNotify {
-                calls: None,
-                session_id: None,
-            },
-        )
-        .await;
-        assert_eq!(
-            crate::recovery::read_record(&run_id)
-                .unwrap()
-                .unwrap()
-                .state,
-            "failed"
-        );
-        let _ = std::fs::remove_dir_all(&handle.run_dir);
-        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
-        unregister_run(&run_id);
+    #[test]
+    fn start_run_writes_the_trusted_record() {
+        // The run registry is process-global: serialize with the other
+        // registry tests (an unlocked `start_run` here can leak a terminal row
+        // into `fleet::tests::capture_partitions_active_and_lingering`). The
+        // guard stays on the test thread; the async finish runs on a
+        // current-thread runtime so no await crosses the lock.
+        let _guard = crate::runner::background::tests::REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let run_id = format!("recovery-start-{}", std::process::id());
+            let body = AsyncBody::Single {
+                spec: Box::new(crate::p1::launch_child::ChildSpec {
+                    agent_name: "scout".into(),
+                    task: "t".into(),
+                    ..Default::default()
+                }),
+            };
+            let handle = start_run(&run_id, Some("session-a"), &body);
+            let record = crate::recovery::read_record(&run_id)
+                .expect("read")
+                .expect("record exists before children");
+            assert_eq!(record.mode, "single");
+            assert_eq!(record.parent_session_id.as_deref(), Some("session-a"));
+            assert_eq!(record.state, "running");
+            finish_failed(
+                &handle,
+                "test failure",
+                &AsyncNotify {
+                    calls: None,
+                    session_id: None,
+                },
+            )
+            .await;
+            assert_eq!(
+                crate::recovery::read_record(&run_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "failed"
+            );
+            let _ = std::fs::remove_dir_all(&handle.run_dir);
+            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+            unregister_run(&run_id);
+        });
     }
 }
 
