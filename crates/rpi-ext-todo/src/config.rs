@@ -43,8 +43,10 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 /// preserved as the fallback).
 pub const DEFAULT_MAX_WIDGET_LINES: usize = 12;
 /// Minimum accepted `maxWidgetLines` value; below it the DEFAULT applies
-/// (upstream floor check — values 2/1/0/-5 fall back to 12, they are NOT
-/// clamped to 3; task-file §2 FR-E "钳制 3" wording corrected in §7.3).
+/// (upstream floor check — values 2/1/-5 fall back to 12, they are NOT
+/// clamped to 3; task-file §2 FR-E wording corrected in §7.3). Any JSON
+/// number equal to 0 is the off sentinel since v2.16.0 (#344), handled
+/// before the floor in `resolve_max_widget_lines`.
 pub const MIN_WIDGET_LINES: i64 = 3;
 
 /// Default collapse/expand key (upstream `DEFAULT_COLLAPSE_KEY`).
@@ -487,12 +489,14 @@ mod tests {
     }
 
     /// V110-04 R110-TE58 (#344; upstream config.test.ts "`maxWidgetLines: 0`
-    /// turns the overlay off"): every JSON number equal to JS `0` (`0`, `0.0`,
-    /// `-0` and the JSON text `-0`) is the off sentinel; the string `"0"` and
-    /// other sub-floor values fall back to the default.
+    /// turns the overlay off"): every JSON number equal to JS `0` is the off
+    /// sentinel — the integer `0`, the float `0.0`, negative zero as a float
+    /// and the JSON text `-0` (written raw, since `json!(-0)` is the integer
+    /// `0`); the string `"0"` and other sub-floor values fall back to the
+    /// default.
     #[test]
     fn max_widget_lines_zero_turns_the_overlay_off() {
-        for zero in [json!(0), json!(0.0), json!(-0)] {
+        for zero in [json!(0), json!(0.0), json!(-0.0)] {
             let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": zero }))));
             assert_eq!(
                 get_max_widget_lines_from(xdg.as_deref(), &home),
@@ -500,8 +504,13 @@ mod tests {
                 "{zero}"
             );
         }
-        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": -0.0 }))));
-        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
+        // The JSON text `-0`: serde_json reads it as the float -0.0.
+        let home = TempHome::new("zero-text");
+        let xdg_value = Some(home.join("xdg").to_str().expect("utf8 path").to_owned());
+        let path = config_path(xdg_value.as_deref(), &home);
+        std::fs::create_dir_all(path.parent().expect("config parent")).expect("scratch dirs");
+        std::fs::write(&path, "{\"maxWidgetLines\": -0}").expect("write config");
+        assert_eq!(get_max_widget_lines_from(xdg_value.as_deref(), &home), 0);
         let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": "0" }))));
         assert_eq!(
             get_max_widget_lines_from(xdg.as_deref(), &home),

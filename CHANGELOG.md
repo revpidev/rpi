@@ -117,7 +117,7 @@ Partial output before timeout: …`, where the summary lists the termination, th
 
 #### Internal
 
-- Extension ABI (additive, `rpiAbi` stays 1): `ui.mountComponent`/`ui.runComponent` options gain `blocked: { kind, message }` (the OSC 7501 status a mount reports); `ui.setWidget` options gain `onHeadingClick`, and a heading click is reported on the extension bus as `rpi:widget:heading-click { key }` (`EVENT_WIDGET_HEADING_CLICK`). Old hosts ignore both; old extensions keep their behavior.
+- Extension ABI (additive, `rpiAbi` stays 1): `ui.mountComponent` options (and the SDK's `run_component` helper) gain `blocked: { kind, message }` (the OSC 7501 status a mount reports); `ui.setWidget` options gain `onHeadingClick`, and a heading click is reported on the extension bus as `rpi:widget:heading-click { key }` (`EVENT_WIDGET_HEADING_CLICK`). Old hosts ignore both; old extensions keep their behavior.
 - Retention (R110-S22): a finished run past the 30/90-day window is reclaimed with its nested children and launch folder but kept while a nested child is still running, queued or paused.
 - The parity harness rotates to pi-subagents v0.90.0 (target) / v0.88.1 (regression) and rpiv-mono v2.16.0 (target) / v2.15.0 (regression); the kept-branch notice face is driven on both subagents tracks, and the smart-fetch target fixtures regenerate byte-identically. The nine ask-user-question locale tables are re-vendored from v2.16.0 (`status.blocked`).
 - No packaging, registry, endpoint, tag, release or issue-closing action is implied by this file (ADR-0042).
