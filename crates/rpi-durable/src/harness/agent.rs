@@ -431,11 +431,20 @@ pub async fn create_agent(
 
 /// Handlers of the selected extensions' hooks for a task name, in extension order.
 pub fn agent_hooks(agent: &Agent, task_name: &str) -> Vec<HookHandlers> {
+    agent_hooks_of(agent, task_name)
+        .into_iter()
+        .map(|(_, handlers)| handlers)
+        .collect()
+}
+
+/// The handlers installed for `task_name`, each with the name of the extension
+/// that installed it, in selection order (for reports about a hook).
+pub fn agent_hooks_of(agent: &Agent, task_name: &str) -> Vec<(String, HookHandlers)> {
     let mut handlers = Vec::new();
     for extension in &agent.extensions {
         for hook in &extension.hooks {
             if hook.task == task_name {
-                handlers.push(hook.handlers.clone());
+                handlers.push((extension.name.clone(), hook.handlers.clone()));
             }
         }
     }

@@ -377,6 +377,7 @@ impl TaskDefinition for ToolTask {
             task.record.abort_reason.as_deref(),
             Some(&checkpoint),
             &call.call.name,
+            is_unoffered(&input),
         );
         let tool = tool_for_limits(runtime, &input, &call.call.name, context).await;
         // External work may be live while no code of the tool runs: parked, or
@@ -505,12 +506,17 @@ fn is_unoffered(input: &ToolTaskInput) -> bool {
     )
 }
 
-/// The abort diagnostic: a restart-abandoned call says whether it may have run.
+/// The abort diagnostic: a restart-abandoned call says whether it may have
+/// run; an unoffered call could not run in any case, and its result says so.
 fn abort_text(
     reason: Option<&str>,
     checkpoint: Option<&ToolCheckpoint>,
     name: &str,
+    unoffered: bool,
 ) -> (&'static str, String) {
+    if unoffered {
+        return ("tool_unavailable", format!("Tool {name} is not available"));
+    }
     if reason != Some("restart") {
         return ("aborted", format!("Tool {name} was aborted"));
     }
@@ -608,6 +614,7 @@ async fn call_phase(
                 "tool_unavailable",
                 &format!("Tool {} is not available", call.call.name),
             ),
+            None,
             context,
         )
         .await?;
@@ -637,6 +644,7 @@ async fn call_phase(
                 &call,
                 Some(&tool),
                 invalid(&error),
+                None,
                 context,
             )
             .await?;
@@ -693,6 +701,7 @@ async fn call_phase(
             &call,
             Some(&tool),
             harness_error("blocked", &format!("Tool call blocked: {reason}")),
+            None,
             context,
         )
         .await?;
@@ -722,6 +731,7 @@ async fn call_phase(
                 &call,
                 Some(&tool),
                 invalid(&error),
+                None,
                 context,
             )
             .await?;
@@ -833,7 +843,7 @@ async fn reject(
     result: ToolExecutionResult,
     context: &Context,
 ) -> SessionResult<()> {
-    let settled = prepare_harness_result(runtime, input, call, tool, result, context).await?;
+    let settled = prepare_harness_result(runtime, input, call, tool, result, None, context).await?;
     settle(
         runtime,
         input,
@@ -1043,10 +1053,30 @@ async fn settle_from_slot(
     context: &Context,
 ) -> SessionResult<()> {
     let (code, message) = failure;
-    let mut result = from_slot(read_slot(runtime, context).await?.as_ref(), code, message);
-    if let Some(tool) = tool {
-        result =
-            prepare_harness_result(runtime, input, call, tool.as_ref(), result, context).await?;
+    let (mut result, truncation) =
+        from_slot(read_slot(runtime, context).await?.as_ref(), code, message);
+    match tool {
+        Some(tool) => {
+            result = prepare_harness_result(
+                runtime,
+                input,
+                call,
+                tool.as_ref(),
+                result,
+                truncation,
+                context,
+            )
+            .await?;
+        }
+        // Without the hooks the retained output stands, so its truncation does.
+        None => {
+            if let Some(truncation) = truncation {
+                result
+                    .diagnostics
+                    .get_or_insert_with(Vec::new)
+                    .push(truncation);
+            }
+        }
     }
     settle(
         runtime,
@@ -1403,6 +1433,7 @@ async fn start_attempt(
         sequence,
         resumes,
         made_nested: AtomicBool::new(false),
+        cleaning: AtomicBool::new(false),
     });
     Attempt {
         api,
@@ -1565,13 +1596,18 @@ async fn cancel(
     checkpoint: Option<JsonValue>,
     context: &Context,
 ) -> SessionResult<()> {
+    if !tool.execute.has_cancel() {
+        return Ok(());
+    }
     let resumed = Resumed {
         wake: None,
         checkpoint,
     };
     let attempt = start_attempt(runtime, input, call, tool, &resumed, context).await;
-    // No nested call or task starts in a cleanup.
-    attempt.admissions.end();
+    // No nested call or task starts in a cleanup (`ToolApi::cleaning` refuses
+    // them); the api still reports, as upstream replaces only `executeTool`
+    // and `createTask`.
+    attempt.api.cleaning.store(true, Ordering::SeqCst);
     let outcome = match runtime.env(context).await {
         Ok(env) => {
             if let Ok(mut slot) = attempt.env.lock() {
@@ -2467,21 +2503,28 @@ fn fallback_result(
 
 /// An error result from the slot's durable partial output, details, and
 /// diagnostics.
-fn from_slot(slot: Option<&SlotSnapshot>, code: &str, message: &str) -> ToolExecutionResult {
+/// The result of a call the Harness decided, from its slot's retained output,
+/// and the truncation of that output (upstream `fromSlot`), kept apart so the
+/// hooks' decision can drop it.
+fn from_slot(
+    slot: Option<&SlotSnapshot>,
+    code: &str,
+    message: &str,
+) -> (ToolExecutionResult, Truncation) {
     let mut diagnostics = slot
         .and_then(|slot| slot.diagnostics.clone())
         .unwrap_or_default();
     let dropped_bytes = slot.and_then(|slot| slot.dropped_bytes).unwrap_or(0);
-    if dropped_bytes > 0 {
-        diagnostics.push(truncated(
+    let truncation = (dropped_bytes > 0).then(|| {
+        truncated(
             &crate::harness::output::BoundedOutput {
                 text: String::new(),
                 dropped_bytes,
                 dropped_lines: slot.and_then(|slot| slot.dropped_lines).unwrap_or(0),
             },
             None,
-        ));
-    }
+        )
+    });
     diagnostics.push(tool_diagnostic(code, message));
     let output = slot
         .and_then(|slot| slot.output.clone())
@@ -2493,13 +2536,14 @@ fn from_slot(slot: Option<&SlotSnapshot>, code: &str, message: &str) -> ToolExec
             })]
         })
         .unwrap_or_default();
-    ToolExecutionResult {
+    let result = ToolExecutionResult {
         output: Some(output),
         is_error: Some(true),
         details: slot.and_then(|slot| slot.details.clone()),
         diagnostics: Some(diagnostics),
         ..Default::default()
-    }
+    };
+    (result, truncation)
 }
 
 /// Error text a nested call's summary keeps.
@@ -2680,15 +2724,21 @@ fn bound_content(
 }
 
 /// Append a failed tool result entry for a tool the model was not offered.
+/// What a slot's retained output lost before (upstream `truncation`): added
+/// to the diagnostics only while `afterTool` kept that output.
+type Truncation = Option<ToolDiagnostic>;
+
 async fn prepare_harness_result(
     runtime: &dyn TaskRuntime,
     input: &ToolTaskInput,
     call: &ToolHookCall,
     tool: Option<&ToolRegistration>,
     result: ToolExecutionResult,
+    truncation: Truncation,
     context: &Context,
 ) -> SessionResult<ToolExecutionResult> {
     let limits = resolve_output_limits(tool.and_then(|tool| tool.output_limits));
+    let kept_output = bound_content(result.output.clone().unwrap_or_default(), limits).0;
     let reported = Arc::new(Mutex::new(Reported {
         output: crate::harness::output::OutputBuffer::new(crate::harness::output::OutputLimits {
             max_bytes: limits.max_bytes,
@@ -2700,8 +2750,27 @@ async fn prepare_harness_result(
         details: None,
     }));
     let mut result = final_result(runtime, input, call, tool, result, &reported, context).await?;
-    result.structured_output = None;
-    result.control = None;
+    // The retained output's truncation applies only while afterTool kept that
+    // output (upstream `afterHarnessResult`).
+    if let Some(truncation) = truncation
+        && result.output.as_deref() == Some(kept_output.as_slice())
+    {
+        result
+            .diagnostics
+            .get_or_insert_with(Vec::new)
+            .push(truncation);
+    }
+    // A hook's `structuredOutput` is dropped; a nested call's success without a
+    // schema gets its bounded output; `control` applies when the task
+    // completes.
+    result.structured_output = if input.is_nested()
+        && result.is_error != Some(true)
+        && tool.is_none_or(|tool| tool.structured_output_schema.is_none())
+    {
+        Some(output_value(result.output.as_deref().unwrap_or_default()))
+    } else {
+        None
+    };
     Ok(result)
 }
 
@@ -2916,6 +2985,9 @@ struct ToolApi {
     resumes: bool,
     /// `MADE_NESTED_CALLS` is committed once per attempt.
     made_nested: AtomicBool,
+    /// Set for a `cancel` cleanup: `execute_tool`/`start_tool`/`create_task`
+    /// refuse, as upstream replaces them with `refused`.
+    cleaning: AtomicBool,
 }
 
 impl ToolApi {
@@ -2925,6 +2997,17 @@ impl ToolApi {
         } else {
             Ok(())
         }
+    }
+
+    /// A cleanup starts no nested call or task.
+    fn refuse_if_cleaning(&self) -> Result<(), SessionError> {
+        if self.cleaning.load(Ordering::SeqCst) {
+            return Err(SessionError::message(format!(
+                "Tool call {} cannot start nested calls or tasks in cancel",
+                self.call_id
+            )));
+        }
+        Ok(())
     }
 
     /// The next position, for a nested call made without a key; after a wake
@@ -3124,6 +3207,7 @@ impl ToolExecutionApi for ToolApi {
         context: &Context,
     ) -> Result<TaskId, SessionError> {
         self.assert_live().map_err(SessionError::message)?;
+        self.refuse_if_cleaning()?;
         if let Some(key) = &key {
             check_key(key).map_err(SessionError::message)?;
         } else if self.resumed.wake.is_some() {
@@ -3245,6 +3329,7 @@ impl ToolExecutionApi for ToolApi {
         options: crate::harness::types::NestedCallOptions,
     ) -> Result<NestedToolCall, SessionError> {
         self.assert_live().map_err(SessionError::message)?;
+        self.refuse_if_cleaning()?;
         let key = match &options.key {
             Some(key) => {
                 check_key(key).map_err(SessionError::message)?;
@@ -3336,7 +3421,8 @@ mod tests {
                     wake: None,
                     checkpoint: None,
                 }),
-                "bash"
+                "bash",
+                false
             ),
             (
                 "interrupted",
@@ -3344,7 +3430,7 @@ mod tests {
             )
         );
         assert_eq!(
-            abort_text(Some("restart"), Some(&ToolCheckpoint::Call), "bash"),
+            abort_text(Some("restart"), Some(&ToolCheckpoint::Call), "bash", false),
             (
                 "abandoned",
                 "Tool bash was not started: its caller ended with a restart".to_string()
@@ -3358,7 +3444,8 @@ mod tests {
                     replay: "unsafe".to_string(),
                     checkpoint: None,
                 }),
-                "bash"
+                "bash",
+                false
             ),
             (
                 "abandoned",
@@ -3374,9 +3461,25 @@ mod tests {
                     wake: None,
                     checkpoint: None,
                 }),
-                "bash"
+                "bash",
+                false
             ),
             ("aborted", "Tool bash was aborted".to_string())
+        );
+        // An unoffered call could not run in any case, and its result says so.
+        assert_eq!(
+            abort_text(
+                Some("restart"),
+                Some(&ToolCheckpoint::Execute {
+                    arguments: JsonObject::new(),
+                    replay: "unsafe".to_string(),
+                    wake: None,
+                    checkpoint: None,
+                }),
+                "bash",
+                true
+            ),
+            ("tool_unavailable", "Tool bash is not available".to_string())
         );
     }
 

@@ -215,6 +215,10 @@ struct AfterRunHook {
 
 #[async_trait]
 impl GenerationHooks for AfterRunHook {
+    fn has_after_run(&self) -> bool {
+        true
+    }
+
     async fn after_run(
         &self,
         run: RunSummary,
@@ -1018,6 +1022,10 @@ struct ReplayHook {
 
 #[async_trait]
 impl GenerationHooks for ReplayHook {
+    fn has_after_run(&self) -> bool {
+        true
+    }
+
     async fn after_run(
         &self,
         run: RunSummary,

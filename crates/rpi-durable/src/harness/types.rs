@@ -1086,6 +1086,14 @@ pub trait ToolExecute: Send + Sync + std::any::Any {
     ) -> Result<(), ToolExecuteError> {
         Ok(())
     }
+
+    /// Whether this tool implements [`ToolExecute::cancel`] (upstream
+    /// `tool.cancel !== undefined`): the Harness runs nothing for a cleanup a
+    /// tool does not have. An implementor that overrides `cancel` must
+    /// override this too.
+    fn has_cancel(&self) -> bool {
+        false
+    }
 }
 
 /// Exponential/linear bounds retained for a tool's running output.
@@ -2615,6 +2623,14 @@ pub trait GenerationHooks: Send + Sync {
         None
     }
 
+    /// Whether this hook implements [`GenerationHooks::after_run`]
+    /// (upstream `typeof handlers.afterRun === "function"`): a run that
+    /// answers waits for its tasks only when some hook does. An implementor
+    /// that overrides `after_run` must override this too.
+    fn has_after_run(&self) -> bool {
+        false
+    }
+
     /// Create children after the answer is durable and before the run settles.
     async fn after_run(
         &self,
@@ -2673,6 +2689,10 @@ pub trait ToolHooks: Send + Sync {
     /// Before intent; `arguments` replace the call's arguments, and the first
     /// `block` or `sleep` stops the chain. A `sleep` parks the call before it
     /// runs (upstream gates, spec suspendable §5).
+    ///
+    /// A hook that returns `Err` is reported and decides nothing, so the call
+    /// proceeds, where upstream's "a throw blocks" refuses it: a Rust hook
+    /// that wants the call blocked returns a `block` [PARITY-shape].
     async fn before_tool(
         &self,
         call: &ToolHookCall,

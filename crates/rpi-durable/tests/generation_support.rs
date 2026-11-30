@@ -911,6 +911,10 @@ impl rpi_durable::harness::ToolExecute for ClosureTool {
             None => Ok(()),
         }
     }
+
+    fn has_cancel(&self) -> bool {
+        self.cancel.is_some()
+    }
 }
 
 /// Build a tool named `name` with the given body, replay policy and cancel.

@@ -628,6 +628,10 @@ impl GenerationHooks for AfterRunRecorder {
         None
     }
 
+    fn has_after_run(&self) -> bool {
+        true
+    }
+
     async fn after_run(
         &self,
         _run: rpi_durable::harness::RunSummary,
@@ -816,12 +820,42 @@ async fn on_yield_tasks_settle_the_inputs_done_with_the_answer_when_the_run_is_a
     let conversation = root_ready(&opened.harness).await;
     let submission = submit_input(&conversation, "go").await;
     wait_yielding(&opened.harness, conversation.id()).await;
+    let generation = opened
+        .harness
+        .inspect(&context())
+        .await
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|task| {
+            task.record.kind == "pi.generation" && task.record.conversation_id == conversation.id()
+        })
+        .map(|task| task.record.id)
+        .expect("the yielding generation is live");
     conversation
         .abort(&context(), generation_support::abort_options())
         .await
         .unwrap();
     let settled = submission.wait(&context()).await.unwrap();
     assert_eq!(settled.status(), "done");
+    // The generation ends `aborted`, without the final boundary of a completed
+    // answer (upstream's abort handler for `yield`).
+    let record = opened
+        .harness
+        .get_task(generation, &context())
+        .await
+        .unwrap()
+        .expect("the generation record is kept");
+    assert!(
+        matches!(
+            record.state,
+            rpi_durable::types::TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "{:?}",
+        record.state
+    );
     let live = generation_support::live_state(&opened.harness, &conversation.id()).await;
     assert!(live.run.is_none());
     assert!(live.run_failure.is_none());

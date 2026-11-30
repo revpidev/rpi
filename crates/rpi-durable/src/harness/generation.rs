@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::context::Context;
 use crate::chord::json::JsonValue;
 use crate::entries::{ASSISTANT_ENTRY, RESET_ENTRY, USER_ENTRY};
-use crate::harness::agent::{add_tools, agent_hooks};
+use crate::harness::agent::{add_tools, agent_hooks, agent_hooks_of};
 use crate::harness::compaction::{
     create_compaction, estimate_context, reasoning_level, request_stream_options, select_cut,
 };
@@ -288,14 +288,10 @@ impl TaskDefinition for GenerationTask {
         context: &Context,
     ) -> SessionResult<()> {
         let checkpoint = parse_checkpoint(task.checkpoint())?;
-        if let GenerationCheckpoint::Finish { run } = &checkpoint {
-            return end_answered_run(runtime, run.answer, context).await;
-        }
-        if let GenerationCheckpoint::Drain { answer, .. }
-        | GenerationCheckpoint::Yield { answer, .. } = &checkpoint
-        {
-            return end_answered_run(runtime, *answer, context).await;
-        }
+        // In `finish` and `drain` the run answered already: it ends without a
+        // failure, its inputs stay `done`; in `yield` it answered too, and its
+        // inputs settle `done` with that answer (below). No final boundary runs:
+        // queued items stay for the next input to place (upstream `abort`).
         if let GenerationCheckpoint::Poll {
             model: reference,
             handle,
@@ -1570,7 +1566,7 @@ async fn answer(
     let mut continuation: Option<crate::harness::types::UserInput> = None;
     let mut decided = false;
     let mut prepared: Vec<PreparedTask> = Vec::new();
-    for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
+    for (extension, handlers) in agent_hooks_of(&agent, GENERATION_TASK_NAME) {
         if decided {
             continue;
         }
@@ -1591,7 +1587,9 @@ async fn answer(
             match decision {
                 YieldDecision::Continue(input) => continuation = Some(input),
                 YieldDecision::Tasks(tasks) => {
-                    prepare_hook_tasks(runtime, tasks, &mut prepared, context).await?;
+                    let rejected =
+                        prepare_hook_tasks(runtime, tasks, &mut prepared, context).await?;
+                    report_hook_task_rejections(runtime, &extension, rejected);
                 }
             }
         }
@@ -1681,7 +1679,10 @@ async fn asks_after_run(runtime: &dyn TaskRuntime, context: &Context) -> bool {
     };
     agent_hooks(&agent, GENERATION_TASK_NAME)
         .iter()
-        .any(|handlers| matches!(handlers, HookHandlers::Generation(_)))
+        .any(|handlers| match handlers {
+            HookHandlers::Generation(hooks) => hooks.has_after_run(),
+            _ => false,
+        })
 }
 
 /// Settle an answer that stands, or take its continuation: shared by
@@ -1973,15 +1974,16 @@ async fn prepare_hook_tasks(
     requests: Vec<HookTask>,
     prepared: &mut Vec<PreparedTask>,
     _context: &Context,
-) -> SessionResult<()> {
+) -> SessionResult<Vec<String>> {
+    let mut rejected = Vec::new();
     for requested in requests {
         let name = requested.task.name();
         if name.starts_with("pi.") {
-            let _ = runtime.report(format!("A hook cannot start the built-in task {name}"));
+            rejected.push(format!("A hook cannot start the built-in task {name}"));
             continue;
         }
         let Some(definition) = runtime.registry().task(name) else {
-            let _ = runtime.report(format!("Task {name} is not installed"));
+            rejected.push(format!("Task {name} is not installed"));
             continue;
         };
         let checkpoint = definition.initial();
@@ -1990,12 +1992,36 @@ async fn prepare_hook_tasks(
             .and_then(JsonValue::as_str)
             .is_none()
         {
-            let _ = runtime.report(format!("Task {name} has no initial phase"));
+            rejected.push(format!("Task {name} has no initial phase"));
             continue;
         }
         prepared.push((definition, requested.input, checkpoint));
     }
-    Ok(())
+    Ok(rejected)
+}
+
+/// Report the task requests one extension's hook got wrong, against that
+/// extension (upstream throws from inside `hooks.each`, which reports the
+/// hook's extension and aggregates).
+fn report_hook_task_rejections(runtime: &dyn TaskRuntime, extension: &str, rejected: Vec<String>) {
+    if rejected.is_empty() {
+        return;
+    }
+    let message = if rejected.len() == 1 {
+        rejected[0].clone()
+    } else {
+        format!("{} hook task requests were rejected", rejected.len())
+    };
+    runtime.report_info(
+        crate::harness::types::ReportInfo::new(crate::harness::types::ReportKind::ExtensionError)
+            .with_extension(extension)
+            .with_task(crate::harness::types::ReportTask::new(
+                runtime.task_id(),
+                GENERATION_TASK_NAME,
+                runtime.conversation_id(),
+            )),
+    );
+    let _ = runtime.report(message);
 }
 
 /// Create the tasks hooks asked for, prepared by `prepare_hook_tasks()`, as
@@ -2037,10 +2063,13 @@ async fn finish(
     };
     let agent = runtime.agent(context).await?;
     let mut prepared: Vec<PreparedTask> = Vec::new();
-    for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
+    for (extension, handlers) in agent_hooks_of(&agent, GENERATION_TASK_NAME) {
         let HookHandlers::Generation(hooks) = handlers else {
             continue;
         };
+        if !hooks.has_after_run() {
+            continue;
+        }
         let api = crate::harness::types::RuntimeHookApi { runtime };
         let requested = match crate::harness::types::contain_hook(
             hooks.after_run(run.clone(), &api, context),
@@ -2053,7 +2082,8 @@ async fn finish(
             Some(Some(requested)) => requested,
             _ => continue,
         };
-        prepare_hook_tasks(runtime, requested.tasks, &mut prepared, context).await?;
+        let rejected = prepare_hook_tasks(runtime, requested.tasks, &mut prepared, context).await?;
+        report_hook_task_rejections(runtime, &extension, rejected);
     }
     if prepared.is_empty() {
         return end_answered_run(runtime, run.answer, context).await;
@@ -2323,7 +2353,7 @@ async fn finish_tool_round(
     let (_, results) = round_slots(runtime, context).await?;
     let agent = runtime.agent(context).await?;
     let mut prepared: Vec<PreparedTask> = Vec::new();
-    for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
+    for (extension, handlers) in agent_hooks_of(&agent, GENERATION_TASK_NAME) {
         if let HookHandlers::Generation(hooks) = handlers {
             let api = crate::harness::types::RuntimeHookApi { runtime };
             let asked = match crate::harness::types::contain_hook(
@@ -2337,7 +2367,8 @@ async fn finish_tool_round(
                 Some(Some(asked)) => asked,
                 _ => continue,
             };
-            prepare_hook_tasks(runtime, asked.tasks, &mut prepared, context).await?;
+            let rejected = prepare_hook_tasks(runtime, asked.tasks, &mut prepared, context).await?;
+            report_hook_task_rejections(runtime, &extension, rejected);
         }
     }
     if prepared.is_empty() {

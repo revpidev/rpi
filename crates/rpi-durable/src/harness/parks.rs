@@ -82,6 +82,10 @@ impl ToolExecute for CompositeExecute {
         Err("a composite runs through execute()".into())
     }
 
+    fn has_cancel(&self) -> bool {
+        self.inner.has_cancel()
+    }
+
     async fn cancel(
         &self,
         args: JsonObject,
@@ -131,6 +135,10 @@ impl ToolExecute for BaseRecordingExecute {
         _context: &Context,
     ) -> Result<ToolExecutionResult, ToolExecuteError> {
         Err("a wrapped base runs through execute()".into())
+    }
+
+    fn has_cancel(&self) -> bool {
+        self.inner.has_cancel()
     }
 
     async fn cancel(
