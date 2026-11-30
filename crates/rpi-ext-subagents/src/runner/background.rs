@@ -341,7 +341,119 @@ pub fn status_snapshot(handle: &AsyncRunHandle) -> Value {
         .clone()
 }
 
-fn update_status(handle: &AsyncRunHandle, mutate: impl FnOnce(&mut Value)) {
+/// [`status_snapshot`] plus the nested children a background child of this
+/// run launched on its own (R110-S11, #3316/#3333): status documents under
+/// the shared runs dir whose `rootRunId` is this run. Projections are read
+/// from disk because the nested runs live in the child's own process
+/// registry; bounded to [`MAX_NESTED_CHILDREN`], oldest first.
+pub fn status_snapshot_with_nested(handle: &AsyncRunHandle) -> Value {
+    let mut status = status_snapshot(handle);
+    let nested = nested_children_for(&handle.run_id);
+    if !nested.is_empty() {
+        status["nestedChildren"] = Value::Array(nested);
+    }
+    status
+}
+
+/// Most nested children reported under one root run.
+pub const MAX_NESTED_CHILDREN: usize = 32;
+
+/// The nested runs of a root run, as `[{runId, agent, state, parentRunId,
+/// label?, mode, sessionId}]` (upstream `NestedRunSummary` subset rpi can
+/// fill from a status document).
+pub fn nested_children_for(root_run_id: &str) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(async_runs_dir()) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(run_id) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if run_id == root_run_id {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(dir.join("status.json")) else {
+            continue;
+        };
+        let Ok(status) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if status.get("rootRunId").and_then(Value::as_str) != Some(root_run_id) {
+            continue;
+        }
+        let agent = status["steps"]
+            .as_array()
+            .and_then(|steps| steps.first())
+            .and_then(|step| step.get("agent"))
+            .and_then(Value::as_str)
+            .unwrap_or("subagent");
+        let label = status["steps"]
+            .as_array()
+            .and_then(|steps| steps.first())
+            .and_then(|step| step.get("label"))
+            .and_then(Value::as_str);
+        let mut child = json!({
+            "runId": run_id,
+            "agent": agent,
+            "state": status.get("state").and_then(Value::as_str).unwrap_or("unknown"),
+            "parentRunId": status.get("parentRunId").and_then(Value::as_str).unwrap_or(root_run_id),
+            "mode": status.get("mode").and_then(Value::as_str).unwrap_or("single"),
+            "sessionId": status.get("sessionId"),
+        });
+        if let Some(label) = label {
+            child["label"] = json!(label);
+        }
+        let created = status
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        found.push((created, child));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+        .into_iter()
+        .take(MAX_NESTED_CHILDREN)
+        .map(|(_, child)| child)
+        .collect()
+}
+
+/// R110-S22: whether any nested child of `root_run_id` (status documents
+/// carrying `rootRunId`) is still queued, running or paused.
+fn nested_children_active(root_run_id: &str) -> bool {
+    nested_children_for(root_run_id).iter().any(|child| {
+        matches!(
+            child["state"].as_str(),
+            Some(STATE_QUEUED) | Some(STATE_RUNNING) | Some(STATE_PAUSED)
+        )
+    })
+}
+
+/// V110-04 R110-S11: lineage of a run launched by a background child — the
+/// root run and the direct parent run come from the nested-route
+/// environment the launching run set (`RPI_SUBAGENT_PARENT_ROOT_RUN_ID`,
+/// `RPI_SUBAGENT_PARENT_RUN_ID`, `RPI_SUBAGENT_PARENT_PATH`; pi-args.ts
+/// :672-736), so the root's status/fleet/completion can file the run under
+/// the right root instead of a wrong run id (#3316). `None` for a top-level
+/// run (the env is cleared/absent outside an authorized child).
+pub fn nested_lineage_from_env() -> Option<Value> {
+    let root = std::env::var(crate::launch::args::SUBAGENT_PARENT_ROOT_RUN_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())?;
+    let parent = std::env::var(crate::launch::args::SUBAGENT_PARENT_RUN_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| root.clone());
+    let path = std::env::var(crate::launch::args::SUBAGENT_PARENT_PATH_ENV)
+        .ok()
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok())
+        .unwrap_or(Value::Null);
+    Some(json!({ "rootRunId": root, "parentRunId": parent, "path": path }))
+}
+
+fn update_status(handle: &Arc<AsyncRunHandle>, mutate: impl FnOnce(&mut Value)) {
     let mut status = handle.status.write().unwrap_or_else(|e| e.into_inner());
     let state_before = status.get("state").cloned();
     mutate(&mut status);
@@ -409,14 +521,84 @@ fn write_failure_payload(run_id: &str, path: &Path, error: &std::io::Error) -> V
 /// event line has been appended (consumers see the state first); non-terminal
 /// writes emit `run.status_write_failed` immediately, deduped by the
 /// degraded latch until a write succeeds again.
-fn persist_status(handle: &AsyncRunHandle, status: &Value, terminal_doc: bool) {
+/// One status write; tests inject a writer that fails with a lock-class
+/// error while the real path is [`crate::artifacts::write_metadata`].
+type StatusWriter<'a> = &'a (dyn Fn(&Path, &Value) -> std::io::Result<()> + Sync);
+
+fn persist_status(handle: &Arc<AsyncRunHandle>, status: &Value, terminal_doc: bool) {
+    persist_status_with(handle, status, terminal_doc, &|path, status| {
+        crate::artifacts::write_metadata(path, status)
+    });
+}
+
+// Test-only observer invoked right before a status document is written
+// (KI-03 ordering assertions run against the on-disk events file).
+#[cfg(test)]
+type StatusWriteObserver = Box<dyn FnMut(&Value)>;
+
+#[cfg(test)]
+thread_local! {
+    static STATUS_WRITE_OBSERVER: std::cell::RefCell<Option<StatusWriteObserver>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_status_write_observer<T>(
+    observer: impl FnMut(&Value) + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    STATUS_WRITE_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(observer));
+    });
+    let result = f();
+    STATUS_WRITE_OBSERVER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    result
+}
+
+fn persist_status_with(
+    handle: &Arc<AsyncRunHandle>,
+    status: &Value,
+    terminal_doc: bool,
+    write: StatusWriter<'_>,
+) {
     use std::sync::atomic::Ordering;
     let path = handle.run_dir.join("status.json");
-    match crate::artifacts::write_metadata(&path, status) {
+    #[cfg(test)]
+    STATUS_WRITE_OBSERVER.with(|slot| {
+        if let Some(observer) = slot.borrow_mut().as_mut() {
+            observer(status);
+        }
+    });
+    match write(&path, status) {
         Ok(()) => {
             handle.status_write_degraded.store(false, Ordering::Relaxed);
         }
         Err(error) => {
+            // R110-S23 (#3325, `shouldDeferRunWrite`/`reportStatusWriteFailure`
+            // subagent-executor.ts:5978-6022 @ f8248a7d): a status.json held
+            // by another process's lock (Windows EPERM/share violation, or a
+            // permission error) is recorded as
+            // `subagent.workflow.status_write_failed` and retried in the
+            // background for up to a minute without blocking — the run's
+            // result is still delivered and the file catches up once the
+            // lock clears. The host never crashes on it.
+            if is_status_lock_error(&error) {
+                let message = format!(
+                    "Failed to persist async workflow state {}: {error}",
+                    path.display()
+                );
+                if !handle.status_write_degraded.swap(true, Ordering::Relaxed) {
+                    append_event(
+                        handle.run_dir.as_path(),
+                        "subagent.workflow.status_write_failed",
+                        json!({ "runId": handle.run_id, "path": path.to_string_lossy(), "error": message }),
+                    );
+                }
+                schedule_status_lock_catch_up(handle.clone());
+                return;
+            }
             let payload = write_failure_payload(&handle.run_id, &path, &error);
             if terminal_doc {
                 *handle
@@ -428,6 +610,70 @@ fn persist_status(handle: &AsyncRunHandle, status: &Value, terminal_doc: bool) {
             }
         }
     }
+}
+
+/// `WORKFLOW_STATUS_LOCK_RETRY_WINDOW_MS` (subagent-executor.ts:3940 @
+/// f8248a7d) and the resilient writer's 1 s retry tick.
+pub const STATUS_LOCK_RETRY_WINDOW_MS: u64 = 60_000;
+pub const STATUS_LOCK_RETRY_DELAY_MS: u64 = 1_000;
+
+/// Whether a failed `status.json` write is a lock/permission error another
+/// process may release: `EACCES`/`EPERM` on unix; the Windows share
+/// violation (32) and access denied (5) codes elsewhere.
+pub fn is_status_lock_error(error: &std::io::Error) -> bool {
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(code) => code == libc::EACCES || code == libc::EPERM,
+        #[cfg(not(unix))]
+        Some(code) => code == 32 || code == 5,
+        None => false,
+    }
+}
+
+/// The retry loop itself, separated from the spawn so tests can drive it
+/// synchronously: every [`STATUS_LOCK_RETRY_DELAY_MS`] write the newest
+/// snapshot; stop on the first success or when the window closes (then the
+/// exhausted-write diagnostic is recorded like any other failure).
+pub async fn status_lock_catch_up_loop(handle: Arc<AsyncRunHandle>) {
+    status_lock_catch_up_loop_with(handle, &|path, status| {
+        crate::artifacts::write_metadata(path, status)
+    })
+    .await
+}
+
+async fn status_lock_catch_up_loop_with(handle: Arc<AsyncRunHandle>, write: StatusWriter<'_>) {
+    use std::sync::atomic::Ordering;
+    let path = handle.run_dir.join("status.json");
+    let mut waited = 0u64;
+    loop {
+        tokio::time::sleep(Duration::from_millis(STATUS_LOCK_RETRY_DELAY_MS)).await;
+        let newest = status_snapshot(&handle);
+        match write(&path, &newest) {
+            Ok(()) => {
+                handle.status_write_degraded.store(false, Ordering::SeqCst);
+                return;
+            }
+            Err(error) => {
+                let still_locked = is_status_lock_error(&error);
+                if still_locked {
+                    waited += STATUS_LOCK_RETRY_DELAY_MS;
+                    if waited < STATUS_LOCK_RETRY_WINDOW_MS {
+                        continue;
+                    }
+                }
+                append_event(
+                    handle.run_dir.as_path(),
+                    "run.status_write_failed",
+                    write_failure_payload(&handle.run_id, &path, &error),
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn schedule_status_lock_catch_up(handle: Arc<AsyncRunHandle>) {
+    crate::spawn_on_plugin_runtime(status_lock_catch_up_loop(handle));
 }
 
 /// Flush a terminal status-write failure after the terminal event line
@@ -965,6 +1211,15 @@ pub fn start_run(run_id: &str, session_id: Option<&str>, body: &AsyncBody) -> Ar
         "ownerBootId": process_boot_id(std::process::id() as u64),
         "steps": [],
     })));
+    // R110-S11: a nested launch records its lineage so the root run can
+    // aggregate it.
+    let lineage = nested_lineage_from_env();
+    if let Some(lineage) = &lineage {
+        let mut status = status.write().unwrap_or_else(|e| e.into_inner());
+        status["rootRunId"] = lineage["rootRunId"].clone();
+        status["parentRunId"] = lineage["parentRunId"].clone();
+        status["nestedRoute"] = lineage.clone();
+    }
     let handle = Arc::new(AsyncRunHandle {
         run_id: run_id.to_string(),
         status: status.clone(),
@@ -1790,6 +2045,10 @@ pub(crate) fn emit_async_started(
     if let Some(key) = workflow_key {
         data["workflowKey"] = json!(key);
     }
+    // R110-S11: a nested launch carries its route (upstream `nestedRoute`).
+    if let Some(lineage) = nested_lineage_from_env() {
+        data["nestedRoute"] = lineage;
+    }
     let _ = crate::host_call_static(
         calls,
         "events.emit",
@@ -2147,6 +2406,12 @@ impl AsyncNotify {
         });
         if let Some(handoff_path) = handoff_path {
             result["handoffPath"] = json!(handoff_path.to_string_lossy());
+        }
+        // R110-S11 (#3316): the completion result lists the nested runs a
+        // background child of this run launched, filed under the right root.
+        let nested = nested_children_for(run_id);
+        if !nested.is_empty() {
+            result["nestedChildren"] = Value::Array(nested);
         }
         // R7.1.7.3 (#1981): the result file is persisted BEFORE
         // sendMessage — save first, report success after. An exhausted
@@ -2534,6 +2799,25 @@ async fn finish_with_handoff(
     } else {
         output
     };
+    // KI-03 (V110-04): the terminal event line is appended BEFORE the
+    // terminal status document lands, so a consumer that observes the
+    // terminal `status.json` (or the in-memory transition the wait loop
+    // polls) always finds `run.finished` already in `events.jsonl`; the
+    // previous order let `subagent_wait` return in the window between the
+    // two and an immediate events read miss the line.
+    //
+    // Upstream has no `subagent.run.finished` for a paused run — the
+    // lifecycle line is the single `subagent.run.paused` that
+    // `interrupt_run_for_session` appends at the interrupt moment; rpi keeps
+    // the same single `run.paused` (the terminal status write, result file
+    // and completion notice below still happen because the runner task ends).
+    if !interrupted {
+        append_event(
+            handle.run_dir.as_path(),
+            "run.finished",
+            json!({ "runId": handle.run_id, "state": state }),
+        );
+    }
     update_status(handle, |status| {
         status["state"] = json!(state);
         status["processTerminal"] = json!({
@@ -2576,18 +2860,6 @@ async fn finish_with_handoff(
     });
     crate::recovery::finish_record(&handle.run_id, state);
     crate::p1::supervisor::clear_progress_for_run(&handle.run_id);
-    // Upstream has no `subagent.run.finished` for a paused run — the
-    // lifecycle line is the single `subagent.run.paused` that
-    // `interrupt_run_for_session` appends at the interrupt moment; rpi keeps
-    // the same single `run.paused` (the terminal status write, result file
-    // and completion notice below still happen because the runner task ends).
-    if !interrupted {
-        append_event(
-            handle.run_dir.as_path(),
-            "run.finished",
-            json!({ "runId": handle.run_id, "state": state }),
-        );
-    }
     // Terminal status-write failures surface after the terminal event line
     // (TE17 R7.1.7.1: state first, diagnostic second).
     flush_pending_status_write_failure(handle);
@@ -2624,6 +2896,13 @@ async fn finish_failed(handle: &Arc<AsyncRunHandle>, error: &str, notify: &Async
     // A stop/drain request already routed to `finish` above; this path is
     // only a genuine failure (upstream `stopRunner` outranks child failures).
     let state = STATE_FAILED;
+    // KI-03 (V110-04): the terminal event line precedes the terminal status
+    // document (see `finish_with_handoff`).
+    append_event(
+        handle.run_dir.as_path(),
+        "run.failed",
+        json!({ "runId": handle.run_id, "error": error }),
+    );
     update_status(handle, |status| {
         status["state"] = json!(state);
         status["processTerminal"] = json!({
@@ -2641,11 +2920,6 @@ async fn finish_failed(handle: &Arc<AsyncRunHandle>, error: &str, notify: &Async
         settle_unfinished_steps(status, "failed", error);
         clear_steps_terminal(status);
     });
-    append_event(
-        handle.run_dir.as_path(),
-        "run.failed",
-        json!({ "runId": handle.run_id, "error": error }),
-    );
     flush_pending_status_write_failure(handle);
     crate::recovery::finish_record(&handle.run_id, state);
     crate::p1::supervisor::close_requests_for_run_with_kind(&handle.run_id, "closed");
@@ -2985,9 +3259,11 @@ pub fn list_runs() -> Vec<Value> {
 /// another session's runs). `None` keeps the single-window default.
 pub fn list_runs_for_session(current_session: Option<&str>) -> Vec<Value> {
     let runs = ASYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    // R110-S11: nested children a run's background child launched ride each
+    // owned run's document (`nestedChildren`).
     runs.values()
         .filter(|handle| run_owned_by(handle, current_session))
-        .map(|h| status_snapshot(h))
+        .map(|h| status_snapshot_with_nested(h))
         .collect()
 }
 
@@ -3445,6 +3721,14 @@ pub fn cleanup_expired_runs() {
         if age <= max_age {
             continue;
         }
+        // R110-S22 (#3326, `workflowKeepsChildren` async-retention.ts
+        // :245-283 @ f8248a7d): a finished run past the window is reclaimed
+        // together with its nested children — but kept while any of them is
+        // still running, queued or resumable (paused). The children are
+        // judged by the same sweep on their own state and age.
+        if nested_children_active(&run_id) {
+            continue;
+        }
         if let Err(error) = std::fs::remove_dir_all(&run_dir) {
             tracing::warn!(run_id = %run_id, error = %error, "failed to remove expired async run");
             continue;
@@ -3617,7 +3901,10 @@ pub async fn wait_for_runs_with_session_asks(
                 let runs = ASYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner());
                 let snapshots: Vec<Value> = initial_ids
                     .iter()
-                    .filter_map(|id| runs.get(id.as_str()).map(|h| status_snapshot(h)))
+                    .filter_map(|id| {
+                        runs.get(id.as_str())
+                            .map(|h| status_snapshot_with_nested(h))
+                    })
                     .collect();
                 drop(runs);
                 return Ok(json!({
@@ -4702,6 +4989,179 @@ pub(crate) mod tests {
         let error = std::io::Error::from_raw_os_error(libc::EACCES);
         let payload = write_failure_payload("run-1", Path::new("/x/status.json"), &error);
         assert_eq!(payload["attempts"], json!(1));
+    }
+
+    /// V110-04 R110-S23 (#3325; upstream workflow-result-publication.test.ts
+    /// "records a status write failure and keeps delivering the result"): a
+    /// locked/forbidden `status.json` is recorded once as
+    /// `subagent.workflow.status_write_failed`, the host never crashes, and
+    /// the file catches up once the lock clears (retry ≤ 1 min, non-blocking);
+    /// a lock that never clears ends with the exhausted-write diagnostic.
+    #[tokio::test]
+    async fn locked_status_write_is_recorded_and_catches_up() {
+        // Classification: permission/lock errors defer; capacity errors keep
+        // the synchronous ladder (EACCES/EPERM unix; 32/5 Windows).
+        #[cfg(unix)]
+        {
+            assert!(is_status_lock_error(&std::io::Error::from_raw_os_error(
+                libc::EACCES
+            )));
+            assert!(is_status_lock_error(&std::io::Error::from_raw_os_error(
+                libc::EPERM
+            )));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(is_status_lock_error(&std::io::Error::from_raw_os_error(32)));
+            assert!(is_status_lock_error(&std::io::Error::from_raw_os_error(5)));
+        }
+        assert!(!is_status_lock_error(&std::io::Error::other("boom")));
+        let (handle, dir) = te17_handle("lock-catchup");
+        let status_path = dir.join("status.json");
+        // Another process holds the file: every write answers EACCES while
+        // `locked` is set (the Windows share-violation stand-in).
+        let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let write = {
+            let locked = locked.clone();
+            let attempts = attempts.clone();
+            move |path: &Path, status: &Value| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if locked.load(std::sync::atomic::Ordering::SeqCst) {
+                    #[cfg(unix)]
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                    #[cfg(not(unix))]
+                    return Err(std::io::Error::from_raw_os_error(32));
+                }
+                crate::artifacts::write_metadata(path, status)
+            }
+        };
+        let terminal = json!({ "runId": "te17-lock-catchup", "state": STATE_COMPLETE });
+        // The in-memory document already moved to its terminal state
+        // (`update_status` mutates first, persists second).
+        *handle.status.write().unwrap_or_else(|e| e.into_inner()) = terminal.clone();
+        persist_status_with(&handle, &terminal, true, &write);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let failures: Vec<&str> = events
+            .lines()
+            .filter(|line| line.contains("subagent.workflow.status_write_failed"))
+            .collect();
+        assert_eq!(failures.len(), 1, "{events}");
+        let diagnostic: Value = serde_json::from_str(failures[0]).unwrap();
+        assert_eq!(diagnostic["runId"], json!("te17-lock-catchup"));
+        assert!(
+            diagnostic["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to persist async workflow state "),
+            "{diagnostic}"
+        );
+        // The terminal failure is not parked as an exhausted write: the
+        // catch-up owns the file, and the result is delivered regardless.
+        assert!(
+            handle
+                .pending_status_write_failure
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        // A second failure while degraded is reported only once.
+        persist_status_with(&handle, &terminal, true, &write);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert_eq!(
+            events
+                .lines()
+                .filter(|line| line.contains("subagent.workflow.status_write_failed"))
+                .count(),
+            1
+        );
+        // The file catches up on the loop's first tick after the lock clears.
+        let catch_up = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                status_lock_catch_up_loop_with(handle, &write).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), catch_up)
+            .await
+            .expect("catch-up finishes")
+            .unwrap();
+        let landed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(landed["state"], json!(STATE_COMPLETE));
+        assert!(
+            !handle
+                .status_write_degraded
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-03 (V110-04): the terminal event line lands before the terminal
+    /// status document — a consumer that sees `complete`/`failed` in
+    /// `status.json` (or the in-memory transition `subagent_wait` polls)
+    /// always finds `run.finished`/`run.failed` in `events.jsonl`; the
+    /// e2e read that used to race (`e2e_fixed_script.rs`) is covered by the
+    /// same invariant.
+    #[test]
+    fn terminal_event_precedes_the_terminal_status_write() {
+        for (state, event) in [
+            (STATE_COMPLETE, "run.finished"),
+            (STATE_FAILED, "run.failed"),
+        ] {
+            let (handle, dir) = te17_handle(&format!("ki03-{event}"));
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observer = {
+                let seen = seen.clone();
+                let dir = dir.clone();
+                move |status: &Value| {
+                    if !is_terminal_state(status["state"].as_str().unwrap_or("")) {
+                        return;
+                    }
+                    let events =
+                        std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+                    assert!(
+                        events.contains(event),
+                        "{event} must precede the terminal status write; events: {events:?}"
+                    );
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+            let notify = AsyncNotify {
+                calls: None,
+                session_id: None,
+            };
+            with_status_write_observer(observer, || {
+                // `finish*` are async; a current-thread runtime keeps the
+                // terminal write on the thread the observer is installed on.
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    if state == STATE_FAILED {
+                        finish_failed(&handle, "boom", &notify).await;
+                    } else {
+                        finish(&handle, STATE_COMPLETE, "done", &notify).await;
+                    }
+                });
+            });
+            assert!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                "the terminal write was observed"
+            );
+            let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            assert!(events.contains(event), "{events}");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&handle.run_id));
+            let _ = std::fs::remove_dir_all(
+                async_results_dir().join(format!("{}.json", handle.run_id)),
+            );
+            unregister_run(&handle.run_id);
+        }
     }
 
     #[test]
@@ -6763,6 +7223,125 @@ mod recovery_integration_tests {
         let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
     }
 
+    /// V110-04 R110-S11 (#3316/#3333; upstream async-job-tracker.test.ts
+    /// "refreshes nested async children…"): a run launched by a background
+    /// child records its lineage from the nested-route env (`rootRunId`,
+    /// `parentRunId`, `nestedRoute`), and the root's status/fleet/completion
+    /// projections file it under the right root — never under another run —
+    /// ignoring unrelated or malformed documents.
+    #[test]
+    fn nested_runs_are_filed_under_their_root_run() {
+        // Shares the global registry (and the env) with the wait/fleet
+        // tests: serialize like the other registry tests.
+        let _guard = crate::runner::background::tests::REGISTRY_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root_id = format!("nested-root-{}", std::process::id());
+        let child_id = format!("nested-child-{}", std::process::id());
+        let other_id = format!("nested-other-{}", std::process::id());
+        let body = AsyncBody::Single {
+            spec: Box::new(crate::p1::launch_child::ChildSpec {
+                agent_name: "scout".into(),
+                task: "t".into(),
+                ..Default::default()
+            }),
+        };
+        let root = start_run(&root_id, Some("session-a"), &body);
+        // No lineage env → a top-level run records nothing.
+        let snapshot = status_snapshot(&root);
+        assert!(snapshot.get("rootRunId").is_none(), "{snapshot}");
+        assert!(nested_children_for(&root_id).is_empty());
+        // A nested launch inside an authorized child: the env names the root.
+        rpi_test_env::set_var(
+            crate::launch::args::SUBAGENT_PARENT_ROOT_RUN_ID_ENV,
+            &root_id,
+        );
+        rpi_test_env::set_var(crate::launch::args::SUBAGENT_PARENT_RUN_ID_ENV, &root_id);
+        rpi_test_env::set_var(
+            crate::launch::args::SUBAGENT_PARENT_PATH_ENV,
+            r#"[{"runId":"root","stepIndex":0,"agent":"scout"}]"#,
+        );
+        let child = start_run(&child_id, Some("child-session"), &body);
+        let child_status = status_snapshot(&child);
+        assert_eq!(child_status["rootRunId"], json!(root_id));
+        assert_eq!(child_status["parentRunId"], json!(root_id));
+        assert_eq!(
+            child_status["nestedRoute"]["path"][0]["agent"],
+            json!("scout")
+        );
+        // Unrelated nested run under another root and a malformed document.
+        let other_dir = async_runs_dir().join(&other_id);
+        let _ = std::fs::create_dir_all(&other_dir);
+        std::fs::write(
+            other_dir.join("status.json"),
+            serde_json::to_vec(&json!({
+                "runId": other_id, "state": "running", "rootRunId": "someone-else",
+                "steps": [{ "agent": "worker" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let malformed = async_runs_dir().join(format!("nested-bad-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&malformed);
+        std::fs::write(malformed.join("status.json"), b"{not json").unwrap();
+        // The root projection lists only its own nested child, with the
+        // label/agent/state routing fields.
+        let snapshot = status_snapshot_with_nested(&root);
+        let nested = snapshot["nestedChildren"]
+            .as_array()
+            .expect("nested children");
+        assert_eq!(nested.len(), 1, "{nested:?}");
+        assert_eq!(nested[0]["runId"], json!(child_id));
+        assert_eq!(nested[0]["agent"], json!("scout"));
+        assert_eq!(nested[0]["state"], json!("running"));
+        assert_eq!(nested[0]["parentRunId"], json!(root_id));
+        assert_eq!(nested[0]["sessionId"], json!("child-session"));
+        // `status` lists them under the owning session's runs.
+        let listed = list_runs_for_session(Some("session-a"));
+        let root_entry = listed
+            .iter()
+            .find(|run| run["runId"] == json!(root_id))
+            .expect("root listed");
+        assert_eq!(root_entry["nestedChildren"][0]["runId"], json!(child_id));
+        // Completion result carries them too.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            finish(
+                &root,
+                STATE_COMPLETE,
+                "done",
+                &AsyncNotify {
+                    calls: None,
+                    session_id: None,
+                },
+            )
+            .await;
+        });
+        let result: Value = serde_json::from_str(
+            &std::fs::read_to_string(async_results_dir().join(format!("{root_id}.json"))).unwrap(),
+        )
+        .unwrap_or(Value::Null);
+        if result.get("runId").is_some() {
+            assert_eq!(result["nestedChildren"][0]["runId"], json!(child_id));
+        }
+        for id in [child_id.as_str(), other_id.as_str()] {
+            let _ = std::fs::remove_dir_all(async_runs_dir().join(id));
+            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(id));
+            unregister_run(id);
+        }
+        let _ = std::fs::remove_dir_all(&malformed);
+        let _ = std::fs::remove_dir_all(&root.run_dir);
+        let _ = std::fs::remove_dir_all(async_results_dir().join(format!("{root_id}.json")));
+        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&root_id));
+        unregister_run(&root_id);
+        rpi_test_env::remove_var(crate::launch::args::SUBAGENT_PARENT_ROOT_RUN_ID_ENV);
+        rpi_test_env::remove_var(crate::launch::args::SUBAGENT_PARENT_RUN_ID_ENV);
+        rpi_test_env::remove_var(crate::launch::args::SUBAGENT_PARENT_PATH_ENV);
+    }
+
     #[tokio::test]
     async fn start_run_writes_the_trusted_record() {
         let run_id = format!("recovery-start-{}", std::process::id());
@@ -6830,6 +7409,93 @@ mod retention_tests {
         let path = run_dir.join("status.json");
         std::fs::write(&path, serde_json::to_string(&status).unwrap()).unwrap();
         backdate(&path, age_days);
+    }
+
+    /// V110-04 R110-S22 (#3326; upstream async-retention.test.ts "reclaims
+    /// a finished workflow with its children and keeps workflows that are
+    /// live, recent, or revived"): a finished composite run past the window
+    /// is reclaimed with its nested children; it is kept while a nested
+    /// child is still running or resumable, and while it is recent.
+    #[test]
+    fn retention_reclaims_finished_runs_with_their_children_and_keeps_live_ones() {
+        let pid = std::process::id();
+        let write_run =
+            |run_id: &str, mode: &str, state: &str, root: Option<&str>, age_days: u64| {
+                let run_dir = async_runs_dir().join(run_id);
+                std::fs::create_dir_all(&run_dir).unwrap();
+                let mut status = json!({
+                    "runId": run_id,
+                    "mode": mode,
+                    "state": state,
+                    "steps": [{ "agent": "worker", "status": state }],
+                });
+                if let Some(root) = root {
+                    status["rootRunId"] = json!(root);
+                    status["parentRunId"] = json!(root);
+                }
+                let path = run_dir.join("status.json");
+                std::fs::write(&path, serde_json::to_string(&status).unwrap()).unwrap();
+                backdate(&path, age_days);
+            };
+        // A finished parallel run (rpi's structured workflow) 31 days old with
+        // a finished nested child: both reclaimed with the launch folder.
+        let done = format!("retention-wf-done-{pid}");
+        let done_child = format!("retention-wf-done-child-{pid}");
+        write_run(&done, "parallel", "complete", None, 31);
+        write_run(&done_child, "single", "complete", Some(&done), 31);
+        std::fs::create_dir_all(crate::recovery::launch_dir(&done)).unwrap();
+        // Same shape but a nested child still running: kept.
+        let live = format!("retention-wf-live-{pid}");
+        let live_child = format!("retention-wf-live-child-{pid}");
+        write_run(&live, "parallel", "complete", None, 31);
+        write_run(&live_child, "single", STATE_RUNNING, Some(&live), 31);
+        // Same shape, nested child paused (resumable): kept.
+        let paused = format!("retention-wf-paused-{pid}");
+        let paused_child = format!("retention-wf-paused-child-{pid}");
+        write_run(&paused, "parallel", "complete", None, 31);
+        write_run(&paused_child, "single", STATE_PAUSED, Some(&paused), 31);
+        // Recent finished run: kept.
+        let fresh = format!("retention-wf-fresh-{pid}");
+        let fresh_child = format!("retention-wf-fresh-child-{pid}");
+        write_run(&fresh, "parallel", "complete", None, 10);
+        write_run(&fresh_child, "single", "complete", Some(&fresh), 10);
+
+        cleanup_expired_runs();
+
+        assert!(
+            !async_runs_dir().join(&done).exists(),
+            "finished run reclaimed"
+        );
+        assert!(
+            !async_runs_dir().join(&done_child).exists(),
+            "finished child reclaimed"
+        );
+        assert!(
+            !crate::recovery::launch_dir(&done).exists(),
+            "launch folder reclaimed"
+        );
+        assert!(
+            async_runs_dir().join(&live).exists(),
+            "kept while a child runs"
+        );
+        assert!(async_runs_dir().join(&live_child).exists());
+        assert!(
+            async_runs_dir().join(&paused).exists(),
+            "kept while a child is resumable"
+        );
+        assert!(async_runs_dir().join(&paused_child).exists());
+        assert!(async_runs_dir().join(&fresh).exists(), "recent run kept");
+        assert!(async_runs_dir().join(&fresh_child).exists());
+        for id in [
+            live.clone(),
+            live_child,
+            paused.clone(),
+            paused_child,
+            fresh,
+            fresh_child,
+        ] {
+            let _ = std::fs::remove_dir_all(async_runs_dir().join(id));
+        }
     }
 
     #[test]

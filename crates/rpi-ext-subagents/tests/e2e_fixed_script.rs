@@ -1418,11 +1418,16 @@ fn e2e_fixed_child_full_pipeline() {
             status_text.contains("\"complete\""),
             "status.json reached complete: {status_text}"
         );
-        // events.jsonl carries the lifecycle.
+        // events.jsonl carries the lifecycle. KI-03 (V110-04): `run.finished`
+        // is appended before the terminal status document lands, so this
+        // read right after the terminal status (the former race) finds it.
         let events_file = status_file.replace("status.json", "events.jsonl");
         let events = std::fs::read_to_string(&events_file).unwrap_or_default();
         assert!(events.contains("run.started"), "{events}");
-        assert!(events.contains("run.finished"));
+        assert!(
+            events.contains("run.finished"),
+            "run.finished must precede the terminal status write (KI-03): {events}"
+        );
     }
 
     // ---- Scenario 12b (rpi#29): tasks steps go live mid-batch ----

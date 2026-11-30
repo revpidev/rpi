@@ -109,6 +109,18 @@ fn current_state() -> Option<std::sync::Arc<PluginState>> {
     lock_state().clone()
 }
 
+/// Fire-and-forget on the installed plugin's runtime (V110-04 R110-S23: the
+/// non-blocking status.json catch-up). No-op without an installed state
+/// (pure unit tests drive the retry loop directly).
+pub(crate) fn spawn_on_plugin_runtime<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Some(state) = current_state() {
+        state.runtime.spawn(future);
+    }
+}
+
 /// Install a freshly built state, last-wins (M4). The replaced state — if
 /// any — moves to [`RETIRED_STATES`] to keep its runtime alive.
 fn adopt_state(state: PluginState) {

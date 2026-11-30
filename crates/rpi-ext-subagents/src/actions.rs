@@ -1010,6 +1010,23 @@ fn handle_management_action_inner(
                         .map(|error| format!(" error={error}"))
                         .unwrap_or_default()
                 ));
+                // V110-04 R110-S11 (#3316): the nested runs a background
+                // child launched are listed under their root run.
+                if let Some(nested) = run["nestedChildren"].as_array() {
+                    for child in nested {
+                        let agent = child["agent"].as_str().unwrap_or("?");
+                        let name = child["label"]
+                            .as_str()
+                            .filter(|label| !label.is_empty())
+                            .map(|label| format!("{label} ({agent})"))
+                            .unwrap_or_else(|| agent.to_string());
+                        lines.push(format!(
+                            "  └ nested {} {name} state={}",
+                            child["runId"].as_str().unwrap_or("?"),
+                            child["state"].as_str().unwrap_or("?")
+                        ));
+                    }
+                }
             }
             ToolOutcome::text(lines.join("\n"))
         }

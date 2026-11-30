@@ -112,7 +112,15 @@ pub struct FleetRow {
     /// saved copy was cut at the cap — expanded view only.
     pub command_lines: Option<Vec<String>>,
     pub command_truncated: bool,
+    /// V110-04 R110-S11 (#3316/#3333): nested runs a background child of
+    /// this run launched on its own (`{runId, agent, state, label?}`), filed
+    /// under the root run — expanded view only.
+    pub nested_children: Option<Vec<Value>>,
 }
+
+/// Nested-child rows one expanded run shows (upstream `nestedFleetRows(…, 3..4)`
+/// caps the indented rows; rpi keeps a few more under a 6-row tree).
+const MAX_NESTED_ROWS: usize = 4;
 
 /// Everything one push renders from.
 #[derive(Clone, Debug, Default)]
@@ -182,6 +190,21 @@ pub fn capture_fleet(
             .unwrap_or("unknown")
             .to_string();
         let mut row = fleet_row(&handle.run_id, &status, handle.started_ms, now_ms);
+        // R110-S11: nested children a background child launched ride the
+        // root row (`nestedChildren`, upstream `NestedRunSummary`).
+        let nested = crate::runner::background::nested_children_for(&handle.run_id);
+        if !nested.is_empty() {
+            row.agents += nested
+                .iter()
+                .filter(|child| {
+                    matches!(
+                        child["state"].as_str(),
+                        Some(STATE_RUNNING) | Some(STATE_QUEUED)
+                    )
+                })
+                .count();
+            row.nested_children = Some(nested);
+        }
         seen_ids.push(handle.run_id.clone());
         match state.as_str() {
             STATE_QUEUED | STATE_RUNNING => {
@@ -350,6 +373,7 @@ fn fleet_row(run_id: &str, status: &Value, started_ms: u64, now_ms: u64) -> Flee
         progress_age_ms,
         command_lines,
         command_truncated,
+        nested_children: None,
     }
 }
 
@@ -512,6 +536,31 @@ pub fn fleet_tree(snapshot: &FleetSnapshot, expanded: bool) -> Value {
             "type": "text",
             "props": { "text": text, "fg": fg, "truncate": true },
         }));
+        // R110-S11 (`nestedFleetRows`, fleet-status.ts:316 @ f8248a7d): the
+        // nested children follow the row, indented.
+        if let Some(nested) = &row.nested_children {
+            for child in nested.iter().take(MAX_NESTED_ROWS) {
+                let agent = child["agent"].as_str().unwrap_or("");
+                let name = child["label"]
+                    .as_str()
+                    .filter(|label| !label.is_empty())
+                    .map(|label| format!("{label} ({agent})"))
+                    .unwrap_or_else(|| agent.to_string());
+                children.push(json!({
+                    "type": "text",
+                    "props": {
+                        "text": format!(
+                            "  └ {} · {} · {}",
+                            name,
+                            child["state"].as_str().unwrap_or("unknown"),
+                            child["runId"].as_str().unwrap_or("")
+                        ),
+                        "fg": "dim",
+                        "truncate": true,
+                    },
+                }));
+            }
+        }
         // R110-S13 (`renderExpandedTool`, fleet-transcript.ts:46-56 @
         // f8248a7d): the bash call's whole command, every line under the
         // row (`$ ` on the first), while it runs and after it finishes; an
@@ -737,6 +786,7 @@ mod tests {
             progress_age_ms: None,
             command_lines: None,
             command_truncated: false,
+            nested_children: None,
         }
     }
 
@@ -815,6 +865,44 @@ mod tests {
             0,
         );
         assert_eq!(row.agent_label, "echo");
+    }
+
+    /// V110-04 R110-S11 (#3316): the expanded view lists a run's nested
+    /// children as indented rows (`└ label (agent) · state · runId`), and
+    /// the root row counts the live nested children as agents.
+    #[test]
+    fn expanded_tree_lists_nested_children_under_the_root_row() {
+        let mut root = row("root-1", "echo", STATE_RUNNING, 1_000);
+        root.agents = 2;
+        root.nested_children = Some(vec![
+            json!({"runId": "nested-1", "agent": "echo", "state": "running",
+                   "parentRunId": "root-1", "label": "Map the tests", "mode": "single"}),
+            json!({"runId": "nested-2", "agent": "worker", "state": "complete",
+                   "parentRunId": "root-1", "mode": "single"}),
+        ]);
+        let tree = fleet_tree(
+            &FleetSnapshot {
+                active: vec![root],
+                lingering: vec![],
+                limit: None,
+                earlier_done: 0,
+            },
+            true,
+        );
+        let texts: Vec<&str> = tree["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["props"]["text"].as_str().unwrap())
+            .collect();
+        assert!(
+            texts.contains(&"  └ Map the tests (echo) · running · nested-1"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"  └ worker · complete · nested-2"),
+            "{texts:?}"
+        );
     }
 
     /// V110-04 R110-S13 (#3308; upstream fleet-transcript.test.ts "shows a
