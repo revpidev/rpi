@@ -1,4 +1,4 @@
-# ask-user-question parity report (target track: rpiv-mono v2150 @ ce6d353041 — TE28/TE29/TE30/TE31 G3/G12, dual-track TE51)
+# ask-user-question parity report (regression track: rpiv-mono v2150 @ ce6d353041 — TE28/TE29/TE30/TE31 G3/G12, dual-track V110-04)
 
 upstream submodule: external/rpiv-mono (packages/rpiv-ask-user-question)
 submodule HEAD: ce6d3530410812ca504ec294995581a52170f9e1 (track pin ce6d3530410812ca504ec294995581a52170f9e1)
@@ -19,7 +19,7 @@ typebox: 1.3.6
 - view/components/preview/preview-layout-decider.ts: 0c04ccdf5cd9be94138e4e7c9d10895844f32e378a7dfd7bb296ab2738fb7918
 - view/components/preview/preview-box-renderer.ts: 20b900ead8a0e71f005aadb18c00103b2dff87391ec8c8011ebd3c47540a8c33
 - external/pi/packages/tui/src/keys.ts (pi-tui stub): 8db2ec979e8aae55d21c8a3efba7334b1e5723ebc6f3fe552c5aa96da59f2298
-- external/pi/packages/tui/src/utils.ts (pi-tui stub, TE31): 767502b2baec02dfd33cdc35c5bfc0b7229ad033ffeaae8e707670b7b7ea8b19
+- external/pi/packages/tui/src/utils.ts (pi-tui stub, TE31): 5bfae93ac89462f0ff78fab975845563276f686c1b5659b40f53df2c006e7466
 
 ## schema
 
@@ -258,48 +258,17 @@ typebox: 1.3.6
 - box-hidden-two-digit: MATCH
 - strip-fences-osc: MATCH
 
-## golden-frames
+## locales (against the v2160 target pin)
 
-- baseline: self-baseline (fresh Rust frames vs the committed `golden-frames/*.jsonl`; no upstream renderer exists)
-- collapse_reopen-100.jsonl: MATCH (4 frames)
-- collapse_reopen-120.jsonl: MATCH (4 frames)
-- collapse_reopen-80.jsonl: MATCH (4 frames)
-- four_questions-100.jsonl: MATCH (6 frames)
-- four_questions-120.jsonl: MATCH (6 frames)
-- four_questions-80.jsonl: MATCH (6 frames)
-- height_stability-100.jsonl: MATCH (5 frames)
-- height_stability-120.jsonl: MATCH (5 frames)
-- height_stability-80.jsonl: MATCH (5 frames)
-- input_draft-100.jsonl: MATCH (9 frames)
-- input_draft-120.jsonl: MATCH (9 frames)
-- input_draft-80.jsonl: MATCH (9 frames)
-- multi_select-100.jsonl: MATCH (8 frames)
-- multi_select-120.jsonl: MATCH (8 frames)
-- multi_select-80.jsonl: MATCH (8 frames)
-- notes_editor-100.jsonl: MATCH (7 frames)
-- notes_editor-120.jsonl: MATCH (7 frames)
-- notes_editor-80.jsonl: MATCH (7 frames)
-- preview_pane-100.jsonl: MATCH (4 frames)
-- preview_pane-120.jsonl: MATCH (4 frames)
-- preview_pane-80.jsonl: MATCH (4 frames)
-- single_select-100.jsonl: MATCH (5 frames)
-- single_select-120.jsonl: MATCH (5 frames)
-- single_select-80.jsonl: MATCH (5 frames)
-- submit_page-100.jsonl: MATCH (6 frames)
-- submit_page-120.jsonl: MATCH (6 frames)
-- submit_page-80.jsonl: MATCH (6 frames)
-
-## locales (against the v2150 target pin)
-
-- de.json: MATCH (51989994feb2)
-- en.json: MATCH (b4b1a7e811bc)
-- es.json: MATCH (f36793c280b6)
-- fr.json: MATCH (dce2433b557c)
-- pt-BR.json: MATCH (d3eef30df4bd)
-- pt.json: MATCH (f305cc52fa60)
-- ru.json: MATCH (7167e0576061)
-- uk.json: MATCH (3c30045ccb56)
-- zh.json: MATCH (7f30c61eac12)
+- de.json: MATCH (a7770d828c50)
+- en.json: MATCH (dfcea414008b)
+- es.json: MATCH (63b186ca5462)
+- fr.json: MATCH (d04503dff621)
+- pt-BR.json: MATCH (66cccd792f05)
+- pt.json: MATCH (97bf4fcbf451)
+- ru.json: MATCH (ce7be711b651)
+- uk.json: MATCH (f316bb8d18ea)
+- zh.json: MATCH (490e6eacc106)
 
 
 ## Attribution summary

@@ -1,0 +1,4 @@
+{
+  "//": "Target-track attribution manifest for the v0.1.10 rebase window (V110-04, ADR-0051): expected-source pin = rpiv-mono v2.16.0 @ a410e921. Seeded EMPTY; the driven pure-function legs (schema/normalize/validate/envelope/row-intent/rpc/state/keys/preview) are unchanged between v2.15.0 and v2.16.0, so every case is expected to MATCH. TE54-TE60 (transcript width clamp, string questions, blocked kind, overlay lifecycle/mouse/schema) are Rust-side golden/unit-tested (no upstream renderer is driven by this harness).",
+  "cases": []
+}

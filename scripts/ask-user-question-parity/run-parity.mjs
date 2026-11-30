@@ -3,7 +3,7 @@
 //   node scripts/ask-user-question-parity/run-parity.mjs
 //
 // 1. Verifies the submodule HEAD is one of the two track pins (target
-//    ce6d3530 / regression afc21bc2) and materializes a read-only snapshot of
+//    a410e921 / regression ce6d3530) and materializes a read-only snapshot of
 //    the twelve upstream pure-function modules into the deps dir (external/
 //    is never written).
 // 2. Builds this crate's `ask_user_question_parity_runner` example. All
@@ -42,34 +42,35 @@ const TSX = resolve(DEPS, "node_modules/.bin/tsx");
 const RUST_RUNNER = resolve(REPO, "target/debug/examples/ask_user_question_parity_runner");
 const VENDORED_LOCALES = resolve(REPO, "crates/rpi-ext-ask-user-question/locales");
 
-// TE51 dual-track rotation (ADR-0038): `target` = the v0.1.8 target pin
-// rpiv-mono v2.15.0 @ ce6d3530; `regression` = the retired v0.1.7 pin
-// v2.13.8 @ afc21bc2 (the v0.1.6/v0.1.7 parity baseline). Both snapshots are
+// V110-04 dual-track rotation (ADR-0051): `target` = the v0.1.10 target pin
+// rpiv-mono v2.16.0 @ a410e921; `regression` = the retired v0.1.8/v0.1.9 pin
+// v2.15.0 @ ce6d3530 (the v0.1.9 parity baseline). Both snapshots are
 // extracted from the git object database (`git show`), so external/ is never
-// written and the submodule HEAD may sit on either pin while TE51 lands.
+// written and the submodule HEAD may sit on either pin while V110-04 lands
+// (the TE51 rotation moved v2.13.8 -> v2.15.0 under ADR-0038 the same way).
 const TRACK_FLAG = process.argv.find((arg) => arg.startsWith("--track="));
 const TRACK = TRACK_FLAG ? TRACK_FLAG.slice("--track=".length) : "target";
 if (!["regression", "target"].includes(TRACK)) {
 	console.error(`unknown track: ${TRACK}`);
 	process.exit(2);
 }
-const TARGET_PIN = "ce6d3530410812ca504ec294995581a52170f9e1";
-const REGRESSION_PIN = "afc21bc25f7d07cae9fb3103dc309240a16b9f49";
+const TARGET_PIN = "a410e921cdfb883cea421aad5ebc480a5a06b763";
+const REGRESSION_PIN = "ce6d3530410812ca504ec294995581a52170f9e1";
 const PIN = TRACK === "target" ? TARGET_PIN : REGRESSION_PIN;
-const TRACK_LABEL = TRACK === "target" ? "v2150" : "v2138";
+const TRACK_LABEL = TRACK === "target" ? "v2160" : "v2150";
 const SNAPSHOT = resolve(DEPS, `snapshot-${TRACK_LABEL}`);
 const GENERATED = resolve(
 	REPO,
 	TRACK === "target"
-		? "fixtures/generated/ask-user-question-parity-v2150"
-		: "fixtures/generated/ask-user-question-parity-v2138",
+		? "fixtures/generated/ask-user-question-parity-v2160"
+		: "fixtures/generated/ask-user-question-parity-v2150",
 );
-// Target-track attribution manifest (TE51 seed): every remaining difference
-// carries a section + R + owner task; the track lands green once FR-G/FR-H
-// are implemented and the manifest empties out.
+// Target-track attribution manifest (V110-04 seed): every remaining difference
+// carries a section + R + owner task; the track lands green once the manifest
+// empties out. The regression track reuses the closed TE51 target manifest.
 const MANIFEST_PATH = resolve(
 	HERE,
-	TRACK === "target" ? "expected-diffs-v2150.json" : "expected-diffs-v2138.json",
+	TRACK === "target" ? "expected-diffs-v2160.json" : "expected-diffs-v2150.json",
 );
 const GROUPS = ["schema", "normalize", "validate", "envelope", "row-intent", "rpc", "state", "keys", "preview"];
 const UPSTREAM_MODULES = [
@@ -406,7 +407,7 @@ function compareLocales(report) {
 		lines.push(`- ${file}: EXTRA vendored locale not in upstream`);
 		allMatch = false;
 	}
-	report.push(`## locales (against the v2150 target pin)\n\n${lines.join("\n")}\n`);
+	report.push(`## locales (against the v2160 target pin)\n\n${lines.join("\n")}\n`);
 	return allMatch;
 }
 
@@ -418,7 +419,7 @@ function main() {
 	mkdirSync(GENERATED, { recursive: true });
 
 	const report = [
-		`# ask-user-question parity report (${TRACK} track: rpiv-mono ${TRACK_LABEL} @ ${PIN.slice(0, 10)} — TE28/TE29/TE30/TE31 G3/G12, dual-track TE51)`,
+		`# ask-user-question parity report (${TRACK} track: rpiv-mono ${TRACK_LABEL} @ ${PIN.slice(0, 10)} — TE28/TE29/TE30/TE31 G3/G12, dual-track V110-04)`,
 		"",
 		`upstream submodule: external/rpiv-mono (${ASKQ_PKG})`,
 		`submodule HEAD: ${head} (track pin ${PIN})`,
@@ -430,7 +431,7 @@ function main() {
 		"",
 	];
 
-	// The gitlink may sit on either pin while TE51 lands: target snapshots are
+	// The gitlink may sit on either pin while V110-04 lands: target snapshots are
 	// extracted from the object DB, so only an unrelated commit is a real
 	// mismatch.
 	let ok = head === TARGET_PIN || head === REGRESSION_PIN;

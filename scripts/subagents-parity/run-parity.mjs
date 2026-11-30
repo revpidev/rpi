@@ -1,26 +1,27 @@
 // Orchestrator of the subagents parity harness (TE04 G3; dual-track TE13;
 // re-rotated by TE37 for v0.1.5 under ADR-0029, by TE45 for v0.1.6 under
-// ADR-0034, by TE48 for v0.1.7 under ADR-0036, and by TE51 for v0.1.8 under
-// ADR-0038).
+// ADR-0034, by TE48 for v0.1.7 under ADR-0036, by TE51 for v0.1.8 under
+// ADR-0038, by V19-03 for v0.1.9 under ADR-0048, and by V110-04 for v0.1.10
+// under ADR-0051).
 //
 //   node scripts/subagents-parity/run-parity.mjs [--track=regression|target]
 //   node scripts/subagents-parity/run-parity.mjs --record-args-golden
 //
-// v0.1.9 rotation (V19-03; the pin switches with V19-03 itself):
-//   - `target` (DEFAULT) = the v0.1.9 target pin snapshot, pi-subagents
-//     v0.88.1 @ 83cf25f8 (ADR-0048), extracted read-only by
-//     setup-target-source.sh into /tmp/rpi-subagents-parity-target-v0881.
-//     Writes fixtures/generated/subagents-parity-v0881/. Diffs are
-//     attributed through expected-target-diffs-v0881.json
+// v0.1.10 rotation (V110-04; the pin switches with V110-04 itself):
+//   - `target` (DEFAULT) = the v0.1.10 target pin snapshot, pi-subagents
+//     v0.90.0 @ f8248a7d (ADR-0051), extracted read-only by
+//     setup-target-source.sh into /tmp/rpi-subagents-parity-target-v0900.
+//     Writes fixtures/generated/subagents-parity-v0900/. Diffs are
+//     attributed through expected-target-diffs-v0900.json
 //     (`upstream-semantics` vs `rpi-deviation`, each with R + owner task).
-//   - `regression` = the retired v0.83.0 snapshot @ 3a63e0ad (the v0.1.8
+//   - `regression` = the retired v0.88.1 snapshot @ 83cf25f8 (the v0.1.9
 //     zero-regression baseline). Writes
-//     fixtures/generated/subagents-parity-v0830/; attributed through the
-//     historical expected-target-diffs-v0830.json.
+//     fixtures/generated/subagents-parity-v0881/; attributed through the
+//     V19-03 target manifest expected-target-diffs-v0881.json.
 //   - Both tracks share the same fixture set (fixtures.json +
 //     fixtures-target.json) and the frozen argv/env golden
 //     (args-golden-v048.json, [RPI-OWN] per ADR-0025 §4 — upstream deleted
-//     pi-args.ts in v0.65 and it stayed deleted at v0.83.0).
+//     pi-args.ts in v0.65 and it stayed deleted at v0.90.0).
 //   - Upstream v0.70 removed automatic model fallback entirely (#2270,
 //     f58dfcb5); TE39 followed the removal and re-anchored the fallback/
 //     model legs at model-resolution.ts. v0.74 added the `scoped` model
@@ -46,8 +47,8 @@ const TSX = "/tmp/rpi-subagents-parity-deps/node_modules/.bin/tsx";
 const GOLDEN_PATH = `${HERE}/args-golden-v048.json`;
 
 const TRACK_FLAG = process.argv.find((arg) => arg.startsWith("--track="));
-// V19-03 rotation (2026-11-21): the default track is `target` (v0.88.1 = the
-// ADR-0048 target pin); `--track=regression` drives the retired v0.83.0
+// V110-04 rotation (2026-11-30): the default track is `target` (v0.90.0 = the
+// ADR-0051 target pin); `--track=regression` drives the retired v0.88.1
 // snapshot.
 const TRACK = TRACK_FLAG ? TRACK_FLAG.slice("--track=".length) : "target";
 if (!["regression", "target"].includes(TRACK)) {
@@ -56,16 +57,16 @@ if (!["regression", "target"].includes(TRACK)) {
 }
 // Per-track attribution manifests (TE37 rotation): the unscoped manifest is
 // the historical (converged-to-empty) TE13-era list, retired from the run;
-// the v0881 manifest is the v0.1.9 target list (V19-03 seed) and v0830 is the
-// v0.1.8 list kept for the regression track.
-const TARGET_MANIFEST = `${HERE}/expected-target-diffs${TRACK === "target" ? "-v0881" : "-v0830"}.json`;
+// the v0900 manifest is the v0.1.10 target list (V110-04 seed) and v0881 is
+// the v0.1.9 list kept for the regression track.
+const TARGET_MANIFEST = `${HERE}/expected-target-diffs${TRACK === "target" ? "-v0900" : "-v0881"}.json`;
 const RECORD_ARGS_GOLDEN = process.argv.includes("--record-args-golden");
 
 const GENERATED = resolve(
 	REPO,
 	TRACK === "target"
-		? "fixtures/generated/subagents-parity-v0881"
-		: "fixtures/generated/subagents-parity-v0830",
+		? "fixtures/generated/subagents-parity-v0900"
+		: "fixtures/generated/subagents-parity-v0881",
 );
 // Both tracks run the full mode set (the v0.48-only archaeology face was
 // removed with the TE37 rotation; the args leg is golden-based on both
@@ -417,8 +418,8 @@ if (RECORD_ARGS_GOLDEN) {
 mkdirSync(GENERATED, { recursive: true });
 const report = [
 	TRACK === "target"
-		? "# subagents parity report (target track: pi-subagents v0.88.1 @ 83cf25f8 snapshot, ADR-0048)"
-		: "# subagents parity report (regression track: pi-subagents v0.83.0 @ 3a63e0ad snapshot, ADR-0048)",
+		? "# subagents parity report (target track: pi-subagents v0.90.0 @ f8248a7d snapshot, ADR-0051)"
+		: "# subagents parity report (regression track: pi-subagents v0.88.1 @ 83cf25f8 snapshot, ADR-0051)",
 	"",
 	"",
 ];

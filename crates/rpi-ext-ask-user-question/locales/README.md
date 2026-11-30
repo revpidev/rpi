@@ -2,10 +2,12 @@
 
 Byte-for-byte copies of upstream
 `juicesharp/rpiv-mono` → `packages/rpiv-ask-user-question/locales/*.json`
-@ `0fdf4f813980d380e826b84d1280a4960e5d088e` (v2.10.1+1; the 338b264..0fdf4f8 span is comment-level for the locales (zero diff)).
+@ `a410e921cdfb883cea421aad5ebc480a5a06b763` (v2.16.0, the V110-04 rebase
+pin under ADR-0051; re-vendored mechanically with `git show <pin>:<path>` —
+v2.16.0 adds the `status.blocked` key, R110-TE56, to all nine tables).
 
 - 9 locales: `de`, `en`, `es`, `fr`, `pt`, `pt-BR`, `ru`, `uk`, `zh`.
-- `en.json` is the complete key set (26 keys) and the fallback base; the
+- `en.json` is the complete key set (31 keys) and the fallback base; the
   other locales are partial overlays merged over English at load
   (`zh.json` additionally carries a `_meta.notes` translator note, which is
   not a UI string).

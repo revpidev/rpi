@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 
 const SNAPSHOT =
 	process.env.PARITY_SNAPSHOT ??
-	"/tmp/rpi-ask-user-question-parity-deps/snapshot-v2150";
+	"/tmp/rpi-ask-user-question-parity-deps/snapshot-v2160";
 
 const types = await import(`${SNAPSHOT}/tool/types.ts`);
 const normalize = await import(`${SNAPSHOT}/tool/normalize-params.ts`);

@@ -5,11 +5,12 @@ Drives the **pinned upstream pure-function modules** (`juicesharp/rpiv-mono` →
 `crates/rpi-ext-ask-user-question` and diffs the two legs case by case.
 **Non-zero exit = any unattributed difference.**
 
-Dual-track rotation (TE51, ADR-0038): `target` (default) = the v0.1.8 target
-pin **v2.15.0** @ `ce6d3530`; `regression` = the retired v0.1.7 pin
-**v2.13.8** @ `afc21bc2`. Both snapshots are read from the git object
-database (`git show <pin>:<path>`), so `external/rpiv-mono` stays read-only
-and its HEAD may sit on either pin while the rebase lands.
+Dual-track rotation (V110-04, ADR-0051; TE51 moved v2.13.8 -> v2.15.0 under
+ADR-0038 before it): `target` (default) = the v0.1.10 target pin **v2.16.0**
+@ `a410e921`; `regression` = the retired v0.1.8/v0.1.9 pin **v2.15.0** @
+`ce6d3530`. Both snapshots are read from the git object database (`git show
+<pin>:<path>`), so `external/rpiv-mono` stays read-only and its HEAD may sit
+on either pin while the rebase lands.
 
 ```bash
 # one-time: the orchestrator installs tsx + typebox into the deps dir
@@ -26,13 +27,13 @@ build makes the harness independent of workspace build order (mcp-parity
 precedent); a manual `cargo build -p rpi-ext-ask-user-question --example
 ask_user_question_parity_runner` step is therefore optional.
 
-Report: `fixtures/generated/ask-user-question-parity-v2150/parity-report.md`
-(target) / `fixtures/generated/ask-user-question-parity-v2138/parity-report.md`
+Report: `fixtures/generated/ask-user-question-parity-v2160/parity-report.md`
+(target) / `fixtures/generated/ask-user-question-parity-v2150/parity-report.md`
 (regression), plus the `upstream-<group>.jsonl` / `rust-<group>.jsonl` raw
 legs. The target track attributes pending differences through
-`expected-diffs-v2150.json` (`{key: "group/case", section, r, owner}`); the
-regression track attributes its eight `upstream-semantics` cases
-(`#281/#163/#301/#294/#287`) through `expected-diffs-v2138.json` (TE51 FR-G).
+`expected-diffs-v2160.json` (`{key: "group/case", section, r, owner}`); the
+regression track reuses the closed TE51 target manifest `expected-diffs-v2150.json`
+(the retired v2.13.8 archaeology manifest `expected-diffs-v2138.json` stays for the record).
 
 ## What runs
 
@@ -53,7 +54,7 @@ modules from the tracked pin into `$RPI_ASKQ_PARITY_DEPS/snapshot-<track>/`
 (fresh every run, `git show` only) and records each file's sha256 in the
 report. The deps dir carries `tsx` + the
 `typebox` version from the upstream `package-lock.json` (1.3.6). The submodule
-HEAD must be one of the two track pins (`ce6d353041…` target / `afc21bc25f…`
+HEAD must be one of the two track pins (`a410e921cd…` target / `ce6d353041…`
 regression); snapshots come from the git object database.
 
 Driven modules: `tool/{types,normalize-params,validate-questionnaire,response-envelope,format-answer}.ts`,

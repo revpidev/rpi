@@ -1,4 +1,4 @@
-# subagents parity report (target track: pi-subagents v0.88.1 @ 83cf25f8 snapshot, ADR-0048)
+# subagents parity report (regression track: pi-subagents v0.88.1 @ 83cf25f8 snapshot, ADR-0051)
 
 
 ## args
