@@ -1044,6 +1044,7 @@ fn open_editor(calls: &AsyncHostCalls, reset_defaults: bool) -> Value {
         max_frame_bytes: interactive_ui::DEFAULT_MAX_FRAME_BYTES,
         label: Some("rpi-statusline".to_owned()),
         answerable: None,
+        blocked: None,
     };
     let host = editor.host;
     match run_component(&host, editor, options) {
