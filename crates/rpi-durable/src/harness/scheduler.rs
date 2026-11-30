@@ -72,6 +72,59 @@ use crate::types::{
 /// Page size of scheduler scans (upstream `SCAN_PAGE_SIZE`).
 const SCAN_PAGE_SIZE: usize = 256;
 
+/// Ownership-walk steps the scheduler took so far (walks up and down, relist
+/// and nearest-live-above iterations): a test diagnostic bounding the cost of
+/// a change deep in an ownership chain (V110-02 FR-F, durable `628d8ab52`).
+#[doc(hidden)]
+pub static OWNERSHIP_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reset the [`OWNERSHIP_STEPS`] diagnostic and its per-site breakdown.
+#[doc(hidden)]
+pub fn reset_ownership_steps() {
+    OWNERSHIP_STEPS.store(0, Ordering::SeqCst);
+    for site in &OWNERSHIP_STEP_SITES {
+        site.store(0, Ordering::SeqCst);
+    }
+}
+
+/// The ownership-walk steps taken since the last [`reset_ownership_steps`].
+#[doc(hidden)]
+pub fn ownership_steps() -> u64 {
+    OWNERSHIP_STEPS.load(Ordering::SeqCst)
+}
+
+/// Ownership-walk steps per site (walk up, relist, nearest live above, known,
+/// walk down, quiet, load chain), for the scaling test's breakdown.
+static OWNERSHIP_STEP_SITES: [std::sync::atomic::AtomicU64; 8] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[doc(hidden)]
+pub fn ownership_step_sites() -> [u64; 8] {
+    [
+        OWNERSHIP_STEP_SITES[0].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[1].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[2].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[3].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[4].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[5].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[6].load(Ordering::Relaxed),
+        OWNERSHIP_STEP_SITES[7].load(Ordering::Relaxed),
+    ]
+}
+
+fn count_site(site: usize) {
+    OWNERSHIP_STEPS.fetch_add(1, Ordering::Relaxed);
+    OWNERSHIP_STEP_SITES[site].fetch_add(1, Ordering::Relaxed);
+}
+
 /// What `blocked_reason()` reads of a task: the task graph keeps only this of
 /// each record (upstream `BlockedSubject`).
 #[derive(Debug, Clone)]
@@ -349,7 +402,7 @@ struct TaskNode {
 }
 
 /// Where a walk up the ownership tree continues (upstream `Up`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Up {
     Task(TaskId),
     Conversation(ConversationId),
@@ -358,14 +411,24 @@ enum Up {
 /// One step of a walk up (upstream `Step`).
 enum Step {
     Task(TaskId, TaskNode),
-    Conversation(ConversationId),
+    Conversation,
     Unknown,
 }
 
-/// Where ordinary ownership traversal starts (upstream `Scope`).
-enum Scope {
+/// A node of the ownership tree: a task or a conversation (upstream `Node`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Task(TaskId),
     Conversation(ConversationId),
-    Roots,
+}
+
+/// One node a walk down reaches: the task, its ownership fields, and its
+/// live record when it is live.
+#[derive(Clone)]
+struct Reached {
+    id: TaskId,
+    node: TaskNode,
+    live: Option<TaskRecord>,
 }
 
 /// Candidate records a commit staged (upstream `Overlay`).
@@ -536,8 +599,17 @@ struct SchedulerInner {
     gate_wakes: Mutex<BTreeSet<TaskId>>,
     waiters: Mutex<BTreeMap<TaskId, BTreeSet<TaskId>>>,
     unloaded: Mutex<BTreeSet<TaskId>>,
-    owned_by: Mutex<BTreeMap<TaskId, BTreeSet<TaskId>>>,
-    record_owners: Mutex<BTreeMap<TaskId, BTreeSet<TaskId>>>,
+    /// The tree downward around live work: each node's child nodes that are
+    /// live tasks or have nodes listed below them (upstream `#below`).
+    below: Mutex<BTreeMap<Node, BTreeSet<Node>>>,
+    /// Ownerless conversations with work below them (upstream `#roots`).
+    roots: Mutex<BTreeSet<ConversationId>>,
+    /// Ended tasks and conversations found unneeded, dropped by `sweep()` at
+    /// the end of the commit's publication (upstream `#dropQueue`).
+    drop_queue: Mutex<BTreeSet<Node>>,
+    /// Live tasks with cancellation intent, the sources of abort cascades
+    /// (spec §5.4) (upstream `#intent`).
+    intent: Mutex<BTreeSet<TaskId>>,
     full_idle_checks: AtomicU64,
     candidate_visits: AtomicU64,
     invocations: Mutex<BTreeMap<TaskId, Arc<Invocation>>>,
@@ -557,8 +629,6 @@ struct SchedulerInner {
     next_blocked_listener: std::sync::atomic::AtomicU64,
     /// Owner task of each loaded conversation, `None` when ownerless.
     edges: Mutex<BTreeMap<ConversationId, Option<TaskId>>>,
-    /// Tasks that own a loaded conversation.
-    conversation_owners: Mutex<BTreeSet<TaskId>>,
     /// Ownership fields of terminal tasks that walks pass through.
     settled: Mutex<BTreeMap<TaskId, TaskNode>>,
     /// `failFast` waiters the next reconcile checks for a failed task in `on`.
@@ -611,8 +681,10 @@ impl SchedulerInner {
             closed: CancellationToken::new(),
             waiters: Mutex::new(BTreeMap::new()),
             unloaded: Mutex::new(BTreeSet::new()),
-            owned_by: Mutex::new(BTreeMap::new()),
-            record_owners: Mutex::new(BTreeMap::new()),
+            below: Mutex::new(BTreeMap::new()),
+            roots: Mutex::new(BTreeSet::new()),
+            drop_queue: Mutex::new(BTreeSet::new()),
+            intent: Mutex::new(BTreeSet::new()),
             full_idle_checks: AtomicU64::new(0),
             candidate_visits: AtomicU64::new(0),
             invocations: Mutex::new(BTreeMap::new()),
@@ -626,7 +698,6 @@ impl SchedulerInner {
             blocked_listeners: Mutex::new(BTreeMap::new()),
             next_blocked_listener: std::sync::atomic::AtomicU64::new(1),
             edges: Mutex::new(BTreeMap::new()),
-            conversation_owners: Mutex::new(BTreeSet::new()),
             settled: Mutex::new(BTreeMap::new()),
             fail_fast_checks: Mutex::new(BTreeSet::new()),
             cascade_pending: AtomicBool::new(false),
@@ -1389,7 +1460,7 @@ impl SchedulerInner {
         }
         if invocation.is_none() && !matches!(current.state, TaskState::Completing { .. }) {
             self.load_scopes(false).await?;
-            if self.owned_children(id, None).is_empty() {
+            if !self.has_owned_live(id, None, None) {
                 let snapshot = self.registry.snapshot();
                 if let Resolution::Blocked { reason, .. } = self.resolve(&current, &snapshot) {
                     self.terminate(
@@ -1502,27 +1573,27 @@ impl SchedulerInner {
                     Box::pin(async move {
                         this.session.wait_for_all_writers().await?;
                         let queued = this.load_scopes(true).await?;
-                        let scope = Scope::Conversation(conversation_id);
                         let mut reached: Vec<TaskId> = Vec::new();
-                        let records: Vec<TaskRecord> = this
-                            .live
-                            .lock()
-                            .map(|live| live.values().cloned().collect())
-                            .unwrap_or_default();
-                        for record in records {
-                            if record.background && !background {
+                        for reached_task in this.walk_down(
+                            Node::Conversation(conversation_id),
+                            None,
+                            background,
+                            None,
+                        ) {
+                            let Some(live) = &reached_task.live else {
+                                continue;
+                            };
+                            if reached_task.node.background && !background {
                                 continue;
                             }
-                            if this.in_scope(parent_of(&record), &scope, background) != Some(true) {
-                                continue;
-                            }
-                            reached.push(record.id);
-                            if !record.abort_requested || record.abort_reason.is_some() {
-                                tx.set_task(with_abort_mark(&record, None))?;
+                            reached.push(live.id);
+                            if !live.abort_requested || live.abort_reason.is_some() {
+                                tx.set_task(with_abort_mark(live, None))?;
                             }
                         }
                         for id in queued {
-                            if this.in_scope(Up::Conversation(id), &scope, background) == Some(true)
+                            if this.conversation_in_scope(id, conversation_id, background)
+                                == Some(true)
                             {
                                 crate::harness::inbox::withdraw_aborted_inputs(tx, id).await?;
                             }
@@ -1602,6 +1673,15 @@ impl SchedulerInner {
         if let Ok(mut resumed) = self.resumed.lock() {
             resumed.clear();
         }
+        if let Ok(mut below) = self.below.lock() {
+            below.clear();
+        }
+        if let Ok(mut roots) = self.roots.lock() {
+            roots.clear();
+        }
+        if let Ok(mut intent) = self.intent.lock() {
+            intent.clear();
+        }
         let invocations: Vec<Arc<Invocation>> = self
             .invocations
             .lock()
@@ -1675,98 +1755,105 @@ impl SchedulerInner {
         }
     }
 
+    /// Bring the scheduler's sets in line with a task's committed record
+    /// (upstream `#track`). A task that ended may free the nearest live task
+    /// above it: one holding its outcome finalizes, an abort-marked one runs
+    /// its abort handler; its waiters may run.
     fn track_transition(self: &Arc<Self>, previous: Option<&TaskRecord>, record: &TaskRecord) {
-        if previous.is_none()
-            && let Ok(mut unloaded) = self.unloaded.lock()
+        let id = record.id;
+        if let Some(TaskState::Waiting { on, .. }) = previous.map(|previous| &previous.state)
+            && let Ok(mut waiters) = self.waiters.lock()
         {
-            unloaded.insert(record.id);
-        }
-        if let Ok(mut waiters) = self.waiters.lock() {
-            if let Some(TaskState::Waiting { on, .. }) = previous.map(|previous| &previous.state) {
-                let mut empty = Vec::new();
-                for dependency in on {
-                    if let Some(parents) = waiters.get_mut(dependency) {
-                        parents.remove(&record.id);
-                        if parents.is_empty() {
-                            empty.push(*dependency);
-                        }
+            let mut empty = Vec::new();
+            for dependency in on {
+                if let Some(parents) = waiters.get_mut(dependency) {
+                    parents.remove(&id);
+                    if parents.is_empty() {
+                        empty.push(*dependency);
                     }
                 }
-                for dependency in empty {
-                    waiters.remove(&dependency);
-                }
             }
-            if let TaskState::Waiting { on, .. } = &record.state {
-                for dependency in on {
-                    waiters.entry(*dependency).or_default().insert(record.id);
-                }
+            for dependency in empty {
+                waiters.remove(&dependency);
             }
         }
         if matches!(record.state, TaskState::Terminal { .. }) {
-            if let Ok(mut runnable) = self.runnable.lock() {
-                runnable.remove(&record.id);
+            if let Ok(mut live) = self.live.lock() {
+                live.remove(&id);
             }
             if let Ok(mut sleeping) = self.sleeping.lock() {
-                sleeping.remove(&record.id);
+                sleeping.remove(&id);
             }
             if let Ok(mut gates) = self.gate_wakes.lock() {
-                gates.remove(&record.id);
+                gates.remove(&id);
+            }
+            if let Ok(mut intent) = self.intent.lock() {
+                intent.remove(&id);
+            }
+            if let Ok(mut runnable) = self.runnable.lock() {
+                runnable.remove(&id);
             }
             if let Ok(mut checks) = self.finalize_checks.lock() {
-                checks.remove(&record.id);
+                checks.remove(&id);
             }
+            let node = node_of(record);
+            if let Ok(mut settled) = self.settled.lock() {
+                settled.insert(id, node.clone());
+            }
+            // Before anything is forgotten: the walk up to the task it held
+            // passes the ended tasks between them.
+            self.release(node, None);
             let waiters = self
                 .waiters
                 .lock()
-                .map(|mut waiters| waiters.remove(&record.id).unwrap_or_default())
+                .map(|mut waiters| waiters.remove(&id).unwrap_or_default())
                 .unwrap_or_default();
             if let Ok(mut runnable) = self.runnable.lock() {
                 runnable.extend(waiters);
             }
-            let holders = self
-                .record_owners
-                .lock()
-                .ok()
-                .and_then(|owners| owners.get(&record.id).cloned())
-                .unwrap_or_default();
-            if let Ok(mut runnable) = self.runnable.lock() {
-                runnable.extend(holders.iter().copied());
-            }
-            if let Ok(mut checks) = self.finalize_checks.lock() {
-                checks.extend(holders.iter().copied());
-            }
-            if let Ok(mut owners) = self.record_owners.lock() {
-                owners.remove(&record.id);
-            }
-            if let Ok(mut owned) = self.owned_by.lock() {
-                for holder in holders {
-                    if let Some(children) = owned.get_mut(&holder) {
-                        children.remove(&record.id);
-                        if children.is_empty() {
-                            owned.remove(&holder);
-                        }
-                    }
-                }
-                owned.remove(&record.id);
-            }
+            self.relist(Node::Task(id));
+            self.drop_if_unneeded(Node::Task(id));
             return;
         }
-        self.reindex_owned(record);
+        if let Ok(mut live) = self.live.lock() {
+            live.insert(id, record.clone());
+        }
+        if previous.is_none() {
+            let known = self.known(Self::parent_node_of_record(record));
+            if !known && let Ok(mut unloaded) = self.unloaded.lock() {
+                unloaded.insert(id);
+            }
+            self.relist(Node::Task(id));
+        }
+        if cancellation_intent(record) {
+            if let Ok(mut intent) = self.intent.lock() {
+                intent.insert(id);
+            }
+        } else if let Ok(mut intent) = self.intent.lock() {
+            intent.remove(&id);
+        }
         if let Ok(mut sleeping) = self.sleeping.lock() {
             if matches!(record.state, TaskState::Sleeping { .. }) {
-                sleeping.insert(record.id);
+                sleeping.insert(id);
             } else {
-                sleeping.remove(&record.id);
+                sleeping.remove(&id);
                 if let Ok(mut gates) = self.gate_wakes.lock() {
-                    gates.remove(&record.id);
+                    gates.remove(&id);
                 }
             }
         }
         if let Ok(mut checks) = self.finalize_checks.lock() {
             if matches!(record.state, TaskState::Completing { .. }) {
-                checks.insert(record.id);
+                checks.insert(id);
             } else {
-                checks.remove(&record.id);
+                checks.remove(&id);
+            }
+        }
+        if let TaskState::Waiting { on, .. } = &record.state
+            && let Ok(mut waiters) = self.waiters.lock()
+        {
+            for dependency in on {
+                waiters.entry(*dependency).or_default().insert(id);
             }
         }
         let ready = match &record.state {
@@ -1776,46 +1863,9 @@ impl SchedulerInner {
         };
         if let Ok(mut runnable) = self.runnable.lock() {
             if ready {
-                runnable.insert(record.id);
+                runnable.insert(id);
             } else {
-                runnable.remove(&record.id);
-            }
-        }
-    }
-
-    fn reindex_owned(self: &Arc<Self>, record: &TaskRecord) {
-        let previous = self
-            .record_owners
-            .lock()
-            .map(|mut owners| owners.remove(&record.id).unwrap_or_default())
-            .unwrap_or_default();
-        if let Ok(mut owned) = self.owned_by.lock() {
-            for ancestor in previous {
-                if let Some(children) = owned.get_mut(&ancestor) {
-                    children.remove(&record.id);
-                }
-            }
-            if record.background {
-                return;
-            }
-            let mut ancestors = BTreeSet::new();
-            for step in self.above(parent_of(record), None) {
-                match step {
-                    Step::Unknown => break,
-                    Step::Conversation(_) => {}
-                    Step::Task(id, node) => {
-                        owned.entry(id).or_default().insert(record.id);
-                        ancestors.insert(id);
-                        if node.background {
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Ok(mut owners) = self.record_owners.lock()
-                && !ancestors.is_empty()
-            {
-                owners.insert(record.id, ancestors);
+                runnable.remove(&id);
             }
         }
     }
@@ -1826,6 +1876,23 @@ impl SchedulerInner {
         let mut updated: Vec<TaskRecord> = Vec::new();
         let mut failed: Vec<TaskId> = Vec::new();
         let mut changed = false;
+        // The conversations whose idleness the commit's task changes can
+        // change; `None` when a chain is not known.
+        let mut dirty: Option<BTreeSet<ConversationId>> = Some(BTreeSet::new());
+        // Edges first, so the tasks a commit creates in a new conversation
+        // hang from it.
+        for change in &publication.changes {
+            if let CommitChange::Table(StorageWrite::Conversation { value }) = change {
+                let known = self
+                    .edges
+                    .lock()
+                    .map(|edges| edges.contains_key(&value.id))
+                    .unwrap_or(false);
+                if !known {
+                    self.set_edge(value.id, value.owner.as_ref().map(|owner| owner.task_id));
+                }
+            }
+        }
         for change in &publication.changes {
             match change {
                 CommitChange::Table(StorageWrite::Entry { value }) => {
@@ -1877,8 +1944,23 @@ impl SchedulerInner {
             if failed_outcome(record) && !previous_failed {
                 failed.push(record.id);
             }
+            // Idleness counts live tasks, so only a task that became live or
+            // ended can change it, and the inactivity of kept contexts also a
+            // task that parked or woke. Collected before the sweep, which may
+            // forget the chain of a task that ended.
+            let liveness = previous.is_none()
+                || matches!(record.state, TaskState::Terminal { .. })
+                || previous
+                    .as_ref()
+                    .is_some_and(|previous| Self::parked(previous) != Self::parked(record));
+            if liveness
+                && dirty.is_some()
+                && !self.add_scopes_above(record, dirty.as_mut().expect("checked"))
+            {
+                dirty = None;
+            }
+            self.track_transition(previous.as_ref(), record);
             if matches!(record.state, TaskState::Terminal { .. }) {
-                self.track_transition(previous.as_ref(), record);
                 if previous.is_some() {
                     telemetry.record_metric(
                         "pi.durable.tasks.active",
@@ -1889,9 +1971,6 @@ impl SchedulerInner {
                             .unwrap_or_default(),
                     );
                 }
-                if let Ok(mut live) = self.live.lock() {
-                    live.remove(&record.id);
-                }
                 if let Ok(mut map) = self.failed_migrations.lock() {
                     map.remove(&record.id);
                 }
@@ -1900,14 +1979,6 @@ impl SchedulerInner {
                 }
                 if let Ok(mut resumed) = self.resumed.lock() {
                     resumed.remove(&record.id);
-                }
-                let is_owner = self
-                    .conversation_owners
-                    .lock()
-                    .map(|owners| owners.contains(&record.id))
-                    .unwrap_or(false);
-                if is_owner && let Ok(mut settled) = self.settled.lock() {
-                    settled.insert(record.id, node_of(record));
                 }
                 self.task_waiters
                     .resolve(record.id, settled_task(record.clone()));
@@ -2003,31 +2074,29 @@ impl SchedulerInner {
             }
         }
         for change in &publication.changes {
-            if let CommitChange::Table(StorageWrite::Conversation { value }) = change {
-                let known = self
-                    .edges
-                    .lock()
-                    .map(|edges| edges.contains_key(&value.id))
-                    .unwrap_or(false);
-                if !known {
-                    self.set_edge(value.id, value.owner.as_ref().map(|owner| owner.task_id));
-                }
-            }
-        }
-        for change in &publication.changes {
             let CommitChange::Table(StorageWrite::Submission { value }) = change else {
                 continue;
             };
             if value.status() != "queued" || !matches!(value, SubmissionRecord::Input { .. }) {
                 continue;
             }
-            let up = Up::Conversation(value.conversation_id());
-            if !self.chain_known(up, None) || self.below_cancelled(up) {
+            // Only an owner with cancellation intent withdraws it; a later
+            // intent's mark runs the cascade then.
+            if !self.known(Node::Conversation(value.conversation_id()))
+                || self.below_cancelled(Up::Conversation(value.conversation_id()))
+            {
                 self.cascade_pending.store(true, Ordering::SeqCst);
             }
         }
         for record in &updated {
-            if !self.chain_known(parent_of(record), None) {
+            // Work created below a cancelled owner, even after its cascade,
+            // is aborted too.
+            let unloaded = self
+                .unloaded
+                .lock()
+                .map(|unloaded| unloaded.contains(&record.id))
+                .unwrap_or(true);
+            if unloaded {
                 self.schedule_reconcile();
             } else if !record.background
                 && !record.abort_requested
@@ -2036,38 +2105,17 @@ impl SchedulerInner {
                 self.cascade_pending.store(true, Ordering::SeqCst);
             }
         }
+        // A cascade that a reservation or step found pending runs with the
+        // next commit of any kind.
         if self.cascade_pending.load(Ordering::SeqCst) {
             self.schedule_reconcile();
         }
+        self.sweep();
         if !changed {
             return;
         }
-        self.prune_ownership_indexes();
-        self.settle_idle_scopes(Some(
-            updated
-                .iter()
-                .map(|record| record.conversation_id)
-                .collect(),
-        ));
+        self.settle_idle_scopes(dirty);
         self.kick();
-    }
-
-    /// Keep only the terminal ownership nodes a live task's walk still reaches.
-    fn prune_ownership_indexes(self: &Arc<Self>) {
-        let mut needed: BTreeSet<TaskId> = self
-            .owned_by
-            .lock()
-            .map(|owned| owned.keys().copied().collect())
-            .unwrap_or_default();
-        if let Ok(owners) = self.record_owners.lock() {
-            needed.extend(owners.values().flatten().copied());
-        }
-        if let Ok(mut settled) = self.settled.lock() {
-            settled.retain(|id, _| needed.contains(id));
-        }
-        if let Ok(mut owners) = self.conversation_owners.lock() {
-            owners.retain(|id| needed.contains(id));
-        }
     }
 
     fn settle_idle(self: &Arc<Self>) {
@@ -2105,7 +2153,7 @@ impl SchedulerInner {
             })
             .unwrap_or_default();
         for id in keys {
-            if !self.idle(Some(id)) {
+            if !self.inactive(id) {
                 self.mark_context_busy(id);
             } else if retention <= 0.0 {
                 self.drop_context(id);
@@ -2344,19 +2392,35 @@ impl SchedulerInner {
         Ok(false)
     }
 
+    /// Finalize held outcomes: a `completing` task with no live ordinary
+    /// owned work below it becomes `terminal`. In rounds, one decision each:
+    /// the holders the tasks of one round free are checked once, in the next,
+    /// so a holder of many tasks that end together is walked once, not once
+    /// per task (upstream `#finalize`/`#planRound`). The commit's candidates
+    /// are kept in step with the terminal records each round stages; tasks
+    /// finalized have no live work below them, so walks down skip them.
     async fn finalize(self: &Arc<Self>, tx: &mut Transaction) -> SessionResult<()> {
-        let mut candidates: BTreeSet<TaskId> = self
+        let mut overlay = overlay_of(tx);
+        // Computed once: the commit's new tasks' links, which the terminal
+        // records staged below do not change.
+        let links = self.links(&overlay);
+        let mut done: BTreeSet<TaskId> = BTreeSet::new();
+        let mut round: Vec<TaskId> = self
             .finalize_checks
             .lock()
-            .map(|mut checks| std::mem::take(&mut *checks))
+            .map(|mut checks| std::mem::take(&mut *checks).into_iter().collect())
             .unwrap_or_default();
         loop {
-            if candidates.is_empty() {
+            if round.is_empty() {
                 return Ok(());
             }
-            let overlay = overlay_of(tx);
-            let mut next = BTreeSet::new();
-            for id in candidates {
+            let mut ended: Vec<(TaskRecord, TaskRecord)> = Vec::new();
+            let mut round_done: BTreeSet<TaskId> = BTreeSet::new();
+            let mut next: BTreeSet<TaskId> = BTreeSet::new();
+            for id in round {
+                if done.contains(&id) || round_done.contains(&id) {
+                    continue;
+                }
                 let record = overlay.tasks.get(&id).cloned().or_else(|| {
                     self.live
                         .lock()
@@ -2369,27 +2433,37 @@ impl SchedulerInner {
                 let TaskState::Completing { outcome } = &record.state else {
                     continue;
                 };
-                if !self.owned_children(id, Some(&overlay)).is_empty() {
+                if self.has_owned_live_with(id, Some(&overlay), &done, &round_done, Some(&links)) {
                     continue;
                 }
-                tx.set_task(with_state(
+                let terminal = with_state(
                     &record,
                     TaskState::Terminal {
                         outcome: outcome.clone(),
                     },
-                ))?;
-                if let Some(scheduler_outcome) = scheduler_outcome(outcome) {
+                );
+                overlay.tasks.insert(id, terminal.clone());
+                round_done.insert(id);
+                // The nearest live task above may finalize next round.
+                if let Some(above) = self.nearest_live_above(node_of(&record), Some(&overlay))
+                    && matches!(above.state, TaskState::Completing { .. })
+                {
+                    next.insert(above.id);
+                }
+                ended.push((record, terminal));
+            }
+            for (record, terminal) in ended {
+                tx.set_task(terminal)?;
+                done.insert(record.id);
+                // REMINDER: only the scheduler writes `faulted` and
+                // `orphaned` (spec §5.4); their cleanup waits for this commit.
+                if let TaskState::Completing { outcome } = &record.state
+                    && let Some(scheduler_outcome) = scheduler_outcome(outcome)
+                {
                     settle_scheduler_outcome(tx, &record, &scheduler_outcome).await?;
                 }
-                let holders = self
-                    .record_owners
-                    .lock()
-                    .ok()
-                    .and_then(|owners| owners.get(&id).cloned())
-                    .unwrap_or_default();
-                next.extend(holders);
             }
-            candidates = next;
+            round = next.into_iter().collect();
         }
     }
 
@@ -2408,10 +2482,10 @@ impl SchedulerInner {
             let Some(record) = record else {
                 continue;
             };
-            if !self.chain_known(parent_of(&record), None) {
+            if !self.known(Self::parent_node_of_record(&record)) {
                 self.load_chain(parent_of(&record), None).await?;
             }
-            self.reindex_owned(&record);
+            self.relist(Node::Task(record.id));
         }
         if !queued {
             return Ok(Vec::new());
@@ -2452,20 +2526,31 @@ impl SchedulerInner {
     ) -> SessionResult<()> {
         let mut at = Some(start);
         while let Some(current) = at {
+            count_site(6);
             match current {
                 Up::Task(task_id) => {
                     let node = match self.node(task_id, overlay) {
-                        Some(node) => node,
+                        Some(node) => {
+                            // A known task outside `unloaded` ends the walk, as
+                            // its chain is loaded (upstream `#loadChain`).
+                            let unloaded = self
+                                .unloaded
+                                .lock()
+                                .map(|unloaded| unloaded.contains(&task_id))
+                                .unwrap_or(true);
+                            if !unloaded && Up::Task(task_id) != start {
+                                return Ok(());
+                            }
+                            node
+                        }
                         None => {
                             let record = self.storage.task(task_id, &self.context).await?;
                             let Some(record) = record else {
                                 return Ok(());
                             };
                             let node = node_of(&record);
-                            if matches!(record.state, TaskState::Terminal { .. })
-                                && let Ok(mut settled) = self.settled.lock()
-                            {
-                                settled.insert(record.id, node.clone());
+                            if matches!(record.state, TaskState::Terminal { .. }) {
+                                self.settle_loaded(record.id, node.clone());
                             }
                             node
                         }
@@ -2495,11 +2580,10 @@ impl SchedulerInner {
         if let Ok(mut edges) = self.edges.lock() {
             edges.insert(conversation_id, owner);
         }
-        if let Some(owner) = owner
-            && let Ok(mut owners) = self.conversation_owners.lock()
-        {
-            owners.insert(owner);
-        }
+        // The conversation now hangs from its owner, or is a root; with
+        // nothing below it, it waits for the sweep.
+        self.relist(Node::Conversation(conversation_id));
+        self.drop_if_unneeded(Node::Conversation(conversation_id));
     }
 
     fn edge(
@@ -2542,6 +2626,7 @@ impl SchedulerInner {
         let mut steps = Vec::new();
         let mut at = Some(start);
         while let Some(current) = at {
+            count_site(0);
             match current {
                 Up::Task(id) => {
                     let Some(node) = self.node(id, overlay) else {
@@ -2553,7 +2638,7 @@ impl SchedulerInner {
                     at = Some(parent);
                 }
                 Up::Conversation(id) => {
-                    steps.push(Step::Conversation(id));
+                    steps.push(Step::Conversation);
                     let Some(edge) = self.edge(id, overlay) else {
                         steps.push(Step::Unknown);
                         return steps;
@@ -2565,149 +2650,578 @@ impl SchedulerInner {
         steps
     }
 
-    fn chain_known(self: &Arc<Self>, start: Up, overlay: Option<&Overlay>) -> bool {
-        !self
-            .above(start, overlay)
-            .iter()
-            .any(|step| matches!(step, Step::Unknown))
-    }
-
-    fn live_records(self: &Arc<Self>, overlay: Option<&Overlay>) -> Vec<TaskRecord> {
-        let mut records = Vec::new();
-        let live: Vec<TaskRecord> = self
-            .live
-            .lock()
-            .map(|live| live.values().cloned().collect())
-            .unwrap_or_default();
-        for record in live {
-            let candidate = overlay
-                .and_then(|overlay| overlay.tasks.get(&record.id))
-                .cloned()
-                .unwrap_or(record);
-            if !matches!(candidate.state, TaskState::Terminal { .. }) {
-                records.push(candidate);
+    /// Whether the chain above `node` is loaded, without walking: known
+    /// tasks outside `unloaded` have a loaded chain (upstream `#known`).
+    fn known(self: &Arc<Self>, start: Node) -> bool {
+        let mut node = start;
+        loop {
+            count_site(1);
+            match node {
+                // A known task outside `unloaded` has a loaded chain.
+                Node::Task(id) => {
+                    let known = self
+                        .live
+                        .lock()
+                        .map(|live| live.contains_key(&id))
+                        .unwrap_or(false)
+                        || self
+                            .settled
+                            .lock()
+                            .map(|settled| settled.contains_key(&id))
+                            .unwrap_or(false);
+                    let unloaded = self
+                        .unloaded
+                        .lock()
+                        .map(|unloaded| unloaded.contains(&id))
+                        .unwrap_or(true);
+                    return known && !unloaded;
+                }
+                Node::Conversation(id) => match self.edge(id, None) {
+                    Some(None) => return true,
+                    Some(Some(owner)) => node = Node::Task(owner),
+                    None => return false,
+                },
             }
         }
-        if let Some(overlay) = overlay {
-            let known: BTreeSet<TaskId> = self
+    }
+
+    /// The parent node of `node`: its owner task or its conversation;
+    /// `None` while the node or its edge is not loaded, `Some(None)` for an
+    /// ownerless conversation.
+    fn parent_node_of(self: &Arc<Self>, node: Node) -> Option<Option<Node>> {
+        match node {
+            Node::Task(id) => {
+                let fields = self.node(id, None)?;
+                Some(Some(match fields.owner {
+                    Some(owner) => Node::Task(owner),
+                    None => Node::Conversation(fields.conversation_id),
+                }))
+            }
+            Node::Conversation(id) => self.edge(id, None).map(|owner| owner.map(Node::Task)),
+        }
+    }
+
+    /// The parent node of a staged record (upstream `parentNode(record)`).
+    fn parent_node_of_record(record: &TaskRecord) -> Node {
+        match record.owner {
+            Some(owner) => Node::Task(owner),
+            None => Node::Conversation(record.conversation_id),
+        }
+    }
+
+    /// List `start` under its parent node in `below` while it is a live task
+    /// or has nodes listed below it, and unlist it otherwise; then its
+    /// parent, as far up as that changes (upstream `#relist`). So `below`
+    /// holds exactly the tree around live work; a parent that loses its last
+    /// listed node is queued for the sweep. A loop, as ownership chains can be
+    /// deeper than the call stack. Locks are taken in turn, never nested.
+    fn relist(self: &Arc<Self>, start: Node) {
+        let mut node = start;
+        loop {
+            count_site(2);
+            let listed_below = self
+                .below
+                .lock()
+                .map(|below| below.contains_key(&node))
+                .unwrap_or(false);
+            let needed = match node {
+                Node::Task(id) => {
+                    listed_below
+                        || self
+                            .live
+                            .lock()
+                            .map(|live| live.contains_key(&id))
+                            .unwrap_or(false)
+                }
+                Node::Conversation(_) => listed_below,
+            };
+            let Some(parent) = self.parent_node_of(node) else {
+                return;
+            };
+            let Some(parent) = parent else {
+                // An ownerless root conversation.
+                if let Node::Conversation(root) = node
+                    && let Ok(mut roots) = self.roots.lock()
+                {
+                    if needed {
+                        roots.insert(root);
+                    } else {
+                        roots.remove(&root);
+                    }
+                }
+                return;
+            };
+            let listed = self.below.lock().ok().is_some_and(|below| {
+                below
+                    .get(&parent)
+                    .is_some_and(|children| children.contains(&node))
+            });
+            if listed == needed {
+                return;
+            }
+            let parent_lost_last = if needed {
+                let first = self
+                    .below
+                    .lock()
+                    .map(|mut below| {
+                        let first = !below.contains_key(&parent);
+                        below.entry(parent).or_default().insert(node);
+                        first
+                    })
+                    .unwrap_or(false);
+                if !first {
+                    return;
+                }
+                false
+            } else {
+                let mut below = match self.below.lock() {
+                    Ok(below) => below,
+                    Err(_) => return,
+                };
+                let Some(children) = below.get_mut(&parent) else {
+                    node = parent;
+                    continue;
+                };
+                children.remove(&node);
+                if !children.is_empty() {
+                    return;
+                }
+                below.remove(&parent);
+                true
+            };
+            if parent_lost_last {
+                self.drop_if_unneeded(parent);
+            }
+            node = parent;
+        }
+    }
+
+    /// Queue an ended task or a conversation for the sweep when nothing is
+    /// listed below it (upstream `#dropIfUnneeded`).
+    fn drop_if_unneeded(&self, node: Node) {
+        if let Node::Task(id) = node
+            && self
                 .live
                 .lock()
-                .map(|live| live.keys().copied().collect())
-                .unwrap_or_default();
-            for record in overlay.tasks.values() {
-                if !known.contains(&record.id)
-                    && !matches!(record.state, TaskState::Terminal { .. })
-                {
-                    records.push(record.clone());
-                }
-            }
+                .map(|live| live.contains_key(&id))
+                .unwrap_or(true)
+        {
+            return;
         }
-        records
-    }
-
-    fn owned_children(self: &Arc<Self>, id: TaskId, overlay: Option<&Overlay>) -> Vec<TaskId> {
-        let mut children = self
-            .owned_by
+        if self
+            .below
             .lock()
-            .ok()
-            .and_then(|owned| owned.get(&id).cloned())
-            .unwrap_or_default();
-        if let Some(overlay) = overlay {
-            for (task, staged) in &overlay.tasks {
-                if matches!(staged.state, TaskState::Terminal { .. }) {
-                    children.remove(task);
-                }
-            }
-            for record in overlay.tasks.values() {
-                if record.background || matches!(record.state, TaskState::Terminal { .. }) {
-                    continue;
-                }
-                for step in self.above(parent_of(record), Some(overlay)) {
-                    match step {
-                        Step::Unknown => break,
-                        Step::Conversation(_) => {}
-                        Step::Task(ancestor, node) => {
-                            if ancestor == id {
-                                children.insert(record.id);
-                            }
-                            if node.background {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            .map(|below| below.contains_key(&node))
+            .unwrap_or(true)
+        {
+            return;
         }
-        children.into_iter().collect()
+        if let Ok(mut queue) = self.drop_queue.lock() {
+            queue.insert(node);
+        }
     }
 
-    fn owned_live(self: &Arc<Self>, overlay: Option<&Overlay>) -> BTreeMap<TaskId, Vec<TaskId>> {
-        let mut owned: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
-        for record in self.live_records(overlay) {
-            if record.background {
+    /// Drop the queued nodes that are still unneeded: not live, nothing
+    /// listed below (upstream `#sweep`). Runs once a publication is fully
+    /// tracked; a flat loop, as unlisting already queued every node on the
+    /// way up that lost its last listed node.
+    fn sweep(self: &Arc<Self>) {
+        let queued: BTreeSet<Node> = match self.drop_queue.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => return,
+        };
+        let below = match self.below.lock() {
+            Ok(below) => below,
+            Err(_) => return,
+        };
+        for node in queued {
+            if below.contains_key(&node) {
                 continue;
             }
-            for step in self.above(parent_of(&record), overlay) {
-                match step {
-                    Step::Unknown => break,
-                    Step::Conversation(_) => continue,
-                    Step::Task(id, node) => {
-                        owned.entry(id).or_default().push(record.id);
-                        if node.background {
-                            break;
-                        }
+            match node {
+                Node::Conversation(conversation) => {
+                    if let Ok(mut edges) = self.edges.lock() {
+                        edges.remove(&conversation);
+                    }
+                    if let Ok(mut roots) = self.roots.lock() {
+                        roots.remove(&conversation);
+                    }
+                }
+                Node::Task(id) => {
+                    let live = self
+                        .live
+                        .lock()
+                        .map(|live| live.contains_key(&id))
+                        .unwrap_or(true);
+                    if live {
+                        continue;
+                    }
+                    if let Ok(mut settled) = self.settled.lock() {
+                        settled.remove(&id);
+                    }
+                    if let Ok(mut unloaded) = self.unloaded.lock() {
+                        unloaded.remove(&id);
                     }
                 }
             }
         }
-        owned
     }
 
-    fn in_scope(
+    /// Know a terminal task a chain load read, so walks pass through it; its
+    /// own chain is not loaded yet (upstream `#settle`).
+    fn settle_loaded(self: &Arc<Self>, id: TaskId, node: TaskNode) {
+        if let Ok(mut settled) = self.settled.lock() {
+            settled.insert(id, node);
+        }
+        if let Ok(mut unloaded) = self.unloaded.lock() {
+            unloaded.insert(id);
+        }
+        self.relist(Node::Task(id));
+        self.drop_if_unneeded(Node::Task(id));
+    }
+
+    /// The nearest live task above ended ordinary work `node`, in the
+    /// overlay's view: the one that work held, if any. Work at or below a
+    /// background task holds nothing above it (upstream `#nearestLiveAbove`).
+    fn nearest_live_above(
         self: &Arc<Self>,
-        start: Up,
-        scope: &Scope,
-        cross_background: bool,
-    ) -> Option<bool> {
-        for step in self.above(start, None) {
-            match step {
-                Step::Unknown => return None,
-                Step::Conversation(id) => {
-                    if let Scope::Conversation(wanted) = scope
-                        && id == *wanted
-                    {
-                        return Some(true);
-                    }
+        node: TaskNode,
+        overlay: Option<&Overlay>,
+    ) -> Option<TaskRecord> {
+        let mut current = node;
+        while !current.background {
+            count_site(3);
+            let owner = match current.owner {
+                Some(owner) => owner,
+                None => match self.edge(current.conversation_id, overlay) {
+                    Some(Some(owner)) => owner,
+                    _ => return None,
+                },
+            };
+            let staged = overlay.and_then(|overlay| overlay.tasks.get(&owner).cloned());
+            let record = staged.clone().or_else(|| {
+                self.live
+                    .lock()
+                    .ok()
+                    .and_then(|live| live.get(&owner).cloned())
+            });
+            if let Some(record) = &record
+                && !matches!(record.state, TaskState::Terminal { .. })
+            {
+                return record.clone().into();
+            }
+            let above = record.map(|record| node_of(&record)).or_else(|| {
+                self.settled
+                    .lock()
+                    .ok()
+                    .and_then(|settled| settled.get(&owner).cloned())
+            });
+            current = above?;
+        }
+        None
+    }
+
+    /// The nearest live task above ended ordinary work may be free now: one
+    /// holding its outcome, or an aborting one (upstream `#release`).
+    fn release(self: &Arc<Self>, node: TaskNode, overlay: Option<&Overlay>) {
+        let above = self.nearest_live_above(node, overlay);
+        if let Some(above) = above {
+            if matches!(above.state, TaskState::Completing { .. }) {
+                if let Ok(mut checks) = self.finalize_checks.lock() {
+                    checks.insert(above.id);
                 }
-                Step::Task(_, node) => {
-                    if node.background && !cross_background {
-                        return Some(false);
-                    }
+            } else if above.abort_requested
+                && let Ok(mut runnable) = self.runnable.lock()
+            {
+                runnable.insert(above.id);
+            }
+        }
+    }
+
+    /// The links walks down need for the commit's new tasks: each one under
+    /// its parent node, then each node above it that `below` does not list
+    /// yet, until one it lists, a live task (always listed), or the chain's
+    /// end (upstream `#links`).
+    fn links(self: &Arc<Self>, overlay: &Overlay) -> BTreeMap<Node, BTreeSet<Node>> {
+        let mut links: BTreeMap<Node, BTreeSet<Node>> = BTreeMap::new();
+        let known: BTreeSet<TaskId> = self
+            .live
+            .lock()
+            .map(|live| live.keys().copied().collect())
+            .unwrap_or_default();
+        for record in overlay.tasks.values() {
+            if known.contains(&record.id) {
+                continue;
+            }
+            if self
+                .settled
+                .lock()
+                .map(|settled| settled.contains_key(&record.id))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut child = Node::Task(record.id);
+            let mut parent = Some(Self::parent_node_of_record(record));
+            while let Some(node) = parent
+                && !links
+                    .get(&node)
+                    .is_some_and(|children| children.contains(&child))
+            {
+                links.entry(node).or_default().insert(child);
+                let is_task_listed = match node {
+                    Node::Task(id) => known.contains(&id) || overlay.tasks.contains_key(&id),
+                    Node::Conversation(_) => false,
+                };
+                if is_task_listed {
+                    break;
+                }
+                let above = match node {
+                    Node::Conversation(conversation) => self
+                        .edge(conversation, Some(overlay))
+                        .map(|owner| owner.map(Node::Task)),
+                    Node::Task(id) => self
+                        .settled
+                        .lock()
+                        .ok()
+                        .and_then(|settled| settled.get(&id).cloned())
+                        .map(|fields| Some(Self::parent_node_of_record_node(&fields))),
+                };
+                let Some(Some(above)) = above else {
+                    break;
+                };
+                if self.below.lock().ok().is_some_and(|below| {
+                    below
+                        .get(&above)
+                        .is_some_and(|children| children.contains(&node))
+                }) {
+                    break;
+                }
+                child = node;
+                parent = Some(above);
+            }
+        }
+        links
+    }
+
+    fn parent_node_of_record_node(fields: &TaskNode) -> Node {
+        match fields.owner {
+            Some(owner) => Node::Task(owner),
+            None => Node::Conversation(fields.conversation_id),
+        }
+    }
+
+    /// The tasks below `start` that a walk down reaches: those `below` lists
+    /// and, under an overlay, the commit's new tasks, with its candidates in
+    /// place of committed records. Background tasks are reached but not
+    /// entered, unless `cross_background`, and neither are the tasks `enter`
+    /// rejects. A loop, as chains can be deeper than the call stack.
+    fn walk_down(
+        self: &Arc<Self>,
+        start: Node,
+        overlay: Option<&Overlay>,
+        cross_background: bool,
+        enter: Option<&BTreeSet<TaskId>>,
+    ) -> Vec<Reached> {
+        let links = overlay.map(|overlay| self.links(overlay));
+        let enter_fn = enter.map(|enter| move |id: TaskId| enter.contains(&id));
+        let enter_dyn: Option<&dyn Fn(TaskId) -> bool> = enter_fn
+            .as_ref()
+            .map(|enter| enter as &dyn Fn(TaskId) -> bool);
+        let mut reached = Vec::new();
+        self.walk_down_with(
+            start,
+            overlay,
+            cross_background,
+            enter_dyn,
+            links.as_ref(),
+            &mut |found| {
+                reached.push(found.clone());
+                false
+            },
+        );
+        reached
+    }
+
+    /// [`Self::walk_down`] with the overlay's links computed by the caller
+    /// once (`finalize`), `enter` deciding which tasks the walk enters, and a
+    /// visitor that receives every node reached and returns `true` to stop.
+    fn walk_down_with(
+        self: &Arc<Self>,
+        start: Node,
+        overlay: Option<&Overlay>,
+        cross_background: bool,
+        enter: Option<&dyn Fn(TaskId) -> bool>,
+        links: Option<&BTreeMap<Node, BTreeSet<Node>>>,
+        visit: &mut dyn FnMut(Reached) -> bool,
+    ) {
+        let mut pending = vec![start];
+        while let Some(at) = pending.pop() {
+            let children: BTreeSet<Node> = {
+                let mut children: BTreeSet<Node> = self
+                    .below
+                    .lock()
+                    .ok()
+                    .and_then(|below| below.get(&at).cloned())
+                    .unwrap_or_default();
+                if let Some(extra) = links.and_then(|links| links.get(&at)) {
+                    children.extend(extra.iter().copied());
+                }
+                children
+            };
+            for child in children {
+                count_site(4);
+                let Node::Task(id) = child else {
+                    pending.push(child);
+                    continue;
+                };
+                let staged = overlay.and_then(|overlay| overlay.tasks.get(&id).cloned());
+                let committed = self
+                    .live
+                    .lock()
+                    .ok()
+                    .and_then(|live| live.get(&id).cloned());
+                let record = staged.clone().or(committed);
+                let node = match &record {
+                    Some(record) => node_of(record),
+                    None => match self
+                        .settled
+                        .lock()
+                        .ok()
+                        .and_then(|settled| settled.get(&id).cloned())
+                    {
+                        Some(fields) => fields,
+                        None => continue,
+                    },
+                };
+                let live = record
+                    .clone()
+                    .filter(|record| !matches!(record.state, TaskState::Terminal { .. }));
+                let enter_ok = enter.is_none_or(|enter| enter(id));
+                let found = Reached {
+                    id,
+                    node: node.clone(),
+                    live,
+                };
+                let stop = visit(found);
+                if stop {
+                    return;
+                }
+                if (cross_background || !node.background) && enter_ok {
+                    pending.push(child);
                 }
             }
         }
-        Some(matches!(scope, Scope::Roots))
+    }
+
+    /// The live ordinary owned work of `owner` (spec §5.5): the live
+    /// non-background tasks below it that a walk down reaches without
+    /// entering a background task; with `first`, only the first. Candidates
+    /// in `overlay` replace committed records; the walk does not enter tasks
+    /// in `done`, which have none. Owner chains must be loaded.
+    fn owned_live(
+        self: &Arc<Self>,
+        owner: TaskId,
+        overlay: Option<&Overlay>,
+        first: bool,
+        done: Option<&BTreeSet<TaskId>>,
+    ) -> Vec<TaskId> {
+        let mut found = Vec::new();
+        let links = overlay.map(|overlay| self.links(overlay));
+        let enter_fn = done.map(|done| move |id: TaskId| !done.contains(&id));
+        let enter_dyn: Option<&dyn Fn(TaskId) -> bool> = enter_fn
+            .as_ref()
+            .map(|enter| enter as &dyn Fn(TaskId) -> bool);
+        self.walk_down_with(
+            Node::Task(owner),
+            overlay,
+            false,
+            enter_dyn,
+            links.as_ref(),
+            &mut |reached| {
+                if reached.live.is_some() && !reached.node.background {
+                    found.push(reached.id);
+                    first
+                } else {
+                    false
+                }
+            },
+        );
+        found
+    }
+
+    fn has_owned_live(
+        self: &Arc<Self>,
+        owner: TaskId,
+        overlay: Option<&Overlay>,
+        done: Option<&BTreeSet<TaskId>>,
+    ) -> bool {
+        !self.owned_live(owner, overlay, true, done).is_empty()
+    }
+
+    /// [`Self::has_owned_live`] with the overlay's links computed once.
+    fn has_owned_live_with(
+        self: &Arc<Self>,
+        owner: TaskId,
+        overlay: Option<&Overlay>,
+        done: &BTreeSet<TaskId>,
+        round_done: &BTreeSet<TaskId>,
+        links: Option<&BTreeMap<Node, BTreeSet<Node>>>,
+    ) -> bool {
+        let enter = |id: TaskId| !done.contains(&id) && !round_done.contains(&id);
+        let mut found = false;
+        self.walk_down_with(
+            Node::Task(owner),
+            overlay,
+            false,
+            Some(&enter),
+            links,
+            &mut |reached| {
+                if reached.live.is_some() && !reached.node.background {
+                    found = true;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        found
     }
 
     /// The nearest live owner above `start` with cancellation intent, if any
-    /// (upstream `#belowCancelled`). Its `restart` mark is what a cascade passes on.
+    /// (upstream `#belowCancelled`). Its `restart` mark is what a cascade
+    /// passes on. Nothing cancels, the common case: no walk.
     fn below_cancelled_owner(self: &Arc<Self>, start: Up) -> Option<TaskRecord> {
+        if self
+            .intent
+            .lock()
+            .map(|intent| intent.is_empty())
+            .unwrap_or(true)
+        {
+            return None;
+        }
         for step in self.above(start, None) {
             match step {
                 Step::Unknown => return None,
-                Step::Conversation(_) => continue,
+                Step::Conversation => continue,
                 Step::Task(id, node) => {
+                    if !self
+                        .intent
+                        .lock()
+                        .map(|intent| intent.contains(&id))
+                        .unwrap_or(false)
+                    {
+                        if node.background {
+                            return None;
+                        }
+                        continue;
+                    }
                     let live = self
                         .live
                         .lock()
                         .ok()
                         .and_then(|live| live.get(&id).cloned());
-                    if live.as_ref().map(cancellation_intent).unwrap_or(false) {
-                        return live;
-                    }
-                    if node.background {
-                        return None;
-                    }
+                    return live;
                 }
             }
         }
@@ -2718,25 +3232,164 @@ impl SchedulerInner {
         self.below_cancelled_owner(start).is_some()
     }
 
-    fn idle(self: &Arc<Self>, conversation_id: Option<ConversationId>) -> bool {
-        let scope = match conversation_id {
-            Some(id) => Scope::Conversation(id),
-            None => Scope::Roots,
-        };
-        let records: Vec<TaskRecord> = self
-            .live
+    /// No live non-background task in the scope that `counts`; one whose
+    /// owner edges are not loaded yet counts as inside (upstream `#quiet`).
+    fn quiet(
+        self: &Arc<Self>,
+        conversation_id: Option<ConversationId>,
+        counts: impl Fn(&TaskRecord) -> bool,
+    ) -> bool {
+        // Tasks whose chain is not loaded are not listed below their scope
+        // yet; one counts as inside unless its walk up decides otherwise.
+        let unloaded: Vec<TaskId> = self
+            .unloaded
             .lock()
-            .map(|live| live.values().cloned().collect())
+            .map(|unloaded| unloaded.iter().copied().collect())
             .unwrap_or_default();
-        for record in records {
-            if !record.background && self.in_scope(parent_of(&record), &scope, false) != Some(false)
-            {
+        for id in unloaded {
+            count_site(5);
+            let record = self
+                .live
+                .lock()
+                .ok()
+                .and_then(|live| live.get(&id).cloned());
+            let Some(record) = record else {
+                continue;
+            };
+            if record.background || !counts(&record) {
+                continue;
+            }
+            if !self.in_conversation_scope(&record, conversation_id, false) {
                 return false;
+            }
+        }
+        let starts: Vec<Node> = match conversation_id {
+            None => self
+                .roots
+                .lock()
+                .map(|roots| roots.iter().map(|id| Node::Conversation(*id)).collect())
+                .unwrap_or_default(),
+            Some(id) => vec![Node::Conversation(id)],
+        };
+        for start in starts {
+            for reached in self.walk_down(start, None, false, None) {
+                if let Some(live) = &reached.live
+                    && !reached.node.background
+                    && counts(live)
+                {
+                    return false;
+                }
             }
         }
         true
     }
 
+    /// Whether the scope of `record`'s own conversation reaches `wanted`:
+    /// a child task lives in its owner's conversation, so the first
+    /// conversation above a task is its own (durable `628d8ab52`), and the
+    /// walk continues through owner conversations only. `None` while an
+    /// edge is not loaded; such a task counts as inside every scope.
+    fn in_conversation_scope(
+        self: &Arc<Self>,
+        record: &TaskRecord,
+        wanted: Option<ConversationId>,
+        cross_background: bool,
+    ) -> bool {
+        let mut conversation = record.conversation_id;
+        loop {
+            if wanted == Some(conversation) {
+                return true;
+            }
+            let owner = match self.edge(conversation, None) {
+                Some(Some(owner)) => owner,
+                Some(None) => return wanted.is_none(),
+                None => return false,
+            };
+            let Some(fields) = self.node(owner, None) else {
+                return false;
+            };
+            if fields.background && !cross_background {
+                return false;
+            }
+            conversation = fields.conversation_id;
+        }
+    }
+
+    /// Whether ordinary traversal from `scope` reaches conversation `id`:
+    /// walking up from `id` reaches the scope's conversation, or an ownerless
+    /// one, without crossing a background owner, unless `cross_background`
+    /// (upstream `#inScope({ kind: "conversation", conversation: id }, scope)`).
+    /// `None` while an edge is not loaded.
+    fn conversation_in_scope(
+        self: &Arc<Self>,
+        id: ConversationId,
+        scope: ConversationId,
+        cross_background: bool,
+    ) -> Option<bool> {
+        let mut conversation = id;
+        loop {
+            if conversation == scope {
+                return Some(true);
+            }
+            let owner = match self.edge(conversation, None) {
+                Some(Some(owner)) => owner,
+                Some(None) => return Some(false),
+                None => return None,
+            };
+            let fields = self.node(owner, None)?;
+            if fields.background && !cross_background {
+                return Some(false);
+            }
+            conversation = fields.conversation_id;
+        }
+    }
+
+    /// Add the conversations above `record` to `scopes`: those whose
+    /// idleness a change of it can change. False when an owner edge or owner
+    /// task on the way up is not known. A conversation already in `scopes`
+    /// has everything above it there too (upstream `#addScopesAbove`).
+    fn add_scopes_above(
+        self: &Arc<Self>,
+        record: &TaskRecord,
+        scopes: &mut BTreeSet<ConversationId>,
+    ) -> bool {
+        // A child task lives in its owner's conversation, so the first
+        // conversation above a task is its own: the walk skips the owner
+        // chain between, which made a change deep in a long chain cost its
+        // depth.
+        let mut conversation = record.conversation_id;
+        while !scopes.contains(&conversation) {
+            scopes.insert(conversation);
+            let owner = match self.edge(conversation, None) {
+                Some(Some(owner)) => owner,
+                Some(None) => return true,
+                None => return false,
+            };
+            let Some(fields) = self.node(owner, None) else {
+                return false;
+            };
+            conversation = fields.conversation_id;
+        }
+        true
+    }
+
+    fn parked(record: &TaskRecord) -> bool {
+        matches!(
+            record.state,
+            TaskState::Sleeping { .. } | TaskState::Waiting { .. } | TaskState::Completing { .. }
+        )
+    }
+
+    fn idle(self: &Arc<Self>, conversation_id: Option<ConversationId>) -> bool {
+        self.quiet(conversation_id, |_| true)
+    }
+
+    /// Whether a kept context's conversation is inactive (spec suspendable
+    /// §8): idle, or with all its live work parked, which holds no
+    /// invocation however long it waits.
+    fn inactive(self: &Arc<Self>, conversation_id: ConversationId) -> bool {
+        self.quiet(Some(conversation_id), |record| !Self::parked(record))
+    }
     /// Arm a background timer for the earliest idle-context expiry. A host
     /// that declines it leaves expiry to the next task change.
     fn schedule_expiry(self: &Arc<Self>) {
@@ -3090,7 +3743,7 @@ impl SchedulerInner {
 
     fn waiting_on(self: &Arc<Self>, record: &TaskRecord) -> Vec<TaskId> {
         if record.abort_requested {
-            return self.owned_children(record.id, None);
+            return self.owned_live(record.id, None, true, None);
         }
         let TaskState::Waiting { on, policy, .. } = &record.state else {
             return Vec::new();
@@ -3875,7 +4528,7 @@ impl SchedulerInner {
     ) -> SessionResult<()> {
         self.load_scopes(false).await?;
         let overlay = overlay_of(tx);
-        if !self.owned_children(record.id, Some(&overlay)).is_empty() {
+        if self.has_owned_live(record.id, Some(&overlay), None) {
             tx.set_task(with_state(
                 record,
                 TaskState::Completing {
@@ -3935,7 +4588,7 @@ impl SchedulerInner {
             for record in candidates {
                 self.load_chain(parent_of(&record), Some(&overlay)).await?;
             }
-            if !self.owned_children(current.id(), Some(&overlay)).is_empty() {
+            if self.has_owned_live(current.id(), Some(&overlay), None) {
                 tx.set_task(with_state(
                     &progressed(&current.record),
                     TaskState::Completing {
@@ -4095,7 +4748,6 @@ impl SchedulerInner {
         snapshot: Arc<dyn RegistrySnapshot>,
     ) -> SessionResult<(Scheduling, Vec<TaskInspection>)> {
         self.load_scopes(false).await?;
-        let owned = self.owned_live(None);
         let records: Vec<TaskRecord> = self
             .live
             .lock()
@@ -4103,7 +4755,7 @@ impl SchedulerInner {
             .unwrap_or_default();
         let mut tasks = Vec::new();
         for record in records {
-            let state = self.inspect_task(&record, &snapshot, &owned);
+            let state = self.inspect_task(&record, &snapshot);
             tasks.push(TaskInspection { record, state });
         }
         let scheduling = if self.closing.load(Ordering::SeqCst) {
@@ -4120,7 +4772,6 @@ impl SchedulerInner {
         self: &Arc<Self>,
         record: &TaskRecord,
         snapshot: &Arc<dyn RegistrySnapshot>,
-        _owned: &BTreeMap<TaskId, Vec<TaskId>>,
     ) -> TaskInspectionState {
         let running = self
             .invocations
@@ -4875,7 +5526,7 @@ impl TaskRuntime for InvocationRuntime {
                 })
                 .unwrap_or(false);
             if should_keep {
-                let idle = inner.idle(Some(conversation_id));
+                let idle = inner.inactive(conversation_id);
                 if !idle {
                     if let Ok(mut contexts) = inner.contexts.lock() {
                         contexts.insert(

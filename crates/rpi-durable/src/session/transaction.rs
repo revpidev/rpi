@@ -439,6 +439,10 @@ pub struct Transaction {
     fork_source_conversation_ids: std::collections::BTreeSet<ConversationId>,
     fork_source_document_ids: std::collections::BTreeSet<DocumentId>,
     tasks: BTreeMap<TaskId, TransactionTask>,
+    /// The tasks in the order this transaction first touched them: the order
+    /// their records are written, so a publication follows the caller's
+    /// order (a chain finalizing bottom-up publishes its leaves first).
+    task_order: Vec<TaskId>,
     submissions: BTreeMap<SubmissionId, SubmissionRecord>,
     submission_changes: Vec<(SubmissionId, SubmissionChange)>,
     documents: Vec<DocumentEntry>,
@@ -459,6 +463,7 @@ impl Transaction {
             fork_source_conversation_ids: Default::default(),
             fork_source_document_ids: Default::default(),
             tasks: Default::default(),
+            task_order: Vec::new(),
             submissions: Default::default(),
             submission_changes: Default::default(),
             documents: Vec::new(),
@@ -1104,6 +1109,7 @@ impl Transaction {
             },
             memos: None,
         };
+        self.touch_task(id);
         self.tasks.entry(id).or_default().write = Some(TaskWrite {
             kind: TaskWriteKind::Create,
             record,
@@ -1238,6 +1244,7 @@ impl Transaction {
         } else {
             TaskWriteKind::Replace
         };
+        self.touch_task(stamped.id);
         let entry = self.tasks.entry(stamped.id).or_default();
         entry.write = Some(TaskWrite {
             kind,
@@ -1246,11 +1253,23 @@ impl Transaction {
         Ok(())
     }
 
-    /// Candidate records of the tasks this transaction created or replaced so far.
+    /// The order this transaction first touched its tasks.
+    fn touch_task(&mut self, id: TaskId) {
+        if !self.tasks.contains_key(&id) {
+            self.task_order.push(id);
+        }
+    }
+
+    /// Candidate records of the tasks this transaction created or replaced so
+    /// far, in the order the transaction first touched them.
     pub fn staged_tasks(&self) -> Vec<TaskRecord> {
-        self.tasks
-            .values()
-            .filter_map(|task| task.write.as_ref().map(|write| write.record.clone()))
+        self.task_order
+            .iter()
+            .filter_map(|id| {
+                self.tasks
+                    .get(id)
+                    .and_then(|task| task.write.as_ref().map(|write| write.record.clone()))
+            })
             .collect()
     }
 
@@ -1671,8 +1690,8 @@ impl Transaction {
                 value: value.clone(),
             });
         }
-        for task in self.tasks.values() {
-            if let Some(write) = &task.write {
+        for id in &self.task_order {
+            if let Some(write) = self.tasks.get(id).and_then(|task| task.write.as_ref()) {
                 writes.push(StorageWrite::Task {
                     value: write.record.clone(),
                 });
@@ -2083,6 +2102,7 @@ impl Transaction {
             .task(id, &self.context)
             .await?
             .map(|record| (*record).clone());
+        self.touch_task(id);
         self.tasks.entry(id).or_default().committed_read = Some(loaded.clone());
         Ok(loaded)
     }
