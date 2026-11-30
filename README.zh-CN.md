@@ -270,7 +270,7 @@ rpi auth logout <provider>   # 删除 provider 凭据
 | `crates/rpi-test-*` | Faux provider、测试环境辅助与原生插件 fixture |
 | `fixtures/` | 契约/对拍测试 fixtures（生成脚本 + golden 数据） |
 | `scripts/` | 开发脚本（上游 pin 校验、对拍 harness、catalog 刷新、发布工具） |
-| `external/` | 钉死的上游 submodule：`pi`（v1.7.0）、`pi-subagents`（v0.88.1）、`rpiv-mono`（v2.15.0）、`agent-smart-fetch`（v0.3.23）——见 `UPSTREAM.md` |
+| `external/` | 钉死的上游 submodule：`pi`（v1.7.0）、`pi-subagents`（v0.90.0）、`rpiv-mono`（v2.16.0）、`agent-smart-fetch`（v0.3.23）——见 `UPSTREAM.md` |
 | `vendor/syntect` | 构建期文法重写使用的 syntect 补丁 fork（见 `vendor/syntect/PATCHES.md`） |
 | `changes/` | 各版本发布说明（changelog 单一事实源） |
 | `docs/` | 公开协议/参考文档（`json-rpc.md`、`codemode.md`） |

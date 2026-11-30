@@ -101,8 +101,8 @@ it is in scope.
 1. **Upstream parity pin.** The behavioral gold standard is pinned in
    `UPSTREAM.md` (currently `fb0fe823`, Pi v1.7.0). Behavior changes that
    diverge from upstream require an ADR first (registered in the docs
-   repository). The red-line pins (`fb0fe823` / subagents `83cf25f8` /
-   smart-fetch `feb6da00` / rpiv-mono `ce6d3530`) move only via the documented
+   repository). The red-line pins (`fb0fe823` / subagents `f8248a7d` /
+   smart-fetch `feb6da00` / rpiv-mono `a410e921`) move only via the documented
    rebase process, never opportunistically. (mcp-adapter was removed from the
    pin set with ADR-0037, TE49.)
 2. **Quality gates are local and mandatory.** CI builds releases but is not
