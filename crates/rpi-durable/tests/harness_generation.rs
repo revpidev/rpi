@@ -6,6 +6,7 @@
 //! memory storage with a scripted provider (see `generation_support`).
 
 mod generation_support;
+mod session_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2672,56 +2673,208 @@ async fn fit_images_extension_fits_tool_result_images_to_the_model_limits() {
     opened.harness.close(&context()).await.expect("close");
 }
 
-/// Upstream `64c96d00d` "clean up provider resources when a harness closes"
-/// (#11961): `Harness.close()` releases the process-local provider resources
-/// of the provider session IDs its task runtimes used, after its invocations
-/// ended, and only those of the closing Harness.
+/// The provider session IDs released so far, through the process-global
+/// cleanup every Harness of this test binary shares: the tests read only what
+/// came after a mark, and look for their own session IDs.
+static RELEASED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn record(session: Option<&str>) {
+    RELEASED
+        .lock()
+        .unwrap()
+        .push(session.unwrap_or_default().to_string());
+}
+
+/// Whether `session_id` was released after `mark`.
+fn released_after(mark: usize, session_id: &str) -> bool {
+    RELEASED
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(mark)
+        .any(|released| released == session_id)
+}
+
+async fn provider_session_id(
+    harness: &rpi_durable::harness::HarnessImpl,
+    conversation: ConversationId,
+) -> String {
+    let value = harness
+        .session()
+        .snapshot(
+            &rpi_durable::harness::PROVIDER_DOC,
+            DocOwner::Conversation(conversation),
+            &context(),
+        )
+        .await
+        .expect("provider doc")
+        .expect("present");
+    let provider: rpi_durable::harness::ProviderState =
+        serde_json::from_value(serde_json::Value::Object(value)).expect("state");
+    provider.session_id
+}
+
+/// Upstream "cleans up provider session resources after running tasks join"
+/// (the join ordering) and the basic release at close.
 #[tokio::test]
 async fn closing_a_harness_releases_the_provider_resources_its_tasks_used() {
-    static RELEASED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    fn record(session: Option<&str>) {
-        RELEASED
-            .lock()
-            .unwrap()
-            .push(session.unwrap_or_default().to_string());
-    }
     rpi_ai::session_resources::register_session_resource_cleanup(record);
-    RELEASED.lock().unwrap().clear();
-
     let (models, _, _) = generation_support::test_models_with_recovery_log(vec![
         Script::Message(text_message("first", StopReason::Stop)),
         Script::Message(text_message("second", StopReason::Stop)),
     ]);
     let opened = open(Vec::new(), None, models).await;
+    let mark = RELEASED.lock().unwrap().len();
     let conversation = root_ready(&opened.harness).await;
     let submission = submit_input(&conversation, "go").await;
     submission.wait(&context()).await.expect("wait");
-    let provider: rpi_durable::harness::ProviderState = {
-        let value = opened
-            .harness
-            .session()
-            .snapshot(
-                &rpi_durable::harness::PROVIDER_DOC,
-                DocOwner::Conversation(conversation.id()),
-                &context(),
-            )
-            .await
-            .expect("provider doc")
-            .expect("present");
-        serde_json::from_value(serde_json::Value::Object(value)).expect("state")
-    };
+    let session_id = provider_session_id(&opened.harness, conversation.id()).await;
     assert!(
-        RELEASED.lock().unwrap().is_empty(),
+        !released_after(mark, &session_id),
         "nothing is released before close"
     );
     opened.harness.close(&context()).await.expect("close");
-    assert_eq!(
-        RELEASED.lock().unwrap().as_slice(),
-        std::slice::from_ref(&provider.session_id),
+    assert!(
+        released_after(mark, &session_id),
         "the Harness's provider session is released at close"
     );
     // Releasing again at a second close would be a no-op: the ids are cleared.
-    RELEASED.lock().unwrap().clear();
+    let before = RELEASED.lock().unwrap().len();
     let _ = opened.harness.close(&context()).await;
-    assert!(RELEASED.lock().unwrap().is_empty());
+    assert_eq!(RELEASED.lock().unwrap().len(), before);
+}
+
+/// Upstream "cleans up provider session resources when the Harness fails": a
+/// failed Session never runs `close()`, and still releases them.
+#[tokio::test]
+async fn a_failed_harness_releases_the_provider_resources_its_tasks_used() {
+    rpi_ai::session_resources::register_session_resource_cleanup(record);
+    let (models, _, _) = generation_support::test_models_with_recovery_log(vec![Script::Message(
+        text_message("ok", StopReason::Stop),
+    )]);
+    let storage = Arc::new(session_support::ControlledStorage::new());
+    let opened = open_with_storage(
+        Arc::clone(&storage) as Arc<dyn rpi_durable::types::Storage>,
+        Vec::new(),
+        None,
+        models,
+    )
+    .await;
+    let mark = RELEASED.lock().unwrap().len();
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "go").await;
+    submission.wait(&context()).await.expect("wait");
+    let session_id = provider_session_id(&opened.harness, conversation.id()).await;
+    storage.fail_next_commit(rpi_durable::errors::StorageError::message("disk gone"));
+    let id = conversation.id();
+    let failed = opened
+        .harness
+        .session()
+        .commit(
+            rpi_durable::session::commit_fn(move |tx| {
+                Box::pin(async move {
+                    tx.append_entry(
+                        id,
+                        EntryDraft {
+                            kind: "note".to_string(),
+                            model: None,
+                            data: None,
+                            head: None,
+                            edits: None,
+                        },
+                    )
+                    .await?;
+                    Ok(())
+                })
+            }),
+            &context(),
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    let closed = opened.harness.session().closed().await;
+    assert!(
+        matches!(closed, rpi_durable::session::SessionEnd::Failed { .. }),
+        "{closed:?}"
+    );
+    // The close listeners join the invocations and release the resources; no
+    // `close()` is called.
+    for _ in 0..2000 {
+        if released_after(mark, &session_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        released_after(mark, &session_id),
+        "the failed Harness's provider session is released"
+    );
+}
+
+/// Upstream "does not clean up provider session resources owned by another
+/// Harness": a Harness releases the IDs its own task runtimes used only.
+#[tokio::test]
+async fn closing_a_harness_leaves_the_provider_resources_of_another_harness_alone() {
+    rpi_ai::session_resources::register_session_resource_cleanup(record);
+    let (first_models, _, _) = generation_support::test_models_with_recovery_log(vec![
+        Script::Message(text_message("first root", StopReason::Stop)),
+        Script::Message(text_message("first child", StopReason::Stop)),
+    ]);
+    let (second_models, _, _) =
+        generation_support::test_models_with_recovery_log(vec![Script::Message(text_message(
+            "second",
+            StopReason::Stop,
+        ))]);
+    let first = open(Vec::new(), None, first_models).await;
+    let first_child = first
+        .harness
+        .create_conversation(
+            rpi_durable::harness::ConversationCreateOptions {
+                ownership: rpi_durable::session::ConversationOwnership::Ownerless,
+                agent: Some(rpi_durable::harness::AgentChange {
+                    model: Some(Some(rpi_durable::harness::ModelRef {
+                        provider: "test".to_string(),
+                        model_id: "test-model".to_string(),
+                    })),
+                    ..Default::default()
+                }),
+                init: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("child conversation");
+    let second = open(Vec::new(), None, second_models).await;
+    let first_child: Arc<dyn rpi_durable::harness::Conversation> = first_child;
+    let mark = RELEASED.lock().unwrap().len();
+    let first_root = root_ready(&first.harness).await;
+    submit_input(&first_root, "allocate first root")
+        .await
+        .wait(&context())
+        .await
+        .expect("wait");
+    submit_input(&first_child, "allocate first child")
+        .await
+        .wait(&context())
+        .await
+        .expect("wait");
+    let second_root = root_ready(&second.harness).await;
+    submit_input(&second_root, "allocate second")
+        .await
+        .wait(&context())
+        .await
+        .expect("wait");
+    let first_id = provider_session_id(&first.harness, first_root.id()).await;
+    let first_child_id = provider_session_id(&first.harness, first_child.id()).await;
+    let second_id = provider_session_id(&second.harness, second_root.id()).await;
+    assert_ne!(first_id, second_id);
+    assert_ne!(first_child_id, second_id);
+    first.harness.close(&context()).await.expect("close");
+    assert!(released_after(mark, &first_id));
+    assert!(released_after(mark, &first_child_id));
+    assert!(
+        !released_after(mark, &second_id),
+        "another Harness's session is not released"
+    );
+    second.harness.close(&context()).await.expect("close");
+    assert!(released_after(mark, &second_id));
 }

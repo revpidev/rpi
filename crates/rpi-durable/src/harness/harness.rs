@@ -475,29 +475,36 @@ impl HarnessImpl {
         // Stop invocations and write them back as pending before the Session
         // closes, so a close is not a crash.
         self.tasks.join().await?;
-        // Join task invocations before releasing provider resources, so none
-        // close while in use or outlive the Harness (upstream `beforeClose`;
-        // durable `64c96d00d`): a legacy provider WebSocket kept the process
-        // alive after close resolved. Scoped to this Harness, as another live
-        // Harness may own resources registered in the same process.
-        let session_ids = self.tasks.provider_session_ids();
-        if !session_ids.is_empty() {
-            for session_id in &session_ids {
-                if let Err(error) =
-                    rpi_ai::session_resources::cleanup_session_resources(Some(session_id))
-                {
-                    (self.report)(crate::harness::types::Report::new(
-                        crate::harness::types::ReportInfo::new(
-                            crate::harness::types::ReportKind::HostError,
-                        )
-                        .with_callback("models"),
-                        error.to_string(),
-                    ));
-                }
-            }
-            self.tasks.clear_provider_session_ids();
-        }
+        self.release_provider_resources();
         self.session.close(context).await
+    }
+
+    /// Release the process-local provider resources of the provider session
+    /// IDs this Harness's task runtimes used (upstream `beforeClose`, durable
+    /// `64c96d00d`): a legacy provider WebSocket kept the process alive after
+    /// close resolved. Must run after the invocations ended, so none close
+    /// while in use; scoped to this Harness, as another live Harness may own
+    /// resources registered in the same process; and again when the Session
+    /// fails, which never calls `close()`. Idempotent: the ids are cleared.
+    fn release_provider_resources(&self) {
+        let session_ids = self.tasks.provider_session_ids();
+        if session_ids.is_empty() {
+            return;
+        }
+        for session_id in &session_ids {
+            if let Err(error) =
+                rpi_ai::session_resources::cleanup_session_resources(Some(session_id))
+            {
+                (self.report)(crate::harness::types::Report::new(
+                    crate::harness::types::ReportInfo::new(
+                        crate::harness::types::ReportKind::HostError,
+                    )
+                    .with_callback("models"),
+                    error.to_string(),
+                ));
+            }
+        }
+        self.tasks.clear_provider_session_ids();
     }
 
     async fn create(
@@ -1332,6 +1339,22 @@ pub async fn open_harness_with_scheduler(
         conversation_views,
         closed: AtomicBool::new(false),
     });
+    // A failed Session never runs `close()`: its close listeners still join
+    // the invocations (the seal cancels them) and release the provider
+    // resources, as upstream fails into `close()` (upstream "cleans up provider
+    // session resources when the Harness fails").
+    {
+        let harness_for_close = Arc::clone(&harness);
+        harness.session.subscribe_close(Arc::new(move || {
+            let harness = Arc::clone(&harness_for_close);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = harness.tasks.join().await;
+                    harness.release_provider_resources();
+                });
+            }
+        }));
+    }
     if let Err(error) = harness.tasks.open(context).await {
         // The caller's context may be what failed open: close without it, and
         // rethrow the open error.
