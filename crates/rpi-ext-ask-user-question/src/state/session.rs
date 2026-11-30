@@ -29,8 +29,8 @@ use std::collections::VecDeque;
 use rpi_ext_host::interactive_ui::{
     Component, ComponentCursor, ComponentEvent, ComponentFrame, DisposeReason, DoneValue,
     HostCall as AbiHostCall, InteractiveUiError, MountBlockedKind, MountBlockedStatus,
-    MountOptions, edit_external, mount_component,
-    poll_component, render_component, set_component_hidden,
+    MountOptions, edit_external, mount_component, poll_component, render_component,
+    set_component_hidden,
 };
 use serde_json::{Value, json};
 
