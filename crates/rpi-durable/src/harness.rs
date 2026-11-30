@@ -95,7 +95,7 @@ pub use submissions::{SubmissionHandle, Submissions, admit_submission, is_settle
 pub use task_graph::{TaskGraph, TaskGraphNode, TaskGraphState, TaskGraphView, TaskGraphWatch};
 pub use tool::{
     NESTED_CALL_DOC, NestedCallKind, NestedCallState, ToolCheckpoint, ToolTask, ToolTaskInput,
-    ToolTaskResult, append_tool_result, harness_error,
+    ToolTaskResult, append_tool_result, gated_call, harness_error, keeps_children,
 };
 pub use transcript::{ConversationTranscript, EntryLoader, TranscriptItem, TranscriptView};
 pub use types::{

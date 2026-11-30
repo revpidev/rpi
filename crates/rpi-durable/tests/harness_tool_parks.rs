@@ -9,375 +9,24 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rpi_ai::types::{Message, Tool as AiTool};
 use rpi_durable::chord::context::Context;
 use rpi_durable::chord::json::{JsonObject, JsonValue};
 use rpi_durable::harness::{
-    BoxFuture, Extension, Harness, HarnessImpl, HarnessSettings, LIVE_DOC, NestedCallOptions,
-    RestartLimit, ToolExecuteError, ToolExecutionApi, ToolPark, ToolRegistration, ToolReplay,
-    ToolReturned, wrap_tool,
+    Extension, Harness, HarnessSettings, NestedCallOptions, RestartLimit, ToolExecuteError,
+    ToolExecutionApi, ToolPark, ToolRegistration, ToolReplay, ToolReturned, wrap_tool,
 };
 use rpi_durable::ids::{Task, TaskId, id_from_number};
-use rpi_durable::session::DocOwner;
 use rpi_durable::storage::MemoryStorage;
-use rpi_durable::types::{EntryRecord, Storage, TaskOutcome, TaskState};
-use rpi_durable::{SignalDefinition, WakeReason, define_signal};
+use rpi_durable::types::{Storage, TaskOutcome, TaskState};
 
 use generation_support::{
-    Opened, Script, context, entries, open_with_storage, open_with_storage_and_env,
-    open_with_timing, root_ready, submit_input, test_models, text_message, tool_use_message,
+    CancelFn, ClosureTool, DONE_SIGNAL, ExecuteFn, Run, SessionCancelled, WakeReason,
+    call_then_done, cancel_fn, context, done, done_key, done_only, empty_result, entries,
+    execute_fn, extension, live_state, open_parks, open_parks_with_settings, parked_task, results,
+    root_ready, signal_tool, slot_of, status_str, submit_input, temp_dir, test_models, text,
+    text_message, text_output, tool, tool_use_message, wait_for,
 };
-
-static DONE_SIGNAL: std::sync::LazyLock<rpi_durable::signals::SignalToken> =
-    std::sync::LazyLock::new(|| {
-        define_signal(SignalDefinition::new(
-            "test.done",
-            1,
-            serde_json::json!({
-                "type": "object",
-                "required": ["text"],
-                "properties": { "text": { "type": "string" } }
-            }),
-        ))
-        .expect("valid definition")
-    });
-
-fn done_key(key: &str) -> rpi_durable::signals::SignalKey {
-    DONE_SIGNAL.key(key).expect("key")
-}
-
-fn done(text: &str) -> JsonValue {
-    serde_json::json!({ "text": text })
-}
-
-type ExecuteFn = Arc<
-    dyn for<'a> Fn(
-            JsonObject,
-            &'a dyn ToolExecutionApi,
-            &'a Context,
-        ) -> BoxFuture<'a, Result<ToolReturned, ToolExecuteError>>
-        + Send
-        + Sync,
->;
-type CancelFn = Arc<
-    dyn for<'a> Fn(
-            JsonObject,
-            &'a dyn ToolExecutionApi,
-            &'a Context,
-        ) -> BoxFuture<'a, Result<(), ToolExecuteError>>
-        + Send
-        + Sync,
->;
-
-/// Wrap a closure as an [`ExecuteFn`] (the explicit higher-ranked bound lets
-/// the closure return a future borrowing its api and context).
-fn execute_fn<F>(f: F) -> ExecuteFn
-where
-    F: for<'a> Fn(
-            JsonObject,
-            &'a dyn ToolExecutionApi,
-            &'a Context,
-        ) -> BoxFuture<'a, Result<ToolReturned, ToolExecuteError>>
-        + Send
-        + Sync
-        + 'static,
-{
-    Arc::new(f)
-}
-
-/// Wrap a closure as a [`CancelFn`].
-fn cancel_fn<F>(f: F) -> CancelFn
-where
-    F: for<'a> Fn(
-            JsonObject,
-            &'a dyn ToolExecutionApi,
-            &'a Context,
-        ) -> BoxFuture<'a, Result<(), ToolExecuteError>>
-        + Send
-        + Sync
-        + 'static,
-{
-    Arc::new(f)
-}
-
-/// A tool whose `execute` and `cancel` are closures.
-struct ClosureTool {
-    execute: ExecuteFn,
-    cancel: Option<CancelFn>,
-}
-
-#[async_trait::async_trait]
-impl rpi_durable::harness::ToolExecute for ClosureTool {
-    async fn execute(
-        &self,
-        args: JsonObject,
-        api: &dyn ToolExecutionApi,
-        context: &Context,
-    ) -> Result<ToolReturned, ToolExecuteError> {
-        (self.execute)(args, api, context).await
-    }
-
-    async fn cancel(
-        &self,
-        args: JsonObject,
-        api: &dyn ToolExecutionApi,
-        context: &Context,
-    ) -> Result<(), ToolExecuteError> {
-        match &self.cancel {
-            Some(cancel) => cancel(args, api, context).await,
-            None => Ok(()),
-        }
-    }
-}
-
-/// Build a tool named `name` with the given body, replay policy and cancel.
-fn tool(
-    name: &str,
-    execute: ExecuteFn,
-    replay: ToolReplay,
-    cancel: Option<CancelFn>,
-) -> ToolRegistration {
-    ToolRegistration {
-        tool: AiTool {
-            name: name.to_string(),
-            description: name.to_string(),
-            parameters: serde_json::json!({ "type": "object", "properties": {} }),
-            constrained_sampling: None,
-        },
-        replay,
-        execution_mode: None,
-        prepare_arguments: None,
-        output_limits: None,
-        structured_output_schema: None,
-        callers: None,
-        deferred: false,
-        execute: Arc::new(ClosureTool { execute, cancel }),
-    }
-}
-
-fn extension(name: &str, tools: Vec<ToolRegistration>) -> Extension {
-    Extension {
-        name: name.to_string(),
-        tools,
-        ..Extension::default()
-    }
-}
-
-fn text_output(text: &str) -> ToolReturned {
-    ToolReturned::Result(rpi_durable::harness::ToolExecutionResult {
-        output: Some(vec![rpi_ai::types::ToolResultContent::Text(
-            rpi_ai::types::TextContent {
-                text: text.to_string(),
-                text_signature: None,
-            },
-        )]),
-        ..Default::default()
-    })
-}
-
-fn empty_result() -> ToolReturned {
-    ToolReturned::Result(rpi_durable::harness::ToolExecutionResult::default())
-}
-
-/// What one run of a parking tool saw.
-#[derive(Debug, Clone, PartialEq)]
-struct Run {
-    wake: Option<WakeReason>,
-    checkpoint: Option<JsonValue>,
-}
-
-/// A tool that reports, then parks on `DONE_SIGNAL` until `done` holds a value,
-/// and answers with it.
-fn signal_tool(runs: Arc<Mutex<Vec<Run>>>, cancel: Option<CancelFn>) -> ToolRegistration {
-    tool(
-        "ci",
-        execute_fn(
-            move |_args: JsonObject, api: &dyn ToolExecutionApi, ctx: &Context| {
-                let runs = Arc::clone(&runs);
-                Box::pin(async move {
-                    runs.lock().unwrap().push(Run {
-                        wake: api.wake().cloned(),
-                        checkpoint: api.checkpoint().cloned(),
-                    });
-                    let state = api.read_signal(&DONE_SIGNAL, "done", ctx).await?;
-                    if let Some(rpi_durable::signals::SignalState::Value { value }) = state {
-                        let text = value
-                            .get("text")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        return Ok(text_output(&text));
-                    }
-                    api.output(b"started\n", None).expect("output");
-                    api.diagnostic(rpi_durable::harness::ToolDiagnostic {
-                        severity: rpi_durable::harness::DiagnosticSeverity::Info,
-                        message: format!("run {}", runs.lock().unwrap().len()),
-                        code: None,
-                    });
-                    let build = runs.lock().unwrap().len() as u64;
-                    api.details(serde_json::json!({ "build": build }), ctx)
-                        .await
-                        .map_err(|error| -> ToolExecuteError { Box::new(error) })?;
-                    Ok(ToolReturned::Park(ToolPark::Sleep {
-                        checkpoint: Some(serde_json::json!({ "build": build })),
-                        until: None,
-                        signals: Some(vec![done_key("done")]),
-                    }))
-                })
-            },
-        ),
-        ToolReplay::Unsafe,
-        cancel,
-    )
-}
-
-/// Poll `condition` until it holds, for at most about 5 s.
-async fn wait_for<F, Fut>(mut condition: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    for _ in 0..1_000 {
-        if condition().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("condition did not hold in time");
-}
-
-async fn open(extensions: Vec<Extension>, models: rpi_ai::models::Models) -> Opened {
-    let opened = open_with_storage(Arc::new(MemoryStorage::new()), extensions, None, models).await;
-    opened.harness.resume().expect("resume");
-    opened
-}
-
-async fn open_with_settings(
-    extensions: Vec<Extension>,
-    settings: HarnessSettings,
-    models: rpi_ai::models::Models,
-) -> Opened {
-    let opened = open_with_storage(
-        Arc::new(MemoryStorage::new()),
-        extensions,
-        Some(settings),
-        models,
-    )
-    .await;
-    opened.harness.resume().expect("resume");
-    opened
-}
-
-/// The first tool slot of the root conversation.
-async fn slot_of(
-    harness: &Arc<HarnessImpl>,
-    root: &rpi_durable::ids::ConversationId,
-) -> Option<rpi_durable::harness::ToolSlot> {
-    live_state(harness, root)
-        .await
-        .tools
-        .and_then(|slots| slots.into_iter().next())
-}
-
-async fn live_state(
-    harness: &Arc<HarnessImpl>,
-    root: &rpi_durable::ids::ConversationId,
-) -> rpi_durable::harness::LiveState {
-    let live = harness
-        .session()
-        .snapshot(&LIVE_DOC, DocOwner::Conversation(*root), &context())
-        .await
-        .expect("snapshot");
-    serde_json::from_value(JsonValue::Object(live.unwrap_or_default())).expect("live")
-}
-
-/// The tool task of the first slot, once it is `status`.
-async fn parked_task(
-    harness: &Arc<HarnessImpl>,
-    root: &rpi_durable::ids::ConversationId,
-    status: rpi_durable::harness::ToolSlotStatus,
-) -> TaskId {
-    let id: Arc<Mutex<Option<TaskId>>> = Arc::new(Mutex::new(None));
-    wait_for(|| {
-        let id = Arc::clone(&id);
-        async move {
-            let Some(slot) = slot_of(harness, root).await else {
-                return false;
-            };
-            let Some(task_id) = slot.task_id else {
-                return false;
-            };
-            if slot.progress.status != status {
-                return false;
-            }
-            let record = harness
-                .get_task(task_id, &context())
-                .await
-                .expect("task")
-                .expect("present");
-            let parked = record.status().as_str() == status.as_str();
-            *id.lock().unwrap() = Some(task_id);
-            parked
-        }
-    })
-    .await;
-    id.lock().unwrap().expect("parked task")
-}
-
-/// The tool result messages of every `pi.tool-result` entry.
-fn results(entries: &[EntryRecord]) -> Vec<rpi_ai::types::ToolResultMessage> {
-    let mut found = Vec::new();
-    for entry in entries {
-        let Some(messages) = &entry.model else {
-            continue;
-        };
-        for message in messages {
-            if let Message::ToolResult(result) = message {
-                found.push(result.clone());
-            }
-        }
-    }
-    found
-}
-
-fn text(message: &rpi_ai::types::ToolResultMessage) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|item| match item {
-            rpi_ai::types::ToolResultContent::Text(text) => Some(text.text.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-fn status_str(status: rpi_durable::harness::ToolSlotStatus) -> &'static str {
-    match status {
-        rpi_durable::harness::ToolSlotStatus::Pending => "pending",
-        rpi_durable::harness::ToolSlotStatus::Running => "running",
-        rpi_durable::harness::ToolSlotStatus::Sleeping => "sleeping",
-        rpi_durable::harness::ToolSlotStatus::Waiting => "waiting",
-        rpi_durable::harness::ToolSlotStatus::Done => "done",
-    }
-}
-
-/// The first scripted reply: a tool call to `name` with id `c1`; then `done`.
-/// A scripted model with only the final `done` reply, for the process that
-/// takes over a conversation whose tool call already happened.
-fn done_only() -> rpi_ai::models::Models {
-    test_models(vec![Script::Message(text_message(
-        "done",
-        rpi_ai::types::StopReason::Stop,
-    ))])
-}
-
-fn call_then_done(name: &str) -> rpi_ai::models::Models {
-    test_models(vec![
-        Script::Message(tool_use_message(name, "c1", serde_json::json!({}))),
-        Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
-    ])
-}
+use generation_support::{Script, open_with_storage, open_with_storage_and_env, open_with_timing};
 
 // ---------------------------------------------------------------------------
 // parking on a signal
@@ -387,7 +36,7 @@ fn call_then_done(name: &str) -> rpi_ai::models::Models {
 async fn parking_on_a_signal_holds_no_invocation_shows_the_slot_sleeping_and_runs_again_once_woken()
 {
     let runs = Arc::new(Mutex::new(Vec::new()));
-    let opened = open(
+    let opened = open_parks(
         vec![extension(
             "test",
             vec![signal_tool(Arc::clone(&runs), None)],
@@ -607,19 +256,6 @@ async fn stays_parked_across_reopen_running_no_tool_code_and_wakes_on_a_later_de
     assert_eq!(runs.lock().unwrap().len(), 2);
     second.harness.close(&context()).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn temp_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rpi-durable-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
 }
 
 // ---------------------------------------------------------------------------
@@ -848,7 +484,7 @@ async fn waits_for_a_child_it_owns_with_policy_any_and_runs_again_with_the_ended
     };
     let mut test = extension("test", vec![spawn]);
     test.tasks = vec![Arc::new(ChildTask) as rpi_durable::harness::AnyTask];
-    let opened = open(vec![test], call_then_done("spawn")).await;
+    let opened = open_parks(vec![test], call_then_done("spawn")).await;
     let conversation = root_ready(&opened.harness).await;
     let submission = submit_input(&conversation, "go").await;
     parked_task(
@@ -923,7 +559,7 @@ async fn ends_the_call_with_an_invalid_park_result_through_after_tool_and_fails_
             ToolReplay::Unsafe,
             None,
         );
-        let opened = open(
+        let opened = open_parks(
             vec![extension("test", vec![returned])],
             call_then_done(name),
         )
@@ -970,7 +606,7 @@ async fn ends_a_call_that_sleeps_again_on_the_key_that_woke_it_with_invalid_park
             None,
         )
     };
-    let opened = open(
+    let opened = open_parks(
         vec![extension("test", vec![again])],
         call_then_done("again"),
     )
@@ -1104,7 +740,7 @@ async fn cancel_runs_also_under_restart_limit_1_and_a_throw_from_it_is_reported_
             },
         ) as CancelFn
     };
-    let opened = open_with_settings(
+    let opened = open_parks_with_settings(
         vec![extension(
             "test",
             vec![signal_tool(Arc::new(Mutex::new(Vec::new())), Some(cancel))],
@@ -1201,7 +837,7 @@ async fn cancel_runs_after_an_abort_that_cut_off_a_woken_run_which_cleans_up_thr
             },
         ) as CancelFn
     };
-    let opened = open(
+    let opened = open_parks(
         vec![extension(
             "test",
             vec![tool("ci", execute, ToolReplay::Unsafe, Some(cancel))],
@@ -1239,16 +875,6 @@ async fn cancel_runs_after_an_abort_that_cut_off_a_woken_run_which_cleans_up_thr
     opened.harness.close(&context()).await.unwrap();
 }
 
-/// An error a tool returns once its invocation is cancelled.
-#[derive(Debug)]
-struct SessionCancelled;
-impl std::fmt::Display for SessionCancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("cancelled")
-    }
-}
-impl std::error::Error for SessionCancelled {}
-
 #[tokio::test]
 async fn cancel_does_not_run_for_a_parked_call_whose_tool_is_gone_and_the_abort_is_reported() {
     let cancels = Arc::new(Mutex::new(Vec::new()));
@@ -1271,7 +897,7 @@ async fn cancel_does_not_run_for_a_parked_call_whose_tool_is_gone_and_the_abort_
         "test",
         vec![signal_tool(Arc::new(Mutex::new(Vec::new())), Some(cancel))],
     );
-    let opened = open(vec![test.clone()], call_then_done("ci")).await;
+    let opened = open_parks(vec![test.clone()], call_then_done("ci")).await;
     let conversation = root_ready(&opened.harness).await;
     let submission = submit_input(&conversation, "go").await;
     parked_task(
@@ -1346,7 +972,7 @@ async fn cancel_runs_in_the_run_itself_when_the_parks_commit_finds_the_call_abor
             },
         ) as CancelFn
     };
-    let opened = open(
+    let opened = open_parks(
         vec![extension(
             "test",
             vec![tool("race", execute, ToolReplay::Unsafe, Some(cancel))],
@@ -1406,7 +1032,7 @@ async fn cancel_runs_in_the_run_itself_when_the_parks_commit_finds_the_call_abor
 async fn ends_a_woken_call_whose_tool_is_gone_with_tool_unavailable_failed_and_reports_it() {
     let runs = Arc::new(Mutex::new(Vec::new()));
     let test = extension("test", vec![signal_tool(Arc::clone(&runs), None)]);
-    let opened = open(vec![test.clone()], call_then_done("ci")).await;
+    let opened = open_parks(vec![test.clone()], call_then_done("ci")).await;
     let conversation = root_ready(&opened.harness).await;
     let submission = submit_input(&conversation, "go").await;
     let id = parked_task(
@@ -1737,7 +1363,7 @@ async fn wrappers_pass_a_bases_park_through_and_a_park_of_their_own_is_invalid()
     for own in [false, true] {
         let runs = Arc::new(Mutex::new(Vec::new()));
         let base = signal_tool(Arc::clone(&runs), None);
-        let opened = open(
+        let opened = open_parks(
             vec![extension("test", vec![base.clone()]), wrapper(&base, own)],
             call_then_done("ci"),
         )
@@ -1813,7 +1439,7 @@ async fn wrappers_accept_one_park_value_its_base_returns_to_calls_running_at_onc
         Script::Message(message),
         Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
     ]);
-    let opened = open(
+    let opened = open_parks(
         vec![
             extension("test", vec![base.clone()]),
             Extension {
@@ -1900,7 +1526,7 @@ async fn wrappers_refuse_a_park_the_wrapper_kept_from_an_earlier_run_instead_of_
             }
         })
     };
-    let opened = open(
+    let opened = open_parks(
         vec![
             extension("test", vec![base.clone()]),
             Extension {

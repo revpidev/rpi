@@ -443,6 +443,40 @@ impl TaskDefinition for ToolTask {
     }
 }
 
+/// Whether a sleeping task is a tool call parked at its gates, before its
+/// intent (spec suspendable §5.2): the registry, and every open, wake it, so
+/// the gates installed then decide (upstream `gatedCall`).
+pub fn gated_call(record: &TaskRecord) -> bool {
+    record.kind == TOOL_TASK_NAME
+        && matches!(record.state, TaskState::Sleeping { .. })
+        && checkpoint_phase(record) == Some("call")
+}
+
+/// The `phase` of a tool task's checkpoint; `None` once it holds or has its
+/// outcome.
+fn checkpoint_phase(record: &TaskRecord) -> Option<&str> {
+    match &record.state {
+        TaskState::Pending { checkpoint, .. }
+        | TaskState::Running { checkpoint, .. }
+        | TaskState::Waiting { checkpoint, .. }
+        | TaskState::Sleeping { checkpoint, .. } => {
+            checkpoint.get("phase").and_then(JsonValue::as_str)
+        }
+        TaskState::Completing { .. } | TaskState::Terminal { .. } => None,
+    }
+}
+
+/// Whether a task's `abandonOnRestart` children survive a restart (spec
+/// suspendable §2.5): it is a tool call that was not cut off while running,
+/// parked or not started yet, whatever its status (upstream `keepsChildren`).
+pub fn keeps_children(record: &TaskRecord) -> bool {
+    if record.kind != TOOL_TASK_NAME {
+        return false;
+    }
+    // A tool task's checkpoint; absent once it holds or has its outcome.
+    matches!(checkpoint_phase(record), Some("call" | "parked"))
+}
+
 /// The tool whose output limits bound a hooks' result: the called tool, or
 /// `None` when it, or the agent, fails to resolve, and for an unoffered call,
 /// which never resolves its name (upstream `toolForLimits`).

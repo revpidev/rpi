@@ -808,6 +808,7 @@ impl SchedulerInner {
             }
             scans.push(records);
         }
+        let mut abandoned: Vec<TaskRecord> = Vec::new();
         for records in scans {
             for record in records {
                 let mut record = record;
@@ -817,10 +818,11 @@ impl SchedulerInner {
                     resumed.insert(record.id);
                 }
                 // A task its creator awaited only in memory is abandoned after a
-                // restart: it is marked below, after the crash count, so that the
+                // restart: it is marked below, after every record is loaded, so
+                // that its owner can keep it (spec suspendable §2.5) and the
                 // mark's fresh count is the one the record ends with (upstream
                 // counts first and marks in the first reservation pass).
-                let abandoned = !self.session.is_read_only()
+                let is_abandoned = !self.session.is_read_only()
                     && record.abandon_on_restart
                     && !record.abort_requested;
                 if !self.session.is_read_only()
@@ -842,13 +844,8 @@ impl SchedulerInner {
                     tx.set_task(pending.clone())?;
                     record = pending;
                 }
-                // Mark it `restart` so its abort handler runs instead of a phase,
-                // and let the cascade reach its owned work. The mark starts the
-                // restart count over: it now counts cut-offs of the handler.
-                if abandoned {
-                    record = with_abort_mark(&record, Some("restart"));
-                    tx.set_task(record.clone())?;
-                    self.cascade_pending.store(true, Ordering::SeqCst);
+                if is_abandoned {
+                    abandoned.push(record.clone());
                 }
                 if let Ok(mut live) = self.live.lock() {
                     live.insert(record.id, record.clone());
@@ -871,6 +868,30 @@ impl SchedulerInner {
                     set.insert(record.id);
                 }
             }
+        }
+        // Mark it `restart` so its abort handler runs instead of a phase, and
+        // let the cascade reach its owned work. The mark starts the restart
+        // count over: it now counts cut-offs of the handler. The
+        // `abandonOnRestart` children of an owner that keeps them survive
+        // (spec suspendable §2.5): a tool call that was not cut off while
+        // running, parked or not started yet.
+        for record in abandoned {
+            let kept = record.owner.is_some_and(|owner| {
+                self.live
+                    .lock()
+                    .ok()
+                    .and_then(|live| live.get(&owner).cloned())
+                    .is_some_and(|owner| crate::harness::tool::keeps_children(&owner))
+            });
+            if kept {
+                continue;
+            }
+            let marked = with_abort_mark(&record, Some("restart"));
+            tx.set_task(marked.clone())?;
+            if let Ok(mut live) = self.live.lock() {
+                live.insert(marked.id, marked);
+            }
+            self.cascade_pending.store(true, Ordering::SeqCst);
         }
         Ok(())
     }
