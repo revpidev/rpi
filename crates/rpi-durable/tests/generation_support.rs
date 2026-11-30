@@ -692,6 +692,7 @@ pub async fn submit_input(
                 when_busy: None,
                 when_idle: None,
                 entry: None,
+                on_abort: None,
             }),
             &context(),
         )

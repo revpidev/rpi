@@ -1868,6 +1868,7 @@ async fn queue_steering(
                     when_busy: Some(rpi_durable::harness::WhenBusy::Steer),
                     when_idle: None,
                     entry: None,
+                    on_abort: None,
                 },
             ),
             &context(),
@@ -2142,6 +2143,7 @@ async fn queue_follow_up(
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
                 entry: None,
+                on_abort: None,
             }),
             &context(),
         )
@@ -2265,4 +2267,213 @@ async fn after_failed_run_keep_leaves_the_queue() {
         queued.status(&context()).await.expect("status").status(),
         "queued"
     );
+}
+
+// ---------------------------------------------------------------------------
+// onAbort: "keep" (durable `e67aa1a4e` @ fb0fe823)
+// ---------------------------------------------------------------------------
+
+/// Text of every `pi.user` entry, in order.
+fn user_texts(entries: &[EntryRecord]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for entry in entries {
+        let Some(messages) = &entry.model else {
+            continue;
+        };
+        for message in messages {
+            if let rpi_ai::types::Message::User(user) = message
+                && let rpi_ai::types::UserContent::Text(text) = &user.content
+            {
+                texts.push(text.clone());
+            }
+        }
+    }
+    texts
+}
+
+async fn inbox_items(
+    harness: &Arc<rpi_durable::harness::HarnessImpl>,
+    conversation_id: ConversationId,
+) -> Vec<rpi_durable::harness::InboxItem> {
+    let value = harness
+        .session()
+        .snapshot(
+            &rpi_durable::harness::INBOX_DOC,
+            DocOwner::Conversation(conversation_id),
+            &context(),
+        )
+        .await
+        .expect("inbox")
+        .expect("present");
+    let state: rpi_durable::harness::InboxState =
+        serde_json::from_value(serde_json::Value::Object(value)).expect("inbox state");
+    state.items
+}
+
+async fn submit_with(
+    conversation: &Arc<dyn rpi_durable::harness::Conversation>,
+    content: &str,
+    when_busy: Option<rpi_durable::harness::WhenBusy>,
+    on_abort: Option<rpi_durable::harness::InputOnAbort>,
+) -> Arc<dyn rpi_durable::harness::Submission> {
+    conversation
+        .submit(
+            rpi_durable::harness::SubmissionDraft::Input(
+                rpi_durable::harness::InputSubmissionDraft {
+                    request_id: None,
+                    content: rpi_ai::types::UserContent::Text(content.to_string()),
+                    when_busy,
+                    when_idle: None,
+                    entry: None,
+                    on_abort,
+                },
+            ),
+            &context(),
+        )
+        .await
+        .expect("submit")
+}
+
+async fn wait_for_run(
+    opened: &generation_support::Opened,
+    conversation_id: ConversationId,
+) -> TaskId {
+    for _ in 0..400 {
+        if let Some(task_id) = run_task_id(opened, conversation_id).await {
+            return task_id;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("run did not start");
+}
+
+/// upstream: "keeps onAbort: keep inputs queued through a conversation abort; the next input places them".
+#[tokio::test]
+async fn on_abort_keep_survives_a_conversation_abort_and_the_next_input_places_it() {
+    let first_gate = Arc::new(tokio::sync::Notify::new());
+    let fourth_gate = Arc::new(tokio::sync::Notify::new());
+    let (models, _, _) = generation_support::test_models_with_recovery_log(vec![
+        Script::GatedMessage {
+            message: text_message("first", StopReason::Stop),
+            gate: Arc::clone(&first_gate),
+        },
+        Script::Message(text_message("second", StopReason::Stop)),
+        Script::Message(text_message("third", StopReason::Stop)),
+        Script::GatedMessage {
+            message: text_message("fourth", StopReason::Stop),
+            gate: Arc::clone(&fourth_gate),
+        },
+    ]);
+    let opened = open(Vec::new(), None, models).await;
+    let conversation = root_ready(&opened.harness).await;
+    let input = submit_input(&conversation, "a").await;
+    let _first = wait_for_run(&opened, conversation.id()).await;
+    let withdrawn = submit_with(&conversation, "w", None, None).await;
+    let kept = submit_with(
+        &conversation,
+        "k",
+        Some(rpi_durable::harness::WhenBusy::FollowUp),
+        Some(rpi_durable::harness::InputOnAbort::Keep),
+    )
+    .await;
+    conversation
+        .abort(
+            &context(),
+            rpi_durable::harness::types::ConversationAbortOptions { background: false },
+        )
+        .await
+        .expect("abort");
+    // The scripted provider does not cancel its stream: end it so the
+    // aborted run finishes, as an aborted fetch would.
+    first_gate.notify_one();
+    for settled in [
+        withdrawn.wait(&context()).await,
+        input.wait(&context()).await,
+    ] {
+        match input_status(&settled.expect("wait")) {
+            Some(InputSubmissionStatus::Unanswered { reason, .. }) => assert_eq!(reason, "aborted"),
+            other => panic!("expected Unanswered(aborted), got {other:?}"),
+        }
+    }
+    // Kept as a failed run keeps its queue: still queued, no run started for it.
+    let items = inbox_items(&opened.harness, conversation.id()).await;
+    assert_eq!(items.len(), 1, "only the kept input stays: {items:?}");
+    assert_eq!(items[0].mode(), "followUp");
+    assert_eq!(
+        items[0].on_abort(),
+        Some(rpi_durable::harness::InputOnAbort::Keep)
+    );
+    assert!(
+        matches!(
+            kept.status(&context()).await.expect("status"),
+            SubmissionRecord::Input {
+                status: InputSubmissionStatus::Queued,
+                ..
+            }
+        ),
+        "the kept input is still queued"
+    );
+    // The next input queues behind it and places it first (one follow-up at a time: a run each).
+    let next = submit_input(&conversation, "n").await;
+    assert!(
+        matches!(
+            kept.wait(&context()).await.expect("wait"),
+            SubmissionRecord::Input {
+                status: InputSubmissionStatus::Done { .. },
+                ..
+            }
+        ),
+        "the kept input is answered"
+    );
+    assert!(
+        matches!(
+            next.wait(&context()).await.expect("wait"),
+            SubmissionRecord::Input {
+                status: InputSubmissionStatus::Done { .. },
+                ..
+            }
+        ),
+        "the next input is answered"
+    );
+    // "a" was placed before its run aborted; "w" was withdrawn and never placed.
+    let texts = user_texts(&entries(&conversation).await);
+    assert_eq!(
+        texts,
+        ["a", "k", "n"],
+        "the kept input is placed before the next one"
+    );
+    // The explicit withdrawal still withdraws a kept input.
+    let _running = submit_input(&conversation, "b").await;
+    let _busy = wait_for_run(&opened, conversation.id()).await;
+    let explicit = submit_with(
+        &conversation,
+        "e",
+        None,
+        Some(rpi_durable::harness::InputOnAbort::Keep),
+    )
+    .await;
+    assert_eq!(
+        opened
+            .harness
+            .abort_submission(explicit.id(), &context(), Some(conversation.id()))
+            .await
+            .expect("explicit abort"),
+        rpi_durable::harness::types::SubmissionAbortResult::Aborted
+    );
+    assert!(matches!(
+        explicit.wait(&context()).await.expect("wait"),
+        SubmissionRecord::Input {
+            status: InputSubmissionStatus::Unanswered { .. },
+            ..
+        }
+    ));
+    fourth_gate.notify_one();
+    conversation
+        .abort(
+            &context(),
+            rpi_durable::harness::types::ConversationAbortOptions { background: false },
+        )
+        .await
+        .expect("final abort");
+    opened.harness.close(&context()).await.expect("close");
 }

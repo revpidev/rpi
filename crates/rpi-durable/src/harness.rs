@@ -68,7 +68,7 @@ pub use harness::{
 pub use inbox::{
     Boundary, BoundaryAt, BoundaryResult, INBOX_DOC, InboxItem, InboxState, QueueModes,
     apply_boundary, entry_from_json, entry_to_json, is_stale, prepare_boundary, remove_inbox_item,
-    withdraw_queued_inputs,
+    withdraw_aborted_inputs, withdraw_queued_inputs,
 };
 pub use json::{assign_json, assign_json_index, json_equal};
 pub use live::{
@@ -103,19 +103,20 @@ pub use types::{
     ConversationHandle, ConversationInit, DeferredOption, DeferredWindow, EnvFactory, EnvTarget,
     ExecutionEnv, Extension, ExtensionsChange, ExtensionsEdit, ExtensionsSelection,
     GenerationHooks, Harness, HarnessInspection, HarnessOptions, HarnessSettings, HookApi,
-    HookHandlers, HookRegistration, InputEntry, InputSubmissionDraft, Migration, ModelRef,
-    ModelToolsChange, ModelToolsSelection, ModelsSource, NestedCallOptions, NestedCallParent,
-    NestedToolExecutionResult, NextTaskState, PromptInput, PromptRender, PromptSection,
-    ProviderRequest, QueueMode, Registry, RegistryError, RegistryListener, RegistryReader,
-    RegistrySnapshot, Report, ReportFn, ReportFrom, ReportInfo, ReportKind, ReportTask,
-    RequestMessages, RestartLimit, RetainedOutput, RootOptions, RunEndReason, RunEndTask,
-    RunEndTasks, RunSummary, RunningTask, Scheduling, SetTimer, Settings, SettingsSource,
-    SettledSubmissionRecord, SettledTask, Submission, SubmissionAbort, SubmissionAbortResult,
-    SubmissionDraft, TaskAbort, TaskCommitFn, TaskDefinition, TaskInspection, TaskInspectionState,
-    TaskRuntime, TimerDisarm, TimerOptions, ToolCaller, ToolCommitFn, ToolControl, ToolDiagnostic,
-    ToolExecute, ToolExecuteError, ToolExecutionApi, ToolExecutionMode, ToolExecutionResult,
-    ToolHookCall, ToolHooks, ToolRegistration, ToolReplay, ToolsChange, ToolsSelection, UserInput,
-    Wake, WakeFn, WhenBusy, WhenIdle, Wrap, WriteSubmissionDraft,
+    HookHandlers, HookRegistration, InputEntry, InputOnAbort, InputSubmissionDraft, Migration,
+    ModelRef, ModelToolsChange, ModelToolsSelection, ModelsSource, NestedCallOptions,
+    NestedCallParent, NestedToolExecutionResult, NextTaskState, PromptInput, PromptRender,
+    PromptSection, ProviderRequest, QueueMode, Registry, RegistryError, RegistryListener,
+    RegistryReader, RegistrySnapshot, Report, ReportFn, ReportFrom, ReportInfo, ReportKind,
+    ReportTask, RequestMessages, RestartLimit, RetainedOutput, RootOptions, RunEndReason,
+    RunEndTask, RunEndTasks, RunSummary, RunningTask, Scheduling, SetTimer, Settings,
+    SettingsSource, SettledSubmissionRecord, SettledTask, Submission, SubmissionAbort,
+    SubmissionAbortResult, SubmissionDraft, TaskAbort, TaskCommitFn, TaskDefinition,
+    TaskInspection, TaskInspectionState, TaskRuntime, TimerDisarm, TimerOptions, ToolCaller,
+    ToolCommitFn, ToolControl, ToolDiagnostic, ToolExecute, ToolExecuteError, ToolExecutionApi,
+    ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolRegistration, ToolReplay,
+    ToolsChange, ToolsSelection, UserInput, Wake, WakeFn, WhenBusy, WhenIdle, Wrap,
+    WriteSubmissionDraft,
 };
 pub use usage::{USAGE_DOC, UsageBucket, UsageState, add_usage, add_usage_state, record_usage};
 pub use util::{WaitError, WaitFuture, Waiters, closed_error, scan_all};

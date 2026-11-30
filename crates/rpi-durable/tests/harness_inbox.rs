@@ -71,6 +71,7 @@ async fn seed(
                             id: record.id(),
                             content: UserContent::Text(text.to_string()),
                             entry: None,
+                            on_abort: None,
                         });
                         ids.push(record.id());
                     }
@@ -85,6 +86,7 @@ async fn seed(
                             id: record.id(),
                             content: UserContent::Text(text.to_string()),
                             entry: None,
+                            on_abort: None,
                         });
                         ids.push(record.id());
                     }
@@ -277,7 +279,7 @@ async fn withdraw_queued_inputs_settles_inputs_and_keeps_writes() {
     )
     .await;
     let change = commit_fn(move |tx| {
-        Box::pin(async move { withdraw_queued_inputs(tx, conversation).await })
+        Box::pin(async move { withdraw_queued_inputs(tx, conversation, "aborted").await })
     });
     harness
         .session()

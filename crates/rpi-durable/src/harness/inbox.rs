@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::chord::json::{JsonObject, JsonValue};
 use crate::documents::{DocDefinition, DocScope, DocToken, define_doc};
 use crate::entries::USER_ENTRY;
-use crate::harness::types::{InputEntry, QueueMode, read_state, write_state};
+use crate::harness::types::{InputEntry, InputOnAbort, QueueMode, read_state, write_state};
 use crate::ids::{ConversationId, Entry, EntryId, SubmissionId, id_from_number};
 use crate::session::{
     DocDraft, DocOwner, EntryDraft, EntryHead, SessionError, SessionResult, SubmissionSettlement,
@@ -47,6 +47,9 @@ pub enum InboxItem {
         /// Entry the input is placed as; absent for `pi.user`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<InputEntry>,
+        /// Submitted with `onAbort: "keep"`: a conversation abort leaves it queued.
+        #[serde(rename = "onAbort", default, skip_serializing_if = "Option::is_none")]
+        on_abort: Option<InputOnAbort>,
     },
     /// User input queued for the next run's `final` boundary.
     #[serde(rename = "followUp")]
@@ -58,6 +61,9 @@ pub enum InboxItem {
         /// Entry the input is placed as; absent for `pi.user`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<InputEntry>,
+        /// Submitted with `onAbort: "keep"`: a conversation abort leaves it queued.
+        #[serde(rename = "onAbort", default, skip_serializing_if = "Option::is_none")]
+        on_abort: Option<InputOnAbort>,
     },
     /// Passive entry write, placed at any boundary.
     #[serde(rename = "write")]
@@ -85,6 +91,15 @@ impl InboxItem {
             InboxItem::Steer { .. } => "steer",
             InboxItem::FollowUp { .. } => "followUp",
             InboxItem::Write { .. } => "write",
+        }
+    }
+
+    /// What a conversation abort does with a queued input: `None` for writes
+    /// and for inputs that withdraw (the default).
+    pub fn on_abort(&self) -> Option<InputOnAbort> {
+        match self {
+            InboxItem::Steer { on_abort, .. } | InboxItem::FollowUp { on_abort, .. } => *on_abort,
+            InboxItem::Write { .. } => None,
         }
     }
 }
@@ -270,8 +285,12 @@ pub async fn apply_boundary(
     let mut placed: Vec<SubmissionId> = Vec::new();
     for index in &users {
         let (id, content, entry) = match &items[*index] {
-            InboxItem::Steer { id, content, entry }
-            | InboxItem::FollowUp { id, content, entry } => (*id, content.clone(), entry.clone()),
+            InboxItem::Steer {
+                id, content, entry, ..
+            }
+            | InboxItem::FollowUp {
+                id, content, entry, ..
+            } => (*id, content.clone(), entry.clone()),
             // Invariant: `users` only collects steer/followUp indexes.
             _ => continue,
         };
@@ -354,6 +373,33 @@ pub async fn remove_inbox_item(
 pub async fn withdraw_queued_inputs(
     tx: &mut Transaction,
     conversation_id: ConversationId,
+    reason: &str,
+) -> SessionResult<()> {
+    withdraw_inputs(tx, conversation_id, reason, |_| true).await
+}
+
+/// Withdraw the queued inputs of a conversation as `Conversation::abort()` and
+/// abort cascades do: each settles `unanswered` with reason `aborted` and
+/// leaves the inbox, except those submitted with `onAbort: "keep"`; queued
+/// writes stay for later placement (upstream `withdrawAbortedInputs`, durable
+/// `e67aa1a4e` @ fb0fe823).
+pub async fn withdraw_aborted_inputs(
+    tx: &mut Transaction,
+    conversation_id: ConversationId,
+) -> SessionResult<()> {
+    withdraw_inputs(tx, conversation_id, "aborted", |item| {
+        item.on_abort() != Some(InputOnAbort::Keep)
+    })
+    .await
+}
+
+/// Settle and remove the queued inputs `withdraws` selects, keeping the order
+/// of the items that stay.
+async fn withdraw_inputs(
+    tx: &mut Transaction,
+    conversation_id: ConversationId,
+    reason: &str,
+    withdraws: impl Fn(&InboxItem) -> bool,
 ) -> SessionResult<()> {
     let draft = tx
         .doc(&INBOX_DOC, DocOwner::Conversation(conversation_id), None)
@@ -361,18 +407,24 @@ pub async fn withdraw_queued_inputs(
     let state: InboxState = read_state(&draft)?;
     let mut kept: Vec<InboxItem> = Vec::new();
     for item in state.items {
-        match item {
-            InboxItem::Write { .. } => kept.push(item),
-            InboxItem::Steer { id, .. } | InboxItem::FollowUp { id, .. } => {
-                tx.settle_submission(
-                    id,
-                    SubmissionSettlement::Unanswered {
-                        reason: "aborted".to_string(),
-                        detail: None,
-                    },
-                )?;
+        let id = match &item {
+            InboxItem::Write { .. } => {
+                kept.push(item);
+                continue;
             }
+            InboxItem::Steer { id, .. } | InboxItem::FollowUp { id, .. } => *id,
+        };
+        if !withdraws(&item) {
+            kept.push(item);
+            continue;
         }
+        tx.settle_submission(
+            id,
+            SubmissionSettlement::Unanswered {
+                reason: reason.to_string(),
+                detail: None,
+            },
+        )?;
     }
     write_state(&draft, &InboxState { items: kept })
 }
@@ -469,11 +521,13 @@ mod tests {
                     id: id_from_number::<Submission>(2),
                     content: UserContent::Text("go".to_string()),
                     entry: None,
+                    on_abort: None,
                 },
                 InboxItem::FollowUp {
                     id: id_from_number::<Submission>(3),
                     content: UserContent::Text("next".to_string()),
                     entry: None,
+                    on_abort: Some(InputOnAbort::Keep),
                 },
             ],
         };
@@ -484,7 +538,7 @@ mod tests {
                 "items": [
                     { "id": 1, "mode": "write", "entry": { "kind": "pi.reset" } },
                     { "id": 2, "mode": "steer", "content": "go" },
-                    { "id": 3, "mode": "followUp", "content": "next" },
+                    { "id": 3, "mode": "followUp", "content": "next", "onAbort": "keep" },
                 ]
             })
         );

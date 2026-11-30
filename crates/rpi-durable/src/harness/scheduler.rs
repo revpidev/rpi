@@ -1462,7 +1462,7 @@ impl SchedulerInner {
                         for id in queued {
                             if this.in_scope(Up::Conversation(id), &scope, background) == Some(true)
                             {
-                                crate::harness::inbox::withdraw_queued_inputs(tx, id).await?;
+                                crate::harness::inbox::withdraw_aborted_inputs(tx, id).await?;
                             }
                         }
                         Ok(reached)
@@ -2244,7 +2244,7 @@ impl SchedulerInner {
         }
         for id in queued {
             if self.below_cancelled(Up::Conversation(id)) {
-                crate::harness::inbox::withdraw_queued_inputs(tx, id).await?;
+                crate::harness::inbox::withdraw_aborted_inputs(tx, id).await?;
             }
         }
         self.finalize(tx).await?;

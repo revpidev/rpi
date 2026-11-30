@@ -565,17 +565,20 @@ async fn admit(
                     _ => "followUp",
                 };
                 let entry = input.entry.clone();
+                let on_abort = input.on_abort;
                 if mode == "steer" {
                     InboxItem::Steer {
                         id,
                         content: input.content.clone(),
                         entry,
+                        on_abort,
                     }
                 } else {
                     InboxItem::FollowUp {
                         id,
                         content: input.content.clone(),
                         entry,
+                        on_abort,
                     }
                 }
             }

@@ -268,6 +268,21 @@ pub enum WhenIdle {
     Reject,
 }
 
+/// What `Conversation.abort()` and abort cascades do with an input while it is
+/// queued (upstream `InputSubmissionDraft.onAbort`, durable `e67aa1a4e` @
+/// fb0fe823). `Submission::abort()` withdraws the input either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputOnAbort {
+    /// Settle it `unanswered` with reason `aborted` (the default).
+    Withdraw,
+    /// Leave it queued, as a failed run leaves its queue under
+    /// `afterFailedRun: "keep"`, so the next input places it and that run
+    /// answers it. For input its sender cannot take back, such as another
+    /// agent's message.
+    Keep,
+}
+
 /// The entry an input is placed as, instead of `pi.user`: an application kind,
 /// and data the transcript shows, such as its author.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,6 +308,9 @@ pub struct InputSubmissionDraft {
     pub when_idle: Option<WhenIdle>,
     /// Entry to place the input as; default `pi.user` without data.
     pub entry: Option<InputEntry>,
+    /// What a conversation abort does with the input while it is queued;
+    /// default [`InputOnAbort::Withdraw`].
+    pub on_abort: Option<InputOnAbort>,
 }
 
 /// Continue the last failed or completed run without appending an input entry.

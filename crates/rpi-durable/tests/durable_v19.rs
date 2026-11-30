@@ -375,6 +375,7 @@ async fn after_run_children_hold_the_final_boundary_and_expose_raw_history() {
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
                 entry: None,
+                on_abort: None,
             }),
             &context(),
         )
@@ -499,6 +500,7 @@ async fn continue_rejects_busy_and_failed_run_items_continue_first() {
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
                 entry: None,
+                on_abort: None,
             }),
             &context(),
         )
@@ -747,6 +749,7 @@ async fn idle_reject_does_not_write() {
                 when_busy: None,
                 when_idle: Some(WhenIdle::Reject),
                 entry: None,
+                on_abort: None,
             }),
             &context(),
         )

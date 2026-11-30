@@ -309,6 +309,7 @@ pub fn input(
         when_busy,
         when_idle: None,
         entry: None,
+        on_abort: None,
     })
 }
 
@@ -324,6 +325,7 @@ pub fn input_with_entry(
         when_busy,
         when_idle: None,
         entry: Some(entry),
+        on_abort: None,
     })
 }
 
@@ -349,6 +351,7 @@ pub fn inbox_steer(id: SubmissionId, content: &str) -> InboxItem {
         id,
         content: UserContent::Text(content.to_string()),
         entry: None,
+        on_abort: None,
     }
 }
 
@@ -358,5 +361,6 @@ pub fn inbox_follow_up(id: SubmissionId, content: &str) -> InboxItem {
         id,
         content: UserContent::Text(content.to_string()),
         entry: None,
+        on_abort: None,
     }
 }
