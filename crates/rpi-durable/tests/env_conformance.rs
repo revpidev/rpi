@@ -1465,3 +1465,44 @@ async fn list_files_reports_missing_paths_and_files() {
     let aborted = env.list_files(".", None, &aborted_context()).await;
     assert_eq!(error_code(&aborted), Some("aborted"));
 }
+
+// ---------------------------------------------------------------------------
+// listDir under concurrent changes (#11994)
+// ---------------------------------------------------------------------------
+
+/// Port of `env-node-list-race.test.ts` @ fb0fe823: an entry removed between
+/// enumeration and lstat is left out of the listing instead of failing it —
+/// a read-only JSONL open beside a live writer no longer rejects with
+/// `JSONL directory listing failed: ENOENT` when the writer renames a
+/// `.reclaim` file over a sidecar during the listing.
+#[tokio::test]
+async fn list_dir_leaves_out_an_entry_removed_between_enumeration_and_lstat() {
+    let dir = TempDir::new("rpi-durable-list-race");
+    let env = create_env(&dir);
+    std::fs::write(dir.path().join("doc-1.jsonl"), "kept\n").expect("doc-1");
+    std::fs::write(dir.path().join("doc-2.jsonl.reclaim"), "replacement\n").expect("reclaim");
+    // A writer replaces a sidecar: the reclaim file is renamed over its
+    // target after the reader enumerated it.
+    let reclaim = dir.path().join("doc-2.jsonl.reclaim");
+    let target = dir.path().join("doc-2.jsonl");
+    NodeExecutionEnv::arm_list_dir_race(
+        reclaim.to_string_lossy().into_owned(),
+        Box::new(move || {
+            std::fs::rename(&reclaim, &target).expect("rename reclaim over sidecar");
+        }),
+    );
+    // The absolute directory path (not `.`): the hook matches the entry's
+    // path exactly, as upstream's `lstat` mock does.
+    let entries = env
+        .list_dir(&dir.path_str(), &context())
+        .await
+        .expect("listing survives the race");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["doc-1.jsonl"],
+        "the entry removed between enumeration and lstat is left out"
+    );
+}

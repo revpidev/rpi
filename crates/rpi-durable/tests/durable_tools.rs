@@ -931,10 +931,13 @@ async fn read_without_a_processor_errors_for_bmp() {
     let _ = BuiltinImageProcessor;
 }
 
-/// R-D10/read images: a model without image input gets the placeholder note
-/// while the image remains visible to the transcript.
+/// R-D10/read images + #12131 (read.ts @ fb0fe823): a model without image
+/// input no longer puts the placeholder note into the stored text — the
+/// message is the plain "Read image file [...]" and `details.imageUnsupportedByModel`
+/// names the model for UIs — while the image remains visible to the
+/// transcript.
 #[tokio::test]
-async fn read_notes_a_model_without_vision() {
+async fn read_names_a_model_without_vision_in_details_not_text() {
     let dir = TempDir::new("durable-read-no-vision");
     let env = create_env(&dir);
     let context = rpi_durable::chord::context::BACKGROUND_CONTEXT.clone();
@@ -955,8 +958,25 @@ async fn read_notes_a_model_without_vision() {
         result.output.as_deref(),
         Some([rpi_ai::types::ToolResultContent::Image(_)])
     ));
-    assert!(result.diagnostics.iter().flatten().any(|diagnostic| {
-        diagnostic.code.as_deref() == Some("image")
-            && diagnostic.message.contains("does not support images")
-    }));
+    let image_diagnostic = result
+        .diagnostics
+        .iter()
+        .flatten()
+        .find(|diagnostic| diagnostic.code.as_deref() == Some("image"))
+        .expect("image diagnostic");
+    assert!(
+        !image_diagnostic.message.contains("does not support images"),
+        "the note is not stored: {}",
+        image_diagnostic.message
+    );
+    assert!(image_diagnostic.message.starts_with("Read image file ["));
+    assert_eq!(
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("imageUnsupportedByModel")),
+        Some(&json!(model.id)),
+        "details names the model for UIs: {:?}",
+        result.details
+    );
 }

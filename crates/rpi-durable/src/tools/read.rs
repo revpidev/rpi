@@ -143,8 +143,8 @@ async fn read_stable_text(
     context: &Context,
 ) -> Result<ToolExecutionResult, ToolExecuteError> {
     let model = ImageModel {
-        vision: true,
         limits: crate::tools::image_processor::ImageLimits::default(),
+        image_unsupported_by_model: None,
     };
     read_stable_text_inner(reader, path, offset, limit, context, None, &model).await
 }
@@ -222,8 +222,12 @@ async fn read_stable_text_inner(
 /// format is inline and it fits the model's limits. What happened is an `info`
 /// diagnostic, so programs get the bare image.
 struct ImageModel {
-    vision: bool,
     limits: crate::tools::image_processor::ImageLimits,
+    /// #12131 (read.ts @ fb0fe823): the conversation model's id when it has no
+    /// image input — for UIs only; the model gets pi-ai's placeholder per
+    /// request, so the stored result stays right after a switch to a vision
+    /// model. `None` when the model takes images or cannot be resolved.
+    image_unsupported_by_model: Option<String>,
 }
 
 async fn image_model(api: &dyn ToolExecutionApi, context: &Context) -> ImageModel {
@@ -232,15 +236,15 @@ async fn image_model(api: &dyn ToolExecutionApi, context: &Context) -> ImageMode
         Ok(agent) => agent,
         Err(_) => {
             return ImageModel {
-                vision: true,
                 limits: defaults,
+                image_unsupported_by_model: None,
             };
         }
     };
     let Some(reference) = agent.model else {
         return ImageModel {
-            vision: true,
             limits: defaults,
+            image_unsupported_by_model: None,
         };
     };
     let Some(model) = api
@@ -248,8 +252,8 @@ async fn image_model(api: &dyn ToolExecutionApi, context: &Context) -> ImageMode
         .get_model(&reference.provider, &reference.model_id)
     else {
         return ImageModel {
-            vision: true,
             limits: defaults,
+            image_unsupported_by_model: None,
         };
     };
     let resize = model
@@ -258,7 +262,8 @@ async fn image_model(api: &dyn ToolExecutionApi, context: &Context) -> ImageMode
         .and_then(|limits| limits.images.as_ref())
         .and_then(|images| images.resize.as_ref());
     ImageModel {
-        vision: model.input.contains(&rpi_ai::types::InputModality::Image),
+        image_unsupported_by_model: (!model.input.contains(&rpi_ai::types::InputModality::Image))
+            .then(|| model.id.clone()),
         limits: crate::tools::image_processor::ImageLimits {
             max_width: resize
                 .and_then(|resize| resize.max_width)
@@ -425,11 +430,6 @@ async fn read_image(
             mime_type: mime_type.to_string(),
         }
     };
-    if !model.vision {
-        notes.push(
-            "The current model does not support images; it sees a placeholder instead.".to_string(),
-        );
-    }
     let message = if notes.is_empty() {
         format!("Read image file [{}].", image.mime_type)
     } else {
@@ -441,9 +441,16 @@ async fn read_image(
         "mimeType": &image.mime_type,
         "note": &message,
     });
+    // #12131: the model id goes into `details` for UIs, never into the
+    // stored text.
+    let details = model
+        .image_unsupported_by_model
+        .clone()
+        .map(|model_id| json!({ "imageUnsupportedByModel": model_id }));
     Ok(ToolExecutionResult {
         output: Some(vec![ToolResultContent::Image(image)]),
         structured_output: Some(structured_output),
+        details,
         diagnostics: Some(vec![ToolDiagnostic {
             severity: DiagnosticSeverity::Info,
             code: Some("image".to_string()),

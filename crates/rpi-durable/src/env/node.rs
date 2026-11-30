@@ -94,6 +94,18 @@ impl NodeExecutionEnv {
         }
     }
 
+    /// Test seam for the `list_dir` enumeration race (#11994, upstream
+    /// `env-node-list-race.test.ts` mocks `lstat`): run `before_lstat` once,
+    /// right before the `symlink_metadata` of the entry at `path` — as
+    /// another process would between `read_dir` and `lstat`. Process-wide
+    /// and one-shot; tests only.
+    #[doc(hidden)]
+    pub fn arm_list_dir_race(path: impl Into<String>, before_lstat: Box<dyn FnOnce() + Send>) {
+        if let Ok(mut hook) = LIST_DIR_RACE.lock() {
+            *hook = Some((path.into(), Some(before_lstat)));
+        }
+    }
+
     fn cwd_string(&self) -> String {
         self.cwd.lock().map(|cwd| cwd.clone()).unwrap_or_default()
     }
@@ -1503,11 +1515,24 @@ impl FileSystem for NodeExecutionEnv {
             .map_err(|error| to_file_error(&error, Some(&resolved)))?
         {
             abort_result(context, Some(&resolved))?;
-            let entry_path = entry.path().to_string_lossy().into_owned();
-            let metadata = tokio::fs::symlink_metadata(&entry_path)
-                .await
-                .map_err(|error| to_file_error(&error, Some(&entry_path)))?;
-            if let Ok(info) = file_info_of(&entry_path, &metadata) {
+            // #11994 (node.ts listDir @ fb0fe823): names that are not valid
+            // UTF-8, which `lstat` also reports as missing, are left out.
+            if entry.file_name().into_string().is_err() {
+                continue;
+            }
+            let entry_path = entry.path();
+            let path_text = entry_path.to_string_lossy().into_owned();
+            run_list_dir_race_hook(&path_text);
+            // Removed between enumeration and lstat: not part of the listing
+            // any more (a read-only JSONL open beside a live writer no longer
+            // rejects with ENOENT when the writer renames a `.reclaim` file
+            // over a sidecar during the listing); any other error fails.
+            let metadata = match tokio::fs::symlink_metadata(&entry_path).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(to_file_error(&error, Some(&path_text))),
+            };
+            if let Ok(info) = file_info_of(&path_text, &metadata) {
                 infos.push(info);
             }
         }
@@ -2094,6 +2119,24 @@ async fn list_files_in(
         }
     }
     Ok(FileListing { entries, truncated })
+}
+
+/// The armed `list_dir` race hook: the entry path and its one-shot callback.
+type ListDirRace = (String, Option<Box<dyn FnOnce() + Send>>);
+
+/// One-shot `list_dir` race hook (see [`NodeExecutionEnv::arm_list_dir_race`]).
+static LIST_DIR_RACE: Mutex<Option<ListDirRace>> = Mutex::new(None);
+
+fn run_list_dir_race_hook(path: &str) {
+    let mut hook = match LIST_DIR_RACE.lock() {
+        Ok(hook) => hook,
+        Err(_) => return,
+    };
+    if hook.as_ref().is_some_and(|(armed, _)| armed == path)
+        && let Some((_, Some(before_lstat))) = hook.take()
+    {
+        before_lstat();
+    }
 }
 
 #[cfg(test)]
