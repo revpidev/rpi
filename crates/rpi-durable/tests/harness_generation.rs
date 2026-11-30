@@ -22,9 +22,9 @@ use rpi_durable::harness::types::{
     ToolExecuteError,
 };
 use rpi_durable::harness::{
-    CompactionReason, ContinueInput, Extension, GenerationHooks, HarnessSettings, HookApi,
-    HookHandlers, HookRegistration, LIVE_DOC, LiveState, RequestMessages, ToolDiagnostic,
-    ToolExecute, ToolExecutionApi, ToolExecutionResult, ToolRegistration, ToolReplay,
+    CompactionReason, Extension, GenerationHooks, HarnessSettings, HookApi, HookHandlers,
+    HookRegistration, HookTasks, LIVE_DOC, LiveState, RequestMessages, ToolDiagnostic, ToolExecute,
+    ToolExecutionApi, ToolExecutionResult, ToolRegistration, ToolReplay, YieldDecision,
 };
 use rpi_durable::ids::{ConversationId, EntryId, TaskId};
 use rpi_durable::session::{DocOwner, EntryDraft};
@@ -1436,13 +1436,13 @@ async fn on_yield_continuation_hands_over() {
             _answer: &AssistantMessage,
             _api: &dyn HookApi,
             _context: &Context,
-        ) -> Option<ContinueInput> {
+        ) -> Option<YieldDecision> {
             if self.0.swap(true, Ordering::SeqCst) {
                 return None;
             }
-            Some(ContinueInput {
-                continue_input: rpi_ai::types::UserContent::Text("again".to_string()),
-            })
+            Some(YieldDecision::Continue(rpi_ai::types::UserContent::Text(
+                "again".to_string(),
+            )))
         }
 
         async fn after_tools(
@@ -1451,7 +1451,8 @@ async fn on_yield_continuation_hands_over() {
             _results: &[EntryId],
             _api: &dyn HookApi,
             _context: &Context,
-        ) {
+        ) -> Option<HookTasks> {
+            None
         }
     }
 

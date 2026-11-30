@@ -658,6 +658,19 @@ impl ConversationImpl {
             .await
     }
 
+    /// Admit a submission in the caller's commit (upstream `admit(tx, draft)`).
+    pub async fn admit_transaction(
+        &self,
+        tx: &mut Transaction,
+        submission: SubmissionDraft,
+    ) -> Result<SubmissionId, SessionError> {
+        self.harness.assert_open()?;
+        self.harness
+            .submissions
+            .admit_in(tx, self.id, &submission)
+            .await
+    }
+
     /// Commit one change attributed to this conversation.
     pub async fn commit<T: Send + 'static>(
         &self,
@@ -788,6 +801,14 @@ impl Conversation for ConversationImpl {
 
     async fn reset(&self, handoff: Option<String>, context: &Context) -> SessionResult<()> {
         ConversationImpl::reset(self, handoff, context).await
+    }
+
+    async fn admit_transaction(
+        &self,
+        tx: &mut Transaction,
+        submission: SubmissionDraft,
+    ) -> Result<SubmissionId, SessionError> {
+        ConversationImpl::admit_transaction(self, tx, submission).await
     }
 
     async fn context(
@@ -975,6 +996,20 @@ fn bind_context(binding: &InvocationBinding, context: &Context) -> Context {
 impl ConversationHandle for BoundConversation {
     fn id(&self) -> ConversationId {
         self.id
+    }
+
+    async fn admit(
+        &self,
+        tx: &mut Transaction,
+        submission: SubmissionDraft,
+    ) -> Result<SubmissionId, SessionError> {
+        (self.binding.check)()?;
+        // The caller's commit carries its own context, so the invocation's abort
+        // is checked here.
+        if self.binding.signal.is_cancelled() {
+            return Err(SessionError::Aborted);
+        }
+        self.submissions.admit_in(tx, self.id, &submission).await
     }
 
     async fn submit(

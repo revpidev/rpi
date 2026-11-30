@@ -51,9 +51,9 @@ use crate::harness::prompt::{plan_system_entries, render_sections, replay_sectio
 use crate::harness::registry::{GENERATION_TASK_NAME, TOOL_TASK_NAME};
 use crate::harness::tool::{append_tool_result, harness_error};
 use crate::harness::types::{
-    AfterFailedRun, ConversationStreamOptions, HookHandlers, ModelRef, NextTaskState, PromptInput,
-    RunningTask, TaskCommitFn, TaskDefinition, TaskRuntime, TimerDisarm, ToolControl,
-    ToolExecutionMode, read_state, write_state,
+    AfterFailedRun, AfterToolsDecision, AnyTask, ConversationStreamOptions, HookHandlers, HookTask,
+    ModelRef, NextTaskState, PromptInput, RunningTask, TaskCommitFn, TaskDefinition, TaskRuntime,
+    TimerDisarm, ToolControl, ToolExecutionMode, YieldDecision, read_state, write_state,
 };
 use crate::harness::usage::{UsageBucket, record_usage};
 use crate::ids::{ConversationId, EntryId, SubmissionId, TaskId};
@@ -167,6 +167,20 @@ enum GenerationCheckpoint {
     /// Wait for after-run children before the final boundary.
     #[serde(rename = "drain")]
     Drain { answer: EntryId, tasks: Vec<TaskId> },
+    /// The round is complete and waits on the tasks `afterTools` hooks asked
+    /// for, which the generation owns; then it ends as the `tools` phase ends
+    /// it (spec suspendable §6). A crash before they exist asks the hooks again.
+    #[serde(rename = "afterTools")]
+    AfterTools {
+        assistant: EntryId,
+        tools: Vec<TaskId>,
+        tasks: Vec<TaskId>,
+    },
+    /// The answer is appended, and the run's inputs stay open while the tasks
+    /// an `onYield` hook asked for, which the generation owns, decide whether
+    /// it stands (`LiveRun::yield`).
+    #[serde(rename = "yield")]
+    Yield { answer: EntryId, tasks: Vec<TaskId> },
 }
 
 /// What classification needs from the request that produced a message.
@@ -207,16 +221,19 @@ impl TaskDefinition for GenerationTask {
     }
 
     fn version(&self) -> u64 {
-        2
+        3
     }
 
+    // Version 2 leaves calls to tools not offered in a sequential round's
+    // `pending`, flagged `unoffered` in their slots; version 3 adds the
+    // `afterTools` and `yield` phases. Older checkpoints are kept as they are.
     fn migrate(
         &self,
         input: JsonValue,
         checkpoint: JsonValue,
         from_version: u64,
     ) -> Option<crate::harness::types::Migration> {
-        (from_version < 2).then_some(crate::harness::types::Migration { input, checkpoint })
+        (from_version < 3).then_some(crate::harness::types::Migration { input, checkpoint })
     }
 
     fn has_migration(&self) -> bool {
@@ -243,7 +260,8 @@ impl TaskDefinition for GenerationTask {
                 GenerationCheckpoint::Finish { run } => {
                     return end_answered_cut_off(&task, runtime, run.answer, context).await;
                 }
-                GenerationCheckpoint::Drain { answer, .. } => {
+                GenerationCheckpoint::Drain { answer, .. }
+                | GenerationCheckpoint::Yield { answer, .. } => {
                     return end_answered_cut_off(&task, runtime, *answer, context).await;
                 }
                 _ => return end_cut_off(&task, runtime, context).await,
@@ -257,6 +275,8 @@ impl TaskDefinition for GenerationTask {
             "tools" => tools(runtime, context, checkpoint).await,
             "finish" => finish(runtime, context, checkpoint).await,
             "drain" => drain(runtime, context, checkpoint).await,
+            "afterTools" => after_tools_phase(runtime, context, checkpoint).await,
+            "yield" => yield_phase(runtime, context, checkpoint).await,
             _ => Ok(()),
         }
     }
@@ -271,7 +291,9 @@ impl TaskDefinition for GenerationTask {
         if let GenerationCheckpoint::Finish { run } = &checkpoint {
             return end_answered_run(runtime, run.answer, context).await;
         }
-        if let GenerationCheckpoint::Drain { answer, .. } = &checkpoint {
+        if let GenerationCheckpoint::Drain { answer, .. }
+        | GenerationCheckpoint::Yield { answer, .. } = &checkpoint
+        {
             return end_answered_run(runtime, *answer, context).await;
         }
         if let GenerationCheckpoint::Poll {
@@ -304,6 +326,10 @@ impl TaskDefinition for GenerationTask {
             } => read_calls(runtime, *assistant, pending, context).await?,
             _ => Vec::new(),
         };
+        let answered = match &checkpoint {
+            GenerationCheckpoint::Yield { answer, .. } => Some(*answer),
+            _ => None,
+        };
         let conversation_id = runtime.conversation_id();
         let task_id = runtime.task_id();
         let now = runtime.now()? as i64;
@@ -329,16 +355,16 @@ impl TaskDefinition for GenerationTask {
                     };
                     append_tool_result(tx, conversation_id, call, &result, now, None).await?;
                 }
-                end_run(
-                    tx,
-                    &live,
-                    task_id,
-                    SubmissionSettlement::Unanswered {
+                // In `yield` the run answered too, and its inputs settle `done`
+                // with that answer.
+                let settlement = match answered {
+                    Some(answer) => SubmissionSettlement::Done { answer },
+                    None => SubmissionSettlement::Unanswered {
                         reason: "aborted".to_string(),
                         detail: None,
                     },
-                )
-                .await?;
+                };
+                end_run(tx, &live, task_id, settlement).await?;
                 Ok(Some(NextTaskState::Terminal {
                     outcome: TaskOutcome::Aborted {
                         reason: Some("aborted".to_string()),
@@ -1542,14 +1568,31 @@ async fn answer(
 ) -> SessionResult<()> {
     let agent = runtime.agent(context).await?;
     let mut continuation: Option<crate::harness::types::UserInput> = None;
+    let mut decided = false;
+    let mut prepared: Vec<PreparedTask> = Vec::new();
     for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
-        if continuation.is_some() {
+        if decided {
             continue;
         }
         if let HookHandlers::Generation(hooks) = handlers {
             let api = crate::harness::types::RuntimeHookApi { runtime };
-            if let Some(next) = hooks.on_yield(message, &api, context).await {
-                continuation = Some(next.continue_input);
+            // A hook that threw is reported (`contain_hook`) and decides nothing.
+            let Some(decision) = crate::harness::types::contain_hook(
+                hooks.on_yield(message, &api, context),
+                runtime,
+                "onYield",
+                GENERATION_TASK_NAME,
+            )
+            .await
+            .flatten() else {
+                continue;
+            };
+            decided = true;
+            match decision {
+                YieldDecision::Continue(input) => continuation = Some(input),
+                YieldDecision::Tasks(tasks) => {
+                    prepare_hook_tasks(runtime, tasks, &mut prepared, context).await?;
+                }
             }
         }
     }
@@ -1562,97 +1605,426 @@ async fn answer(
     };
     let now = runtime.now()?;
     let message = message.clone();
-    let after_run = agent_hooks(&agent, GENERATION_TASK_NAME)
-        .iter()
-        .any(|handlers| matches!(handlers, HookHandlers::Generation(_)));
+    if !prepared.is_empty() {
+        // The answer waits for its deciders: appended, no boundary, the inputs
+        // still open.
+        let commit_prepared = prepared.clone();
+        let change: TaskCommitFn = Arc::new(move |tx, _current| {
+            let message = message.clone();
+            let commit_prepared = commit_prepared.clone();
+            Box::pin(async move {
+                let live = tx
+                    .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
+                    .await?;
+                let entry = append_assistant(tx, conversation_id, &message).await?;
+                let tasks =
+                    create_hook_tasks(tx, conversation_id, task_id, &commit_prepared).await?;
+                let mut state: LiveState = crate::harness::types::read_state(&live)?;
+                state.generation = None;
+                if let Some(run) = state.run.as_mut()
+                    && run.task_id == task_id
+                {
+                    run.yield_ = Some(crate::harness::live::LiveYield {
+                        answer: entry.id,
+                        tasks: tasks.clone(),
+                    });
+                }
+                crate::harness::types::write_state(&live, &state)?;
+                let checkpoint = to_checkpoint(GenerationCheckpoint::Yield {
+                    answer: entry.id,
+                    tasks: tasks.clone(),
+                });
+                Ok(Some(NextTaskState::Waiting {
+                    checkpoint,
+                    on: tasks,
+                    policy: JoinPolicy::AllSettled,
+                }))
+            })
+        });
+        return runtime.commit(change, context).await;
+    }
+    let after_run = asks_after_run(runtime, context).await;
     let change: TaskCommitFn = Arc::new(move |tx, _current| {
         let message = message.clone();
+        let continuation = continuation.clone();
+        Box::pin(async move {
+            // Queue modes are read on the Session line, when the boundary is
+            // decided.
+            let boundary = prepare_boundary(tx, conversation_id, modes).await?;
+            let live = tx
+                .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
+                .await?;
+            let entry = append_assistant(tx, conversation_id, &message).await?;
+            conclude_answer(
+                tx,
+                conversation_id,
+                task_id,
+                &live,
+                boundary,
+                entry.id,
+                continuation.as_ref(),
+                after_run,
+                modes,
+                now,
+            )
+            .await
+        })
+    });
+    runtime.commit(change, context).await
+}
+
+/// Whether the phase's agent selects an `afterRun` hook, so a run that
+/// answers waits for its tasks (spec §8.3).
+async fn asks_after_run(runtime: &dyn TaskRuntime, context: &Context) -> bool {
+    let Ok(agent) = runtime.agent(context).await else {
+        return false;
+    };
+    agent_hooks(&agent, GENERATION_TASK_NAME)
+        .iter()
+        .any(|handlers| matches!(handlers, HookHandlers::Generation(_)))
+}
+
+/// Settle an answer that stands, or take its continuation: shared by
+/// `answer()` and the `yield` phase. A continuation is taken only when the
+/// inbox holds no user item and no reset (`takes_continuation()`).
+#[allow(clippy::too_many_arguments)]
+async fn conclude_answer(
+    tx: &mut Transaction,
+    conversation_id: ConversationId,
+    task_id: TaskId,
+    live: &DocDraft,
+    boundary: crate::harness::inbox::Boundary,
+    answer: EntryId,
+    continuation: Option<&crate::harness::types::UserInput>,
+    after_run: bool,
+    modes: QueueModes,
+    now: f64,
+) -> SessionResult<Option<NextTaskState>> {
+    let _ = modes;
+    let result = Some(NextTaskState::Terminal {
+        outcome: TaskOutcome::Completed {
+            result: serde_json::json!({ "entryId": answer }),
+        },
+    });
+    let queued: InboxState = read_state(&boundary.inbox)?;
+    let takes_continuation = continuation.is_some()
+        && !queued
+            .items
+            .iter()
+            .any(|item| matches!(item, InboxItem::Steer { .. } | InboxItem::FollowUp { .. }))
+        && !has_queued_reset(&queued.items);
+    let continues = if takes_continuation {
+        continuation
+    } else {
+        None
+    };
+    if continues.is_none() && after_run {
+        let mut state: LiveState = crate::harness::types::read_state(live)?;
+        if let Some(run) = state.run.as_mut()
+            && run.task_id == task_id
+        {
+            for id in std::mem::take(&mut run.inputs) {
+                tx.settle_submission(id, SubmissionSettlement::Done { answer })?;
+            }
+            let summary = crate::harness::types::RunSummary {
+                reason: crate::harness::types::RunEndReason::Answer,
+                first: Some(run.first.unwrap_or(answer)),
+                answer,
+                last: answer,
+            };
+            run.after_run = Some(crate::harness::live::AfterRun { tasks: None });
+            state.generation = None;
+            state.tools = None;
+            state.nested_tools = None;
+            crate::harness::types::write_state(live, &state)?;
+            return Ok(Some(NextTaskState::Running {
+                checkpoint: to_checkpoint(GenerationCheckpoint::Finish { run: summary }),
+            }));
+        }
+    }
+    let placed = apply_boundary(tx, boundary, BoundaryAt::Final, now).await?;
+    if let Some(continues) = continues {
+        let mut draft = EntryDraft::new(USER_ENTRY);
+        draft.model = Some(vec![Message::User(UserMessage {
+            role: UserRole::User,
+            content: continues.clone(),
+            timestamp: now as i64,
+        })]);
+        tx.append_entry(conversation_id, draft).await?;
+        // The continuation starts the run's turn count over: bounding
+        // `onYield` loops is the extension's job.
+        let next = create_generation(
+            tx,
+            conversation_id,
+            crate::session::TaskTrace::Inherit,
+            Vec::new(),
+        )
+        .await?;
+        hand_over(live, task_id, next)?;
+        let mut state: LiveState = crate::harness::types::read_state(live)?;
+        if let Some(run) = state.run.as_mut() {
+            run.turns = 0;
+        }
+        state.generation = None;
+        crate::harness::types::write_state(live, &state)?;
+        return Ok(result);
+    }
+    end_run(tx, live, task_id, SubmissionSettlement::Done { answer }).await?;
+    if !placed.users.is_empty() {
+        start_run(tx, conversation_id, live, placed.users, placed.first).await?;
+    }
+    Ok(result)
+}
+
+/// The `afterTools` tasks are terminal: end the round, the run too when one
+/// asked to terminate.
+async fn after_tools_phase(
+    runtime: &dyn TaskRuntime,
+    context: &Context,
+    checkpoint: GenerationCheckpoint,
+) -> SessionResult<()> {
+    let GenerationCheckpoint::AfterTools {
+        assistant,
+        tools,
+        tasks,
+    } = checkpoint
+    else {
+        return Ok(());
+    };
+    let mut terminate = false;
+    let outcomes = runtime.outcomes(tasks.clone(), context).await?;
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let TaskOutcome::Completed { result } = outcome else {
+            continue;
+        };
+        let decision = after_tools_decision(result);
+        if decision
+            .as_ref()
+            .is_some_and(|decision| decision.terminate == Some(true))
+        {
+            terminate = true;
+        }
+        if decision.is_some() {
+            continue;
+        }
+        // Reported against the extension that installed the task, as a rule
+        // the one whose hook asked for it.
+        let kind = runtime
+            .get_task(tasks[index], context)
+            .await?
+            .map(|record| record.kind);
+        let extension = runtime
+            .registry()
+            .installed()
+            .into_iter()
+            .rev()
+            .find(|installed| {
+                kind.as_ref()
+                    .is_some_and(|kind| installed.tasks.iter().any(|task| task.name() == kind))
+            })
+            .map(|installed| installed.name.clone());
+        let kind = kind.unwrap_or_default();
+        let message = format!(
+            "afterTools task {} ({kind}) completed with no AfterToolsDecision",
+            tasks[index]
+        );
+        let mut info = crate::harness::types::ReportInfo::new(
+            crate::harness::types::ReportKind::ExtensionError,
+        );
+        if let Some(extension) = extension {
+            info = info.with_extension(extension);
+        }
+        runtime.report_info(info);
+        let _ = runtime.report(message);
+    }
+    end_tool_round(runtime, assistant, &tools, terminate, context).await
+}
+
+/// The `onYield` tasks are terminal: the first in creation order that
+/// completed with a continuation continues the run, as a hook's `continue`
+/// does; otherwise the answer stands and the run ends with it.
+async fn yield_phase(
+    runtime: &dyn TaskRuntime,
+    context: &Context,
+    checkpoint: GenerationCheckpoint,
+) -> SessionResult<()> {
+    let GenerationCheckpoint::Yield { answer, tasks } = checkpoint else {
+        return Ok(());
+    };
+    let outcomes = runtime.outcomes(tasks.clone(), context).await?;
+    let continuation = outcomes.iter().find_map(yield_continuation);
+    let after_run = asks_after_run(runtime, context).await;
+    let conversation_id = runtime.conversation_id();
+    let task_id = runtime.task_id();
+    let settings = runtime.settings();
+    let modes = QueueModes {
+        steering_mode: settings.steering_mode,
+        follow_up_mode: settings.follow_up_mode,
+    };
+    let now = runtime.now()?;
+    let change: TaskCommitFn = Arc::new(move |tx, _current| {
         let continuation = continuation.clone();
         Box::pin(async move {
             let boundary = prepare_boundary(tx, conversation_id, modes).await?;
             let live = tx
                 .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
                 .await?;
-            let entry = append_assistant(tx, conversation_id, &message).await?;
-            let queued: InboxState = read_state(&boundary.inbox)?;
-            let takes_continuation = continuation.is_some()
-                && !queued.items.iter().any(|item| {
-                    matches!(item, InboxItem::Steer { .. } | InboxItem::FollowUp { .. })
-                })
-                && !has_queued_reset(&queued.items);
-            if takes_continuation {
-                let continue_input = continuation.expect("checked continuation");
-                let _ = apply_boundary(tx, boundary, BoundaryAt::Final, now).await?;
-                let mut draft = EntryDraft::new(USER_ENTRY);
-                draft.model = Some(vec![Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: continue_input,
-                    timestamp: now as i64,
-                })]);
-                tx.append_entry(conversation_id, draft).await?;
-                let next = create_generation(
-                    tx,
-                    conversation_id,
-                    crate::session::TaskTrace::Inherit,
-                    Vec::new(),
-                )
-                .await?;
-                hand_over(&live, task_id, next)?;
-                let mut state: LiveState = crate::harness::types::read_state(&live)?;
-                if let Some(run) = state.run.as_mut() {
-                    run.turns = 0;
-                }
-                state.generation = None;
-                crate::harness::types::write_state(&live, &state)?;
-                return Ok(Some(NextTaskState::Terminal {
-                    outcome: TaskOutcome::Completed {
-                        result: serde_json::json!({ "entryId": entry.id }),
-                    },
-                }));
+            let mut state: LiveState = crate::harness::types::read_state(&live)?;
+            if let Some(run) = state.run.as_mut()
+                && run.task_id == task_id
+            {
+                run.yield_ = None;
             }
-            if after_run {
-                let mut state: LiveState = crate::harness::types::read_state(&live)?;
-                if let Some(run) = state.run.as_mut()
-                    && run.task_id == task_id
-                {
-                    for id in std::mem::take(&mut run.inputs) {
-                        tx.settle_submission(id, SubmissionSettlement::Done { answer: entry.id })?;
-                    }
-                    let summary = crate::harness::types::RunSummary {
-                        reason: crate::harness::types::RunEndReason::Answer,
-                        first: Some(run.first.unwrap_or(entry.id)),
-                        answer: entry.id,
-                        last: entry.id,
-                    };
-                    run.after_run = Some(crate::harness::live::AfterRun { tasks: None });
-                    state.generation = None;
-                    state.tools = None;
-                    state.nested_tools = None;
-                    crate::harness::types::write_state(&live, &state)?;
-                    return Ok(Some(NextTaskState::Running {
-                        checkpoint: to_checkpoint(GenerationCheckpoint::Finish { run: summary }),
-                    }));
-                }
-            }
-            let result = apply_boundary(tx, boundary, BoundaryAt::Final, now).await?;
-            end_run(
+            crate::harness::types::write_state(&live, &state)?;
+            conclude_answer(
                 tx,
-                &live,
+                conversation_id,
                 task_id,
-                SubmissionSettlement::Done { answer: entry.id },
+                &live,
+                boundary,
+                answer,
+                continuation.as_ref(),
+                after_run,
+                modes,
+                now,
             )
-            .await?;
-            if !result.users.is_empty() {
-                start_run(tx, conversation_id, &live, result.users, result.first).await?;
-            }
-            Ok(Some(NextTaskState::Terminal {
-                outcome: TaskOutcome::Completed {
-                    result: serde_json::json!({ "entryId": entry.id }),
-                },
-            }))
+            .await
         })
     });
     runtime.commit(change, context).await
+}
+
+/// The continuation an `onYield` task completed with (`YieldDecision`), when
+/// it holds a valid user input: a text, or a non-empty list of text and image
+/// items with their fields. Task results are task code's: the trust boundary
+/// of the decision's shape.
+fn yield_continuation(outcome: &TaskOutcome) -> Option<crate::harness::types::UserInput> {
+    let TaskOutcome::Completed { result } = outcome else {
+        return None;
+    };
+    // The decision's `continue` field: a text, or a content list.
+    let input = result.get("continue")?;
+    if let JsonValue::String(text) = input {
+        return Some(rpi_ai::types::UserContent::Text(text.clone()));
+    }
+    let items = input.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut blocks: Vec<rpi_ai::types::UserContentBlock> = Vec::new();
+    for item in items {
+        let is = |field: &str| item.get(field).is_some_and(JsonValue::is_string);
+        match item.get("type").and_then(JsonValue::as_str) {
+            Some("text") if is("text") => {
+                blocks.push(rpi_ai::types::UserContentBlock::Text(
+                    rpi_ai::types::TextContent {
+                        text: item["text"].as_str().unwrap_or_default().to_string(),
+                        text_signature: None,
+                    },
+                ));
+            }
+            Some("image") if is("data") && is("mimeType") => {
+                blocks.push(rpi_ai::types::UserContentBlock::Image(
+                    rpi_ai::types::ImageContent {
+                        data: item["data"].as_str().unwrap_or_default().to_string(),
+                        mime_type: item["mimeType"].as_str().unwrap_or_default().to_string(),
+                    },
+                ));
+            }
+            _ => return None,
+        }
+    }
+    Some(rpi_ai::types::UserContent::Blocks(blocks))
+}
+
+/// An `afterTools` task's result as an `AfterToolsDecision`: `null` is one
+/// (the empty decision); anything else is one only with no key but
+/// `terminate`, and `terminate: true` at that.
+fn after_tools_decision(result: &JsonValue) -> Option<AfterToolsDecision> {
+    if result.is_null() {
+        return Some(AfterToolsDecision::default());
+    }
+    let JsonValue::Object(record) = result else {
+        return None;
+    };
+    if record.keys().any(|key| key != "terminate") {
+        return None;
+    }
+    match record.get("terminate") {
+        Some(JsonValue::Bool(true)) => Some(AfterToolsDecision {
+            terminate: Some(true),
+        }),
+        _ => None,
+    }
+}
+
+/// A task a hook asked for, checked and ready to create: its installed
+/// definition, input and initial checkpoint.
+type PreparedTask = (AnyTask, JsonValue, JsonValue);
+
+/// Check the tasks one hook (`afterTools`, `onYield`, `afterRun`) asked for,
+/// and add those that pass to `prepared`: a broken request is skipped and
+/// reported instead of failing the creating commit. Its kind must be an
+/// installed task that is not built-in, its input JSON, and its definition's
+/// `initial()` must return a JSON checkpoint of one of its phases. The task
+/// is created from the installed definition, as every task runs under it.
+async fn prepare_hook_tasks(
+    runtime: &dyn TaskRuntime,
+    requests: Vec<HookTask>,
+    prepared: &mut Vec<PreparedTask>,
+    _context: &Context,
+) -> SessionResult<()> {
+    for requested in requests {
+        let name = requested.task.name();
+        if name.starts_with("pi.") {
+            let _ = runtime.report(format!("A hook cannot start the built-in task {name}"));
+            continue;
+        }
+        let Some(definition) = runtime.registry().task(name) else {
+            let _ = runtime.report(format!("Task {name} is not installed"));
+            continue;
+        };
+        let checkpoint = definition.initial();
+        if checkpoint
+            .get("phase")
+            .and_then(JsonValue::as_str)
+            .is_none()
+        {
+            let _ = runtime.report(format!("Task {name} has no initial phase"));
+            continue;
+        }
+        prepared.push((definition, requested.input, checkpoint));
+    }
+    Ok(())
+}
+
+/// Create the tasks hooks asked for, prepared by `prepare_hook_tasks()`, as
+/// children of the generation `owner`.
+async fn create_hook_tasks(
+    tx: &mut Transaction,
+    conversation_id: ConversationId,
+    owner: TaskId,
+    prepared: &[PreparedTask],
+) -> SessionResult<Vec<TaskId>> {
+    let mut tasks = Vec::new();
+    for (definition, input, checkpoint) in prepared {
+        tasks.push(
+            tx.create_task(TaskCreate {
+                kind: definition.name().to_string(),
+                version: definition.version(),
+                input: input.clone(),
+                checkpoint: checkpoint.clone(),
+                ownership: TaskOwnership::Task(owner),
+                conversation_id: Some(conversation_id),
+                background: false,
+                abandon_on_restart: false,
+                trace: crate::session::TaskTrace::Inherit,
+                links: Vec::new(),
+            })
+            .await?,
+        );
+    }
+    Ok(tasks)
 }
 
 async fn finish(
@@ -1664,45 +2036,24 @@ async fn finish(
         return Ok(());
     };
     let agent = runtime.agent(context).await?;
-    let mut prepared = Vec::new();
+    let mut prepared: Vec<PreparedTask> = Vec::new();
     for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
         let HookHandlers::Generation(hooks) = handlers else {
             continue;
         };
         let api = crate::harness::types::RuntimeHookApi { runtime };
-        let Some(requested) = crate::harness::types::contain_hook(
+        let requested = match crate::harness::types::contain_hook(
             hooks.after_run(run.clone(), &api, context),
             runtime,
             "afterRun",
             "pi.generation",
         )
         .await
-        .flatten() else {
-            continue;
+        {
+            Some(Some(requested)) => requested,
+            _ => continue,
         };
-        for requested in requested.tasks {
-            let name = requested.task.name();
-            if name.starts_with("pi.") {
-                let _ = runtime.report(format!(
-                    "An afterRun hook cannot start the built-in task {name}"
-                ));
-                continue;
-            }
-            let Some(definition) = runtime.registry().task(name) else {
-                let _ = runtime.report(format!("Task {name} is not installed"));
-                continue;
-            };
-            let checkpoint = definition.initial();
-            if checkpoint
-                .get("phase")
-                .and_then(JsonValue::as_str)
-                .is_none()
-            {
-                let _ = runtime.report(format!("Task {name} has no initial phase"));
-                continue;
-            }
-            prepared.push((definition, requested.input, checkpoint));
-        }
+        prepare_hook_tasks(runtime, requested.tasks, &mut prepared, context).await?;
     }
     if prepared.is_empty() {
         return end_answered_run(runtime, run.answer, context).await;
@@ -1713,24 +2064,7 @@ async fn finish(
     let change: TaskCommitFn = Arc::new(move |tx, _current| {
         let prepared = prepared.clone();
         Box::pin(async move {
-            let mut tasks = Vec::new();
-            for (definition, input, checkpoint) in prepared {
-                tasks.push(
-                    tx.create_task(TaskCreate {
-                        kind: definition.name().to_string(),
-                        version: definition.version(),
-                        input,
-                        checkpoint,
-                        ownership: TaskOwnership::Task(task_id),
-                        conversation_id: Some(conversation_id),
-                        background: false,
-                        abandon_on_restart: false,
-                        trace: crate::session::TaskTrace::Inherit,
-                        links: Vec::new(),
-                    })
-                    .await?,
-                );
-            }
+            let tasks = create_hook_tasks(tx, conversation_id, task_id, &prepared).await?;
             let live = tx
                 .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
                 .await?;
@@ -1986,6 +2320,85 @@ async fn finish_tool_round(
     tool_tasks: &[TaskId],
     context: &Context,
 ) -> SessionResult<()> {
+    let (_, results) = round_slots(runtime, context).await?;
+    let agent = runtime.agent(context).await?;
+    let mut prepared: Vec<PreparedTask> = Vec::new();
+    for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
+        if let HookHandlers::Generation(hooks) = handlers {
+            let api = crate::harness::types::RuntimeHookApi { runtime };
+            let asked = match crate::harness::types::contain_hook(
+                hooks.after_tools(assistant, &results, &api, context),
+                runtime,
+                "afterTools",
+                GENERATION_TASK_NAME,
+            )
+            .await
+            {
+                Some(Some(asked)) => asked,
+                _ => continue,
+            };
+            prepare_hook_tasks(runtime, asked.tasks, &mut prepared, context).await?;
+        }
+    }
+    if prepared.is_empty() {
+        return end_tool_round(runtime, assistant, tool_tasks, false, context).await;
+    }
+    let task_id = runtime.task_id();
+    let conversation_id = runtime.conversation_id();
+    let tools = tool_tasks.to_vec();
+    let change: TaskCommitFn = Arc::new(move |tx, _current| {
+        let prepared = prepared.clone();
+        let tools = tools.clone();
+        Box::pin(async move {
+            let tasks = create_hook_tasks(tx, conversation_id, task_id, &prepared).await?;
+            let checkpoint = to_checkpoint(GenerationCheckpoint::AfterTools {
+                assistant,
+                tools,
+                tasks: tasks.clone(),
+            });
+            Ok(Some(NextTaskState::Waiting {
+                checkpoint,
+                on: tasks,
+                policy: JoinPolicy::AllSettled,
+            }))
+        })
+    });
+    runtime.commit(change, context).await
+}
+
+/// The round's slots in call order, and the result entries they hold.
+async fn round_slots(
+    runtime: &dyn TaskRuntime,
+    context: &Context,
+) -> SessionResult<(Vec<ToolSlot>, Vec<EntryId>)> {
+    let live = runtime
+        .snapshot(
+            &LIVE_DOC,
+            DocOwner::Conversation(runtime.conversation_id()),
+            context,
+        )
+        .await?;
+    let slots: Vec<ToolSlot> = live
+        .and_then(|value| serde_json::from_value::<LiveState>(JsonValue::Object(value)).ok())
+        .and_then(|state| state.tools)
+        .unwrap_or_default();
+    let results = slots.iter().filter_map(|slot| slot.entry).collect();
+    Ok((slots, results))
+}
+
+/// End a tool round: apply its controls, append a `handoff`'s reset, and then
+/// end the run at the final boundary (`terminate`, asked by every call or by
+/// an `afterTools` task), end it like a failure at the conversation's turn
+/// limit (`turn_limit`), end it at a queued reset, or hand it to the next
+/// generation at the `postTools` boundary, in the handoff's new context when
+/// there is one (spec §8.5).
+async fn end_tool_round(
+    runtime: &dyn TaskRuntime,
+    assistant: EntryId,
+    tool_tasks: &[TaskId],
+    task_terminates: bool,
+    context: &Context,
+) -> SessionResult<()> {
     let conversation_id = runtime.conversation_id();
     let task_id = runtime.task_id();
     let outcomes = runtime.outcomes(tool_tasks.to_vec(), context).await?;
@@ -1998,28 +2411,17 @@ async fn finish_tool_round(
             control_map.insert(*id, control);
         }
     }
-    let live = runtime
-        .snapshot(&LIVE_DOC, DocOwner::Conversation(conversation_id), context)
-        .await?;
-    let slots: Vec<ToolSlot> = live
-        .and_then(|value| serde_json::from_value::<LiveState>(JsonValue::Object(value)).ok())
-        .and_then(|state| state.tools)
-        .unwrap_or_default();
-    let results: Vec<EntryId> = slots.iter().filter_map(|slot| slot.entry).collect();
-    let agent = runtime.agent(context).await?;
-    for handlers in agent_hooks(&agent, GENERATION_TASK_NAME) {
-        if let HookHandlers::Generation(hooks) = handlers {
-            let api = crate::harness::types::RuntimeHookApi { runtime };
-            hooks.after_tools(assistant, &results, &api, context).await;
-        }
-    }
-    let terminate = !slots.is_empty()
-        && slots.iter().all(|slot| {
-            slot.task_id
-                .and_then(|id| control_map.get(&id))
-                .and_then(|control| control.terminate)
-                == Some(true)
-        });
+    let (slots, results) = round_slots(runtime, context).await?;
+    // Every call of the round must ask to terminate, unless an `afterTools`
+    // task asked for it.
+    let terminate = task_terminates
+        || (!slots.is_empty()
+            && slots.iter().all(|slot| {
+                slot.task_id
+                    .and_then(|id| control_map.get(&id))
+                    .and_then(|control| control.terminate)
+                    == Some(true)
+            }));
     let mut added: Vec<String> = Vec::new();
     let mut handoff: Option<String> = None;
     for id in tool_tasks {
@@ -2032,11 +2434,9 @@ async fn finish_tool_round(
             }
         }
     }
+    let agent = runtime.agent(context).await?;
     let max_turns = agent.max_turns;
-    let after_run = terminate
-        && agent_hooks(&agent, GENERATION_TASK_NAME)
-            .iter()
-            .any(|handlers| matches!(handlers, HookHandlers::Generation(_)));
+    let after_run = terminate && asks_after_run(runtime, context).await;
     let settings = runtime.settings();
     let modes = QueueModes {
         steering_mode: settings.steering_mode,
@@ -2103,7 +2503,7 @@ async fn finish_tool_round(
                 }
             }
             if terminate {
-                let result = apply_boundary(tx, boundary, BoundaryAt::Final, now).await?;
+                let placed = apply_boundary(tx, boundary, BoundaryAt::Final, now).await?;
                 end_run(
                     tx,
                     &live,
@@ -2111,8 +2511,8 @@ async fn finish_tool_round(
                     SubmissionSettlement::Done { answer: assistant },
                 )
                 .await?;
-                if !result.users.is_empty() {
-                    start_run(tx, conversation_id, &live, result.users, result.first).await?;
+                if !placed.users.is_empty() {
+                    start_run(tx, conversation_id, &live, placed.users, placed.first).await?;
                 }
             } else if max_turns.is_some_and(|limit| turns >= limit) {
                 let text = if turns == 1 {
@@ -2141,8 +2541,8 @@ async fn finish_tool_round(
                 )
                 .await?;
             } else {
-                let result = apply_boundary(tx, boundary, BoundaryAt::PostTools, now).await?;
-                if result.reset {
+                let placed = apply_boundary(tx, boundary, BoundaryAt::PostTools, now).await?;
+                if placed.reset {
                     end_run(
                         tx,
                         &live,
@@ -2153,13 +2553,13 @@ async fn finish_tool_round(
                         },
                     )
                     .await?;
-                    if !result.users.is_empty() {
+                    if !placed.users.is_empty() {
                         start_run_after_failure(
                             tx,
                             conversation_id,
                             &live,
-                            result.users,
-                            result.first,
+                            placed.users,
+                            placed.first,
                         )
                         .await?;
                     }
@@ -2169,7 +2569,7 @@ async fn finish_tool_round(
                     if let Some(run) = state.run.as_mut()
                         && run.task_id == task_id
                     {
-                        run.inputs.extend(result.users);
+                        run.inputs.extend(placed.users);
                     }
                     crate::harness::types::write_state(&live, &state)?;
                     let next = create_generation(
@@ -2518,7 +2918,7 @@ async fn create_generation(
 ) -> SessionResult<TaskId> {
     tx.create_task(TaskCreate {
         kind: GENERATION_TASK_NAME.to_string(),
-        version: 2,
+        version: 3,
         input: serde_json::json!({}),
         checkpoint: serde_json::json!({ "phase": "prepare", "attempt": 1 }),
         ownership: TaskOwnership::Conversation(conversation_id),

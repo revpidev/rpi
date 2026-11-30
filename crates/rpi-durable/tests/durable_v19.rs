@@ -14,11 +14,11 @@ use rpi_durable::harness::compaction::create_compaction;
 use rpi_durable::harness::types::ConversationRetryPolicyPatch;
 use rpi_durable::harness::{
     AfterFailedRun, AgentChange, CompactionReason, ContinueSubmissionDraft, Extension,
-    GenerationHooks, HarnessSettings, HookApi, HookHandlers, HookRegistration,
-    InputSubmissionDraft, LIVE_DOC, LiveState, ProviderRequest, RunEndTask, RunEndTasks,
-    RunSummary, SubmissionDraft, TaskDefinition, TaskRuntime, ToolExecute, ToolExecuteError,
-    ToolExecutionApi, ToolExecutionMode, ToolExecutionResult, ToolRegistration, ToolReplay,
-    WhenBusy, WhenIdle,
+    GenerationHooks, HarnessSettings, HookApi, HookHandlers, HookRegistration, HookTask, HookTasks,
+    InputSubmissionDraft, LIVE_DOC, LiveState, ProviderRequest, RunSummary, SubmissionDraft,
+    TaskDefinition, TaskRuntime, ToolExecute, ToolExecuteError, ToolExecutionApi,
+    ToolExecutionMode, ToolExecutionResult, ToolRegistration, ToolReplay, WhenBusy, WhenIdle,
+    YieldDecision,
 };
 use rpi_durable::session::{DocOwner, SessionResult};
 use rpi_durable::types::{
@@ -135,7 +135,7 @@ impl GenerationHooks for PayloadHook {
         _answer: &rpi_ai::types::AssistantMessage,
         _api: &dyn HookApi,
         _context: &Context,
-    ) -> Option<rpi_durable::harness::ContinueInput> {
+    ) -> Option<YieldDecision> {
         None
     }
 
@@ -145,7 +145,8 @@ impl GenerationHooks for PayloadHook {
         _results: &[rpi_durable::ids::EntryId],
         _api: &dyn HookApi,
         _context: &Context,
-    ) {
+    ) -> Option<HookTasks> {
+        None
     }
 }
 
@@ -219,7 +220,7 @@ impl GenerationHooks for AfterRunHook {
         run: RunSummary,
         api: &dyn HookApi,
         context: &Context,
-    ) -> Option<RunEndTasks> {
+    ) -> Option<HookTasks> {
         self.summaries.lock().expect("summaries").push(run.clone());
         if self.once.swap(true, Ordering::SeqCst) {
             return None;
@@ -239,8 +240,8 @@ impl GenerationHooks for AfterRunHook {
             .await
             .expect("raw run history");
         assert!(history.items.iter().any(|entry| entry.id == run.answer));
-        Some(RunEndTasks {
-            tasks: vec![RunEndTask {
+        Some(HookTasks {
+            tasks: vec![HookTask {
                 task: Arc::clone(&self.child) as rpi_durable::harness::AnyTask,
                 input: serde_json::json!({}),
             }],
@@ -269,7 +270,7 @@ impl GenerationHooks for AfterRunHook {
         _answer: &rpi_ai::types::AssistantMessage,
         _api: &dyn HookApi,
         _context: &Context,
-    ) -> Option<rpi_durable::harness::ContinueInput> {
+    ) -> Option<YieldDecision> {
         None
     }
 
@@ -279,7 +280,8 @@ impl GenerationHooks for AfterRunHook {
         _results: &[rpi_durable::ids::EntryId],
         _api: &dyn HookApi,
         _context: &Context,
-    ) {
+    ) -> Option<HookTasks> {
+        None
     }
 }
 
@@ -1021,15 +1023,15 @@ impl GenerationHooks for ReplayHook {
         run: RunSummary,
         _api: &dyn HookApi,
         _context: &Context,
-    ) -> Option<RunEndTasks> {
+    ) -> Option<HookTasks> {
         self.asked.lock().expect("asked").push(run);
         self.started.notify_one();
         let gate = self.gate.lock().expect("gate").take();
         if let Some(gate) = gate {
             gate.notified().await;
         }
-        Some(RunEndTasks {
-            tasks: vec![RunEndTask {
+        Some(HookTasks {
+            tasks: vec![HookTask {
                 task: Arc::clone(&self.child) as rpi_durable::harness::AnyTask,
                 input: serde_json::json!({}),
             }],
@@ -1058,7 +1060,7 @@ impl GenerationHooks for ReplayHook {
         _answer: &rpi_ai::types::AssistantMessage,
         _api: &dyn HookApi,
         _context: &Context,
-    ) -> Option<rpi_durable::harness::ContinueInput> {
+    ) -> Option<YieldDecision> {
         None
     }
 
@@ -1068,7 +1070,8 @@ impl GenerationHooks for ReplayHook {
         _results: &[rpi_durable::ids::EntryId],
         _api: &dyn HookApi,
         _context: &Context,
-    ) {
+    ) -> Option<HookTasks> {
+        None
     }
 }
 

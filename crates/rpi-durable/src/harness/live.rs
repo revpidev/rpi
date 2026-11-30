@@ -240,12 +240,23 @@ pub struct RunFailure {
     pub first: Option<EntryId>,
 }
 
-/// Tasks created by after-run hooks before the run finally ends.
+/// Tasks created by `afterRun` hooks before the run finally ends.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AfterRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tasks: Option<Vec<TaskId>>,
+}
+
+/// Present while tasks an `onYield` hook asked for decide whether the answer
+/// stands (spec suspendable §6): the answer's entry, which the tasks read,
+/// and the tasks. The inputs stay open; every exit but a continuation
+/// settles them `done` with this answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveYield {
+    pub answer: EntryId,
+    pub tasks: Vec<TaskId>,
 }
 
 /// Run control of one busy conversation.
@@ -262,6 +273,9 @@ pub struct LiveRun {
     pub first: Option<EntryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_run: Option<AfterRun>,
+    /// The answer waits for its `onYield` tasks (`LiveYield`).
+    #[serde(rename = "yield", default, skip_serializing_if = "Option::is_none")]
+    pub yield_: Option<LiveYield>,
 }
 
 impl Default for LiveRun {
@@ -272,6 +286,7 @@ impl Default for LiveRun {
             turns: 0,
             first: None,
             after_run: None,
+            yield_: None,
         }
     }
 }
@@ -753,6 +768,21 @@ pub async fn settle_scheduler_outcome(
     let state: LiveState = read_state(&live)?;
     if state.run.as_ref().map(|run| run.task_id) != Some(record.id) {
         return Ok(());
+    }
+    // The run answered and waited for its `onYield` tasks: it ends with its
+    // answer, without a failure.
+    if let Some(answered) = state
+        .run
+        .as_ref()
+        .and_then(|run| run.yield_.as_ref().map(|y| y.answer))
+    {
+        return end_run(
+            tx,
+            &live,
+            record.id,
+            SubmissionSettlement::Done { answer: answered },
+        )
+        .await;
     }
     convert_partial(tx, &live).await?;
     let settlement = match outcome {

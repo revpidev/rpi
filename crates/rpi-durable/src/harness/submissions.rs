@@ -315,6 +315,28 @@ impl From<WaitError> for SessionError {
     }
 }
 
+impl Submissions {
+    /// Admit a submission inside a caller's commit (upstream `Submissions.admit(tx, id, draft)`).
+    pub async fn admit_in(
+        &self,
+        tx: &mut crate::session::Transaction,
+        conversation_id: ConversationId,
+        draft: &SubmissionDraft,
+    ) -> SessionResult<SubmissionId> {
+        let now = (self.now)();
+        let modes = (self.queue_modes)();
+        admit_submission(
+            tx,
+            conversation_id,
+            draft,
+            now,
+            modes,
+            self.scheduler.as_ref(),
+        )
+        .await
+    }
+}
+
 /// A terminal submission (`done` or `unanswered`), as [`crate::signals::is_settled`].
 pub fn is_settled(record: &SubmissionRecord) -> bool {
     crate::signals::is_settled(record)

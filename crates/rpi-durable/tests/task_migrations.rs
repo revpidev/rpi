@@ -154,7 +154,7 @@ async fn old_tool_and_generation_records_migrate_on_jsonl_and_sqlite() {
             .wait_for_task(id_from_number(4), &context())
             .await
             .expect("generation migrates");
-        assert_eq!(generation.record.version, 2, "{backend}");
+        assert_eq!(generation.record.version, 3, "{backend}");
         assert!(
             matches!(
                 generation.record.state,

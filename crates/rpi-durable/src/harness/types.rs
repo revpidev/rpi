@@ -2132,7 +2132,13 @@ pub enum TaskAbort {
     Terminal,
 }
 
-/// Invocation-bound conversation operations for tasks and tools.
+/// Invocation-bound conversation operations for tasks and tools. `submit` and
+/// `admit` take any submission, as `Conversation::submit()` and
+/// `Conversation::admit()`: a subagent's conversation is an ordinary one, so a
+/// tool may also continue it, and a task may admit a submission in the same
+/// commit as its own writes (`runtime.commit()`); entries the admission
+/// appends there carry the task's `byTaskId`. `admit` also rejects once the
+/// invocation is aborted.
 #[async_trait]
 pub trait ConversationHandle: Send + Sync {
     /// Conversation identity.
@@ -2143,6 +2149,14 @@ pub trait ConversationHandle: Send + Sync {
         submission: InputSubmissionDraft,
         context: &Context,
     ) -> Result<Arc<dyn Submission>, SessionError>;
+    /// Admit any submission in the caller's commit (upstream `admit(tx, draft)`,
+    /// renamed from `submit(tx, draft)` in v1.6.1); the caller's commit carries
+    /// its own context, so the invocation's abort is checked here.
+    async fn admit(
+        &self,
+        tx: &mut Transaction,
+        submission: SubmissionDraft,
+    ) -> Result<SubmissionId, SessionError>;
     /// Withdraw queued inputs and abort the ordinary ownership scope.
     async fn abort(
         &self,
@@ -2170,6 +2184,15 @@ pub trait Conversation: Send + Sync {
         submission: SubmissionDraft,
         context: &Context,
     ) -> Result<Arc<dyn Submission>, SessionError>;
+    /// `submit(tx, draft)` in the caller's commit (upstream `admit(tx, draft)`,
+    /// renamed from `submit(tx, draft)` in v1.6.1). The Rust port keeps the
+    /// transaction form on [`admit_submission`] and names the method
+    /// `admit_transaction` to keep it apart from `submit`'s draft form.
+    async fn admit_transaction(
+        &self,
+        tx: &mut Transaction,
+        submission: SubmissionDraft,
+    ) -> Result<SubmissionId, SessionError>;
     /// Admit a `pi.reset` write that starts a new context.
     async fn reset(&self, handoff: Option<String>, context: &Context) -> Result<(), SessionError>;
     /// Committed raw transcript and model context.
@@ -2320,6 +2343,17 @@ pub trait HookApi: Send + Sync {
     ) -> Result<Option<SignalState>, SessionError>;
     /// The Harness clock.
     fn now(&self) -> Result<f64, SessionError>;
+    /// Current committed value of one document, or `None` when absent.
+    async fn snapshot(
+        &self,
+        _token: &DocToken,
+        _owner: DocOwner<'_>,
+        _context: &Context,
+    ) -> Result<Option<JsonObject>, SessionError> {
+        Err(SessionError::message(
+            "Document reads are unsupported by this hook API",
+        ))
+    }
     /// Read one entry visible in the asking conversation.
     async fn entry(
         &self,
@@ -2395,6 +2429,15 @@ impl HookApi for RuntimeHookApi<'_> {
         self.runtime.now()
     }
 
+    async fn snapshot(
+        &self,
+        token: &DocToken,
+        owner: DocOwner<'_>,
+        context: &Context,
+    ) -> Result<Option<JsonObject>, SessionError> {
+        self.runtime.snapshot(token, owner, context).await
+    }
+
     async fn entry(
         &self,
         id: EntryId,
@@ -2449,11 +2492,26 @@ pub struct RequestMessages {
     pub messages: Vec<Message>,
 }
 
-/// `onYield` continuation payload.
-#[derive(Debug, Clone)]
-pub struct ContinueInput {
+/// What an `onYield` hook or task decides (upstream `YieldDecision`, tagged
+/// `continue` / `tasks`): a continuation appends a user message and continues
+/// the run; tasks decide whether the answer stands while the run's inputs
+/// stay open (`pi.live.run.yield`), and the first in creation order that
+/// completes with a valid `continue` provides the continuation.
+#[derive(Clone)]
+pub enum YieldDecision {
     /// User input continuing the run.
-    pub continue_input: UserInput,
+    Continue(UserInput),
+    /// Tasks the generation runs as its children before the answer stands.
+    Tasks(Vec<HookTask>),
+}
+
+/// What an `afterTools` task completes with to end the run after this round
+/// (upstream `AfterToolsDecision`): `null` is the empty decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfterToolsDecision {
+    /// End the run as a round whose calls all asked to terminate.
+    pub terminate: Option<bool>,
 }
 
 /// What a `beforeTool` hook sleeps for (upstream `GateSleep`): a deadline,
@@ -2502,17 +2560,18 @@ pub struct RunSummary {
     pub last: EntryId,
 }
 
-/// A child task requested by an after-run hook.
+/// A task a hook (`afterTools`, `onYield`, `afterRun`) asks for, built by
+/// `hookTask()` (upstream `HookTask`, renamed from `RunEndTask` in v1.6.0).
 #[derive(Clone)]
-pub struct RunEndTask {
+pub struct HookTask {
     pub task: AnyTask,
     pub input: JsonValue,
 }
 
-/// Tasks requested by one after-run hook.
+/// Tasks requested by one hook (`afterTools`, `onYield`, `afterRun`).
 #[derive(Clone, Default)]
-pub struct RunEndTasks {
-    pub tasks: Vec<RunEndTask>,
+pub struct HookTasks {
+    pub tasks: Vec<HookTask>,
 }
 
 /// Provider-specific payload before one generation request is sent.
@@ -2541,7 +2600,7 @@ pub trait GenerationHooks: Send + Sync {
         _run: RunSummary,
         _api: &dyn HookApi,
         _context: &Context,
-    ) -> Option<RunEndTasks> {
+    ) -> Option<HookTasks> {
         None
     }
 
@@ -2559,21 +2618,32 @@ pub trait GenerationHooks: Send + Sync {
         api: &dyn HookApi,
         context: &Context,
     );
-    /// A final answer; the first `continue` appends a user message and continues.
+    /// A final answer; the first result wins. `Continue` appends a user
+    /// message and continues the run. `Tasks` decide whether the answer
+    /// stands (spec suspendable §6): the answer is appended, the run's
+    /// inputs stay open (`LiveRun::yield`), the tasks run as the
+    /// generation's children, and the first in creation order that completes
+    /// with a `Continue` provides the continuation; without one the run ends
+    /// with the answer.
     async fn on_yield(
         &self,
         answer: &AssistantMessage,
         api: &dyn HookApi,
         context: &Context,
-    ) -> Option<ContinueInput>;
-    /// After every tool of the round is terminal.
+    ) -> Option<YieldDecision>;
+    /// After every tool of the round is terminal; `results` are the round's
+    /// result entries in call order. Requested tasks of every hook,
+    /// concatenated in extension order, run as the generation's children
+    /// before the round ends; one that completes with `terminate: true`
+    /// ends the run as a round whose calls all asked to terminate. A task
+    /// answers the run otherwise by submitting a steer in its terminal commit.
     async fn after_tools(
         &self,
         assistant: EntryId,
         results: &[EntryId],
         api: &dyn HookApi,
         context: &Context,
-    );
+    ) -> Option<HookTasks>;
 }
 
 /// Hooks of the built-in tool task.
