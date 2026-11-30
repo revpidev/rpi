@@ -287,6 +287,38 @@ pub trait SchedulerService: Send + Sync {
 
     /// Forget the provider session IDs after their resources were released.
     fn clear_provider_session_ids(&self) {}
+
+    /// The incremental idle state against a full recompute (upstream
+    /// `SCHEDULER_IDLE_STATE`, for tests of the idleness accounting): kept
+    /// context ranges, ranges marked idle, ranges whose mark disagrees with
+    /// `inactive()`, and the full-scope checks so far. `None` without a real
+    /// scheduler.
+    #[doc(hidden)]
+    fn idle_state(&self) -> Option<IdleState> {
+        None
+    }
+
+    /// Per kept context: its conversation, whether it is marked idle, and
+    /// whether a full recompute says inactive (for tests).
+    #[doc(hidden)]
+    fn idle_marks(&self) -> Option<Vec<(ConversationId, bool, bool)>> {
+        None
+    }
+}
+
+/// Counters of the scheduler's incremental idleness accounting, for tests
+/// (upstream `SCHEDULER_IDLE_STATE`).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleState {
+    /// Kept context ranges.
+    pub contexts: usize,
+    /// Ranges marked idle (`idle_since` set).
+    pub idle_contexts: usize,
+    /// Ranges whose mark disagrees with a full recompute (`inactive()`).
+    pub idle_mismatches: usize,
+    /// Full-scope idle checks so far.
+    pub full_idle_checks: u64,
 }
 
 /// Everything the real scheduler needs from its owning Harness
@@ -648,6 +680,10 @@ struct SchedulerInner {
     /// `failFast` waiters the next reconcile checks for a failed task in `on`.
     fail_fast_checks: Mutex<BTreeSet<TaskId>>,
     cascade_pending: AtomicBool,
+    /// A chain load resolved what `quiet` treats as unknown for a live task
+    /// (upstream `#unknownsChanged`): the next idle settlement checks every
+    /// scope.
+    unknowns_changed: AtomicBool,
     reconcile_scheduled: AtomicBool,
     /// A reconcile pass is running; work that must land before the host may idle.
     reconciling: AtomicBool,
@@ -716,6 +752,7 @@ impl SchedulerInner {
             settled: Mutex::new(BTreeMap::new()),
             fail_fast_checks: Mutex::new(BTreeSet::new()),
             cascade_pending: AtomicBool::new(false),
+            unknowns_changed: AtomicBool::new(false),
             reconcile_scheduled: AtomicBool::new(false),
             reconciling: AtomicBool::new(false),
             wake_scheduled: AtomicBool::new(false),
@@ -2051,9 +2088,6 @@ impl SchedulerInner {
                 }
                 self.schedule_reconcile();
             }
-            if let Ok(mut live) = self.live.lock() {
-                live.insert(record.id, record.clone());
-            }
             if previous.is_none() {
                 telemetry.record_metric(
                     "pi.durable.tasks.active",
@@ -2064,7 +2098,8 @@ impl SchedulerInner {
                         .unwrap_or_default(),
                 );
             }
-            self.track_transition(previous.as_ref(), record);
+            // `track_transition` above already brought the sets in line and
+            // stored the record in `live` (upstream `#track` runs once).
             updated.push(record.clone());
         }
         for id in failed {
@@ -2141,18 +2176,10 @@ impl SchedulerInner {
         if scopes.is_none() {
             self.full_idle_checks.fetch_add(1, Ordering::SeqCst);
         }
-        for conversation_id in self.idle_waiters.keys() {
-            if conversation_id.is_some()
-                && scopes
-                    .as_ref()
-                    .is_some_and(|scopes| !scopes.contains(&conversation_id.expect("conversation")))
-            {
-                continue;
-            }
-            if self.idle(conversation_id) {
-                self.idle_waiters.resolve(conversation_id, ());
-            }
-        }
+        // A chain load that resolved an unknown makes every scope a candidate
+        // (upstream `#settleIdle`'s `all`).
+        let all = scopes.is_none() || self.unknowns_changed.swap(false, Ordering::SeqCst);
+        self.resolve_idle_waiters(scopes.as_ref());
         let now = (self.now)();
         let retention = self.settings().context_retention_ms as f64;
         self.expire_contexts(now, retention);
@@ -2162,7 +2189,7 @@ impl SchedulerInner {
             .map(|contexts| {
                 contexts
                     .keys()
-                    .filter(|id| scopes.as_ref().is_none_or(|scopes| scopes.contains(*id)))
+                    .filter(|id| all || scopes.as_ref().is_some_and(|scopes| scopes.contains(*id)))
                     .copied()
                     .collect()
             })
@@ -2195,6 +2222,22 @@ impl SchedulerInner {
             }
         }
         self.schedule_expiry();
+    }
+
+    /// Resolve the idle waiters of the conversations in `scopes` (all when
+    /// `None`), as upstream `#resolveIdleWaiters`.
+    fn resolve_idle_waiters(self: &Arc<Self>, scopes: Option<&BTreeSet<ConversationId>>) {
+        for conversation_id in self.idle_waiters.keys() {
+            if conversation_id.is_some()
+                && scopes
+                    .is_some_and(|scopes| !scopes.contains(&conversation_id.expect("conversation")))
+            {
+                continue;
+            }
+            if self.idle(conversation_id) {
+                self.idle_waiters.resolve(conversation_id, ());
+            }
+        }
     }
 
     fn mark_context_busy(&self, id: ConversationId) {
@@ -2304,7 +2347,19 @@ impl SchedulerInner {
             }
             self.fail_session(error, None);
         }
-        self.settle_idle();
+        // Its commit's task changes were settled at their publication; a waiter
+        // that asked for this pass checks again, and what its chain loads
+        // resolved can make any scope idle (upstream `#unknownsChanged`).
+        if self.unknowns_changed.load(Ordering::SeqCst) {
+            self.settle_idle();
+            return;
+        }
+        self.resolve_idle_waiters(None);
+        // A pass checks expiry too, for hosts that decline the expiry timer.
+        let now = (self.now)();
+        let retention = self.settings().context_retention_ms as f64;
+        self.expire_contexts(now, retention);
+        self.schedule_expiry();
     }
 
     async fn reconcile_in(
@@ -2483,10 +2538,13 @@ impl SchedulerInner {
     }
 
     async fn load_scopes(self: &Arc<Self>, queued: bool) -> SessionResult<Vec<ConversationId>> {
+        // A copy: the walk of each chain removes the tasks it passed, and a
+        // task this pass's commit adds stays for the next (upstream
+        // `#loadScopes`).
         let pending: Vec<TaskId> = self
             .unloaded
             .lock()
-            .map(|mut unloaded| std::mem::take(&mut *unloaded).into_iter().collect())
+            .map(|unloaded| unloaded.iter().copied().collect())
             .unwrap_or_default();
         for id in pending {
             let record = self
@@ -2495,10 +2553,19 @@ impl SchedulerInner {
                 .ok()
                 .and_then(|live| live.get(&id).cloned());
             let Some(record) = record else {
+                // Not live: ended, or never created.
+                if let Ok(mut unloaded) = self.unloaded.lock() {
+                    unloaded.remove(&id);
+                }
                 continue;
             };
             if !self.known(Self::parent_node_of_record(&record)) {
-                self.load_chain(parent_of(&record), None).await?;
+                // From the task itself, as upstream: its id is passed, so a
+                // live task's resolved chain makes the idle scopes candidates.
+                self.load_chain(Up::Task(record.id), None).await?;
+            }
+            if let Ok(mut unloaded) = self.unloaded.lock() {
+                unloaded.remove(&id);
             }
             self.relist(Node::Task(record.id));
         }
@@ -2534,61 +2601,123 @@ impl SchedulerInner {
         Ok(conversations.into_iter().collect())
     }
 
+    /// Load the owner edges and task nodes from `start` up to its ownerless
+    /// root. A known task outside `unloaded` ends the walk, as its chain is
+    /// loaded; the `unloaded` tasks passed have a loaded chain afterwards.
+    /// Loading a node can reveal a cancelled owner, so the next reconcile
+    /// derives cascade marks (upstream `#loadChain`).
     async fn load_chain(
         self: &Arc<Self>,
         start: Up,
         overlay: Option<&Overlay>,
     ) -> SessionResult<()> {
         let mut at = Some(start);
-        while let Some(current) = at {
-            count_site(6);
-            match current {
-                Up::Task(task_id) => {
-                    let node = match self.node(task_id, overlay) {
-                        Some(node) => {
-                            // A known task outside `unloaded` ends the walk, as
-                            // its chain is loaded (upstream `#loadChain`).
-                            let unloaded = self
-                                .unloaded
-                                .lock()
-                                .map(|unloaded| unloaded.contains(&task_id))
-                                .unwrap_or(true);
-                            if !unloaded && Up::Task(task_id) != start {
-                                return Ok(());
+        let mut passed: Vec<TaskId> = Vec::new();
+        let mut installed = false;
+        let result: SessionResult<()> = async {
+            while let Some(current) = at {
+                count_site(6);
+                match current {
+                    Up::Task(task_id) => {
+                        // Created in this commit: the load from its own record
+                        // covers what is above it.
+                        if self.node(task_id, None).is_none()
+                            && overlay.is_some_and(|overlay| overlay.tasks.contains_key(&task_id))
+                        {
+                            break;
+                        }
+                        let node = match self.node(task_id, overlay) {
+                            Some(node) => {
+                                // A known task outside `unloaded` ends the walk,
+                                // as its chain is loaded.
+                                let unloaded = self
+                                    .unloaded
+                                    .lock()
+                                    .map(|unloaded| unloaded.contains(&task_id))
+                                    .unwrap_or(true);
+                                if !unloaded {
+                                    break;
+                                }
+                                node
                             }
-                            node
-                        }
-                        None => {
-                            let record = self.storage.task(task_id, &self.context).await?;
-                            let Some(record) = record else {
-                                return Ok(());
-                            };
-                            let node = node_of(&record);
-                            if matches!(record.state, TaskState::Terminal { .. }) {
-                                self.settle_loaded(record.id, node.clone());
+                            None => {
+                                // Through the line's Storage: a task whose
+                                // creation or end is not published yet waits for it.
+                                let Some(record) =
+                                    self.storage.task(task_id, &self.context).await?
+                                else {
+                                    return Ok(());
+                                };
+                                let node = node_of(&record);
+                                if matches!(record.state, TaskState::Terminal { .. }) {
+                                    self.settle_loaded(record.id, node.clone());
+                                }
+                                installed = true;
+                                node
                             }
-                            node
-                        }
-                    };
-                    at = Some(parent_of_node(&node));
-                }
-                Up::Conversation(id) => {
-                    let edge = match self.edge(id, overlay) {
-                        Some(edge) => edge,
-                        None => {
-                            let record = self.storage.conversation(id, &self.context).await?;
-                            let owner = record.and_then(|record| {
-                                record.owner.as_ref().map(|owner| owner.task_id)
-                            });
-                            self.set_edge(id, owner);
-                            owner
-                        }
-                    };
-                    at = edge.map(Up::Task);
+                        };
+                        passed.push(task_id);
+                        at = Some(parent_of_node(&node));
+                    }
+                    Up::Conversation(id) => {
+                        let edge = match self.edge(id, overlay) {
+                            Some(edge) => edge,
+                            None => {
+                                // A conversation whose creation is not published
+                                // yet waits for it, so a missing record is never
+                                // mistaken for an ownerless one.
+                                let record = self.storage.conversation(id, &self.context).await?;
+                                let owner = record.and_then(|record| {
+                                    record.owner.as_ref().map(|owner| owner.task_id)
+                                });
+                                self.set_edge(id, owner);
+                                installed = true;
+                                owner
+                            }
+                        };
+                        at = edge.map(Up::Task);
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        // `quiet` counts a live task whose chain is not loaded as inside every
+        // scope it may be in: what this load resolved, also when it stopped
+        // early, can make such a scope idle without a task change below it.
+        let live_passed = self
+            .live
+            .lock()
+            .map(|live| passed.iter().any(|id| live.contains_key(id)))
+            .unwrap_or(false);
+        if live_passed || (installed && self.live_unloaded()) {
+            self.unknowns_changed.store(true, Ordering::SeqCst);
+            // A waiter such a task held is checked again at the pass's end.
+            if !self.reconciling.load(Ordering::SeqCst) {
+                self.schedule_reconcile();
+            }
+        }
+        // The tasks this walk passed have a loaded chain now.
+        if let Ok(mut unloaded) = self.unloaded.lock() {
+            for passed in passed {
+                unloaded.remove(&passed);
+            }
+        }
+        result
+    }
+
+    /// Whether a live task's chain is not loaded yet: one `quiet` counts as
+    /// inside every scope it may be in (upstream `#liveUnloaded`).
+    fn live_unloaded(&self) -> bool {
+        let unloaded = self
+            .unloaded
+            .lock()
+            .map(|unloaded| unloaded.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let Ok(live) = self.live.lock() else {
+            return false;
+        };
+        unloaded.iter().any(|id| live.contains_key(id))
     }
 
     fn set_edge(self: &Arc<Self>, conversation_id: ConversationId, owner: Option<TaskId>) {
@@ -3273,6 +3402,17 @@ impl SchedulerInner {
             };
             if record.background || !counts(&record) {
                 continue;
+            }
+            // Walks up from the record's owner, as upstream `#inScope`: work
+            // below a background owner is outside every ordinary scope.
+            if let Some(owner) = record.owner {
+                let background = self
+                    .node(owner, None)
+                    .map(|fields| fields.background)
+                    .unwrap_or(true);
+                if background {
+                    continue;
+                }
             }
             if !self.in_conversation_scope(&record, conversation_id, false) {
                 return false;
@@ -5851,6 +5991,57 @@ impl SchedulerService for TaskScheduler {
         if let Ok(mut ids) = self.inner.provider_session_ids.lock() {
             ids.clear();
         }
+    }
+
+    fn idle_marks(&self) -> Option<Vec<(ConversationId, bool, bool)>> {
+        let marks = self.idle_mark_list()?;
+        Some(
+            marks
+                .into_iter()
+                .map(|(id, idle)| (id, idle, self.inner.inactive(id)))
+                .collect(),
+        )
+    }
+
+    fn idle_state(&self) -> Option<IdleState> {
+        let marks: Vec<(ConversationId, bool)> = self
+            .inner
+            .contexts
+            .lock()
+            .ok()?
+            .iter()
+            .map(|(id, kept)| (*id, kept.idle_since.is_some()))
+            .collect();
+        let contexts = marks.len();
+        let mut idle_contexts = 0;
+        let mut idle_mismatches = 0;
+        for (id, idle) in marks {
+            idle_contexts += usize::from(idle);
+            if idle != self.inner.inactive(id) {
+                idle_mismatches += 1;
+            }
+        }
+        Some(IdleState {
+            contexts,
+            idle_contexts,
+            idle_mismatches,
+            full_idle_checks: self.inner.full_idle_checks.load(Ordering::SeqCst),
+        })
+    }
+}
+
+impl TaskScheduler {
+    /// The kept contexts' idle marks (upstream `idleSince`), copied.
+    fn idle_mark_list(&self) -> Option<Vec<(ConversationId, bool)>> {
+        Some(
+            self.inner
+                .contexts
+                .lock()
+                .ok()?
+                .iter()
+                .map(|(id, kept)| (*id, kept.idle_since.is_some()))
+                .collect(),
+        )
     }
 }
 

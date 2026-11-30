@@ -323,12 +323,10 @@ fn tracks_ownership_chains_deeper_than_the_call_stack() {
         large_time.as_secs_f64() / small_time.as_secs_f64()
     );
     // Linear: 2x the depth is about 2x the steps; the owner-chain walk was 4x.
+    // The step count is the measure: a wall-clock ratio flakes on a debug
+    // build under load.
     assert!(
         large_steps < small_steps.saturating_mul(3),
         "ownership steps grow faster than linearly: {small_steps} → {large_steps}"
-    );
-    assert!(
-        large_time < small_time.mul_f64(3.5),
-        "wall time grows faster than linearly: {small_time:?} → {large_time:?}"
     );
 }

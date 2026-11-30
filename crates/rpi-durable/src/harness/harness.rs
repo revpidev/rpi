@@ -203,6 +203,32 @@ impl HarnessImpl {
         .await)
     }
 
+    /// The scheduler's incremental idle state against a full recompute, for
+    /// tests of the idleness accounting (upstream `SCHEDULER_IDLE_STATE`).
+    #[doc(hidden)]
+    pub fn idle_state(&self) -> Option<crate::harness::scheduler::IdleState> {
+        self.tasks.idle_state()
+    }
+
+    /// Per kept context: its conversation, whether it is marked idle, and
+    /// whether a full recompute says inactive (for tests).
+    #[doc(hidden)]
+    pub fn idle_marks(&self) -> Option<Vec<(ConversationId, bool, bool)>> {
+        self.tasks.idle_marks()
+    }
+
+    /// Wait for idleness of `conversation_id` (of every ownerless conversation
+    /// when `None`) without enabling scheduling, for tests of the idleness
+    /// accounting of a reopened, paused Harness.
+    #[doc(hidden)]
+    pub async fn wait_for_idle_paused(
+        &self,
+        conversation_id: Option<ConversationId>,
+        context: &Context,
+    ) -> SessionResult<()> {
+        self.tasks.wait_for_idle(conversation_id, context).await
+    }
+
     /// Enable task scheduling (idempotent; errors after close).
     pub fn resume(&self) -> SessionResult<()> {
         self.assert_open()?;

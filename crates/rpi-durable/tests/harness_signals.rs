@@ -3,6 +3,7 @@
 //! `packages/durable/test/harness-signals.test.ts` @ fb0fe823).
 
 mod scheduler_support;
+mod test_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +24,26 @@ use rpi_durable::{SignalDefinition, SignalState, define_signal};
 use scheduler_support::{
     Opened, Spec, add_task, context, open_with_options, open_with_storage, root,
 };
+use test_support::{TempDir, cleanup_temp_dirs};
+
+/// A JSONL storage under a temporary directory, for a real reopen.
+async fn open_jsonl_storage(dir: &TempDir) -> Arc<dyn Storage> {
+    let directory = dir.path_str();
+    let fs: Arc<dyn rpi_durable::fs::FileSystem> =
+        Arc::new(rpi_durable::fs::StdFileSystem::new(dir.path()));
+    let storage = rpi_durable::storage::JsonlStorage::open(
+        &directory,
+        fs,
+        rpi_durable::storage::JsonlStorageOptions {
+            fsync: false,
+            read_only: false,
+        },
+        &context(),
+    )
+    .await
+    .expect("open jsonl storage");
+    Arc::new(storage)
+}
 
 /// `test.answer`: `{ text: string }`.
 static ANSWER: std::sync::LazyLock<rpi_durable::signals::SignalToken> =
@@ -330,6 +351,53 @@ async fn delivery_answers_closed_for_an_abort_marked_task() {
     harness.close(&context()).await.unwrap();
 }
 
+/// Upstream "reads the task, so it throws ReadAfterWrite after a table write":
+/// the second delivery in one commit reads the task after the first one's
+/// write.
+#[tokio::test]
+async fn a_signal_reads_the_task_so_it_throws_read_after_write_after_a_table_write() {
+    let opened = open(vec![Arc::new(AskTask)], None, false).await;
+    let harness = &opened.harness;
+    let id = start(harness, &["a"], None).await;
+    let second = harness
+        .session()
+        .commit_with(
+            commit_fn(move |tx| {
+                Box::pin(async move {
+                    tx.signal(id, &ANSWER, "a", &answer("one"), tx.now())
+                        .await?;
+                    tx.signal(id, &ANSWER, "b", &answer("two"), tx.now())
+                        .await?;
+                    Ok(())
+                })
+            }),
+            &context(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            second,
+            Err(SessionError::Storage(
+                rpi_durable::StorageError::ReadAfterWrite("signal")
+            ))
+        ),
+        "{second:?}"
+    );
+    // The commit stored nothing: the task still waits for its value.
+    assert_eq!(status_of(harness, id).await, "pending");
+    harness
+        .signal(id, &ANSWER, "a", &answer("one"), &context())
+        .await
+        .unwrap();
+    let record = settled(harness, id).await;
+    assert_eq!(
+        outcome_result(&record)["states"],
+        serde_json::json!([{ "kind": "value", "value": { "text": "one" } }])
+    );
+    harness.close(&context()).await.unwrap();
+}
+
 #[tokio::test]
 async fn deliveries_of_one_task_decide_against_each_other() {
     let opened = open(vec![Arc::new(AskTask)], None, false).await;
@@ -337,9 +405,10 @@ async fn deliveries_of_one_task_decide_against_each_other() {
     let id = start(harness, &["a", "b"], None).await;
     // Upstream starts three deliveries together in one commit (`Promise.all`),
     // where the second to `a` finds the first staged and answers `duplicate`.
-    // A delivery awaited after another reads the task after a write and is
-    // refused (`ReadAfterWrite`, the next test), so the port delivers in
-    // sequence: the decisions are the same.
+    // A `Transaction` is exclusive (`&mut`), so two deliveries cannot run
+    // side by side in one commit here [N/A-lang]; the port delivers in
+    // sequence, and a delivery awaited after another reads the task after a
+    // write and is refused (`ReadAfterWrite`, the next test).
     assert_eq!(
         harness
             .signal(id, &ANSWER, "a", &answer("first"), &context())
@@ -1499,6 +1568,50 @@ async fn an_any_wait_resumes_once_one_task_in_on_is_terminal_with_the_ended_ones
         first_record.state
     );
     harness.close(&context()).await.unwrap();
+}
+
+/// Upstream "is active in wake() once a task in on is terminal, not while all
+/// are live": after a reopen without `Ask`, the children are blocked and only
+/// the waiter can become active.
+#[tokio::test]
+async fn an_any_wait_is_active_in_wake_once_a_task_in_on_is_terminal_not_while_all_are_live() {
+    let dir = TempDir::new("rpi-durable-signals-any-reopen");
+    let storage = open_jsonl_storage(&dir).await;
+    let first = open_with_storage_and_clock(
+        Arc::clone(&storage),
+        vec![Arc::new(AskTask), Arc::new(ParentTask)],
+        None,
+        true,
+    )
+    .await;
+    let harness = &first.harness;
+    let (id, first_child, _) = start_parent(harness).await;
+    harness.close(&context()).await.unwrap();
+    drop(storage);
+    // Reopened paused, without `Ask`: the children are blocked, and only the
+    // waiter can become active.
+    let storage = open_jsonl_storage(&dir).await;
+    let second = open_with_storage_and_clock(storage, vec![Arc::new(ParentTask)], None, true).await;
+    let harness = &second.harness;
+    eventually(|| async { !harness.wake().active }).await;
+    assert!(!harness.wake().active);
+    // Aborting a blocked child settles it `orphaned` at once, without
+    // scheduling.
+    harness.abort_task(first_child, &context()).await.unwrap();
+    assert_eq!(status_of(harness, first_child).await, "terminal");
+    eventually(|| async { harness.wake().active }).await;
+    harness.resume().unwrap();
+    let record = settled(harness, id).await;
+    assert_eq!(
+        record.state,
+        TaskState::Terminal {
+            outcome: TaskOutcome::Completed {
+                result: serde_json::json!({ "reason": "tasks", "ended": [first_child] }),
+            },
+        }
+    );
+    harness.close(&context()).await.unwrap();
+    cleanup_temp_dirs("rpi-durable-signals-any-reopen");
 }
 
 // ---------------------------------------------------------------------------
