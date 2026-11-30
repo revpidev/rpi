@@ -315,9 +315,9 @@ impl From<WaitError> for SessionError {
     }
 }
 
-/// A terminal submission (`done` or `unanswered`).
+/// A terminal submission (`done` or `unanswered`), as [`crate::signals::is_settled`].
 pub fn is_settled(record: &SubmissionRecord) -> bool {
-    record.status() == "done" || record.status() == "unanswered"
+    crate::signals::is_settled(record)
 }
 
 /// Awaitable host object for one durably admitted submission.
@@ -397,10 +397,18 @@ async fn admit(
     {
         check_input_entry(entry)?;
     }
-    let (request_id, record_type) = match draft {
-        SubmissionDraft::Input(input) => (input.request_id.as_deref(), "input"),
-        SubmissionDraft::Continue(continuation) => (continuation.request_id.as_deref(), "continue"),
-        SubmissionDraft::Write(write) => (write.request_id.as_deref(), "write"),
+    let (request_id, notify, record_type) = match draft {
+        SubmissionDraft::Input(input) => {
+            (input.request_id.as_deref(), input.notify.clone(), "input")
+        }
+        SubmissionDraft::Continue(continuation) => (
+            continuation.request_id.as_deref(),
+            continuation.notify.clone(),
+            "continue",
+        ),
+        SubmissionDraft::Write(write) => {
+            (write.request_id.as_deref(), write.notify.clone(), "write")
+        }
     };
     let is_write = record_type == "write";
     if let Some(request_id) = request_id
@@ -445,6 +453,7 @@ async fn admit(
                 .create_submission(crate::session::SubmissionCreate::Write {
                     conversation_id,
                     request_id: request_id.map(str::to_string),
+                    notify,
                 })
                 .await?;
             tx.place_submission(record.id(), entry.id)?;
@@ -504,6 +513,7 @@ async fn admit(
             .create_submission(crate::session::SubmissionCreate::Continue {
                 conversation_id,
                 request_id: request_id.map(str::to_string),
+                notify,
             })
             .await?;
         let result =
@@ -540,14 +550,17 @@ async fn admit(
             SubmissionDraft::Input(_) => crate::session::SubmissionCreate::Input {
                 conversation_id,
                 request_id: request_id.map(str::to_string),
+                notify,
             },
             SubmissionDraft::Continue(_) => crate::session::SubmissionCreate::Continue {
                 conversation_id,
                 request_id: request_id.map(str::to_string),
+                notify,
             },
             SubmissionDraft::Write(_) => crate::session::SubmissionCreate::Write {
                 conversation_id,
                 request_id: request_id.map(str::to_string),
+                notify,
             },
         };
         let record = tx.create_submission(create).await?;
@@ -621,6 +634,7 @@ async fn admit(
                     .create_submission(crate::session::SubmissionCreate::Write {
                         conversation_id,
                         request_id: request_id.map(str::to_string),
+                        notify,
                     })
                     .await?;
                 tx.settle_submission(
@@ -642,6 +656,7 @@ async fn admit(
                 .create_submission(crate::session::SubmissionCreate::Write {
                     conversation_id,
                     request_id: request_id.map(str::to_string),
+                    notify,
                 })
                 .await?;
             tx.place_submission(record.id(), entry.id)?;
@@ -656,6 +671,7 @@ async fn admit(
                 .create_submission(crate::session::SubmissionCreate::Input {
                     conversation_id,
                     request_id: request_id.map(str::to_string),
+                    notify,
                 })
                 .await?;
             tx.place_submission(record.id(), entry.id)?;
@@ -747,6 +763,7 @@ mod tests {
             conversation_id: id_from_number(1),
             trace: None,
             request_id: None,
+            notify: None,
             status: InputSubmissionStatus::Done {
                 entry: id_from_number(1),
                 answer: id_from_number(2),
@@ -758,6 +775,7 @@ mod tests {
             conversation_id: id_from_number(1),
             trace: None,
             request_id: None,
+            notify: None,
             status: WriteSubmissionStatus::Queued,
         };
         assert!(!is_settled(&queued));

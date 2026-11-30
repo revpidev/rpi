@@ -1,5 +1,6 @@
 //! Durable data model and storage contract (port of the storage-relevant
-//! sections of `packages/durable/src/types.ts` @ `b4afdddf`).
+//! sections of `packages/durable/src/types.ts` @ `b4afdddf`, with the v1.6.0
+//! signal and wake fields of durable `473515f9c` @ fb0fe823).
 //!
 //! The minimal record set is exactly what the shared conformance suite and the
 //! three backends compile and run against (V17-13 §8-5): conversation, entry,
@@ -16,6 +17,7 @@ use crate::chord::telemetry::TelemetryCarrier;
 use crate::errors::{StorageError, StorageResult};
 use crate::ids::{ConversationId, DocumentId, EntryId, Id, Seq, SubmissionId, TaskId};
 use crate::session::TaskOwnership;
+use crate::signals::SignalKey;
 
 /// `Message` is reused from rpi-ai (upstream `types.ts:3` type-only import).
 pub use rpi_ai::types::Message;
@@ -116,14 +118,57 @@ impl EntryRecord {
     }
 }
 
-/// How a waiting task treats the tasks it waits on.
+/// How a waiting task treats the tasks it waits on (spec §5.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum JoinPolicy {
-    /// Fail as soon as one waited task fails.
+    /// Wait for every waited task to settle too, but abort the others once one
+    /// fails.
     FailFast,
-    /// Wait for every waited task to settle.
+    /// Resume once every task in `on` is terminal.
     AllSettled,
+    /// Resume once at least one task in `on` is terminal.
+    Any,
+}
+
+/// Why parked work runs again, as the reservation that woke it recorded
+/// (upstream `WakeReason`). Kept until the task commits another checkpoint,
+/// parks, or ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "reason",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum WakeReason {
+    /// The sleep's `until` came, with no signal listed.
+    Time,
+    /// `until` came before any listed signal.
+    Expired,
+    /// The key whose value woke it; read the value with `read_signal()`.
+    Signal {
+        /// Signal name.
+        signal: String,
+        /// Key under the signal.
+        key: String,
+    },
+    /// The terminal tasks of the wait's `on` at the reservation.
+    Tasks {
+        /// Tasks of `on` that were terminal when the reservation ran.
+        ended: Vec<TaskId>,
+    },
+}
+
+impl WakeReason {
+    /// The serialized tag (`"time"` / `"expired"` / `"signal"` / `"tasks"`).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            WakeReason::Time => "time",
+            WakeReason::Expired => "expired",
+            WakeReason::Signal { .. } => "signal",
+            WakeReason::Tasks { .. } => "tasks",
+        }
+    }
 }
 
 /// JSON-safe error snapshot persisted instead of a runtime `Error` object.
@@ -172,34 +217,57 @@ pub enum TaskOutcome {
 }
 
 /// Complete durable execution state of a task.
+///
+/// A task never writes its own `wake`: a commit of the same checkpoint keeps
+/// it, any other state drops it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TaskState {
     /// Eligible for scheduling.
     Pending {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
+        /// Why the task woke from its last wait or sleep, kept while it runs at
+        /// the checkpoint it woke at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<WakeReason>,
     },
     /// Reserved by one in-memory task invocation.
     Running {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
+        /// Why the task woke from its last wait or sleep, kept while it runs at
+        /// the checkpoint it woke at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<WakeReason>,
     },
-    /// Parked until every task in `on` is terminal.
+    /// Parked until every task in `on` is terminal, or — with `policy: any`
+    /// — until one of them is.
     Waiting {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
         /// Tasks this task waits on.
         on: Vec<TaskId>,
-        /// How the wait reacts to failures.
+        /// How the wait reacts to failures and endings.
         policy: JoinPolicy,
     },
-    /// Parked without an invocation until the Harness clock reaches `until`.
+    /// Parked without an invocation until the Harness clock reaches `until`,
+    /// or one of `signals` holds a value no wake used, whichever comes first;
+    /// then resumes at `checkpoint`. Needs `until` or a non-empty `signals`.
+    /// An abort mark does not wait for it.
     Sleeping {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
         /// Deadline on the `HarnessOptions.now` clock, in milliseconds.
-        until: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<f64>,
+        /// Signal keys the sleep wakes on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signals: Option<Vec<SignalKey>>,
     },
     /// Outcome decided; runs no more code.
     Completing {
@@ -214,6 +282,30 @@ pub enum TaskState {
 }
 
 impl TaskState {
+    /// The `wake` of a `pending` or `running` state.
+    pub fn wake(&self) -> Option<&WakeReason> {
+        match self {
+            TaskState::Pending { wake, .. } | TaskState::Running { wake, .. } => wake.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The state without its `wake`, for the comparison that tells a
+    /// checkpoint committed again from durable progress.
+    pub fn without_wake(&self) -> Self {
+        match self {
+            TaskState::Pending { checkpoint, .. } => TaskState::Pending {
+                checkpoint: checkpoint.clone(),
+                wake: None,
+            },
+            TaskState::Running { checkpoint, .. } => TaskState::Running {
+                checkpoint: checkpoint.clone(),
+                wake: None,
+            },
+            other => other.clone(),
+        }
+    }
+
     /// The persisted status discriminator.
     pub fn status(&self) -> &'static str {
         match self {
@@ -425,6 +517,10 @@ pub enum SubmissionRecord {
         /// Host-provided deduplication key, scoped to the conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The task to deliver `SubmissionSettled` to under `key` when the
+        /// submission settles (upstream `SubmissionNotify`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<SubmissionNotify>,
         #[serde(flatten)]
         status: InputSubmissionStatus,
     },
@@ -442,6 +538,10 @@ pub enum SubmissionRecord {
         /// Host-provided deduplication key, scoped to the conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The task to deliver `SubmissionSettled` to under `key` when the
+        /// submission settles (upstream `SubmissionNotify`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<SubmissionNotify>,
         #[serde(flatten)]
         status: ContinueSubmissionStatus,
     },
@@ -458,9 +558,24 @@ pub enum SubmissionRecord {
         /// Host-provided deduplication key, scoped to the conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// The task to deliver `SubmissionSettled` to under `key` when the
+        /// submission settles (upstream `SubmissionNotify`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<SubmissionNotify>,
         #[serde(flatten)]
         status: WriteSubmissionStatus,
     },
+}
+
+/// Where a settling submission delivers `SubmissionSettled` (upstream
+/// `SubmissionNotify`): a task, and the key it sleeps on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionNotify {
+    /// Task to deliver to.
+    pub task_id: TaskId,
+    /// Key under the built-in `SubmissionSettled` signal.
+    pub key: String,
 }
 
 impl SubmissionRecord {
@@ -494,6 +609,15 @@ impl SubmissionRecord {
             SubmissionRecord::Input { request_id, .. }
             | SubmissionRecord::Continue { request_id, .. }
             | SubmissionRecord::Write { request_id, .. } => request_id.as_deref(),
+        }
+    }
+
+    /// Where a settling submission delivers `SubmissionSettled`.
+    pub fn notify(&self) -> Option<&SubmissionNotify> {
+        match self {
+            SubmissionRecord::Input { notify, .. }
+            | SubmissionRecord::Continue { notify, .. }
+            | SubmissionRecord::Write { notify, .. } => notify.as_ref(),
         }
     }
 

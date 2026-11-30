@@ -51,12 +51,15 @@ pub enum TaskGraphState {
         /// Current checkpoint phase.
         phase: String,
     },
-    /// Sleeping until the Harness clock reaches a deadline.
+    /// Sleeping until the Harness clock reaches a deadline, or one of
+    /// `signals` holds a value no wake used.
     Sleeping {
         /// Current checkpoint phase.
         phase: String,
-        /// Deadline on the harness clock.
-        until: f64,
+        /// Deadline on the harness clock; absent for a sleep on signals only.
+        until: Option<f64>,
+        /// Signal keys the sleep wakes on.
+        signals: Option<Vec<crate::signals::SignalKey>>,
     },
     /// Parked on other tasks.
     Waiting {
@@ -684,11 +687,12 @@ fn node_of(
 }
 
 fn state_of(record: &TaskRecord) -> TaskGraphState {
+    use crate::signals::SignalKey;
     match &record.state {
-        TaskState::Pending { checkpoint } => TaskGraphState::Pending {
+        TaskState::Pending { checkpoint, .. } => TaskGraphState::Pending {
             phase: phase_of(checkpoint),
         },
-        TaskState::Running { checkpoint } => TaskGraphState::Running {
+        TaskState::Running { checkpoint, .. } => TaskGraphState::Running {
             phase: phase_of(checkpoint),
         },
         TaskState::Waiting {
@@ -700,9 +704,19 @@ fn state_of(record: &TaskRecord) -> TaskGraphState {
             on: on.clone(),
             policy: *policy,
         },
-        TaskState::Sleeping { checkpoint, until } => TaskGraphState::Sleeping {
+        TaskState::Sleeping {
+            checkpoint,
+            until,
+            signals,
+        } => TaskGraphState::Sleeping {
             phase: phase_of(checkpoint),
             until: *until,
+            signals: signals.as_ref().map(|signals| {
+                signals
+                    .iter()
+                    .map(|key| SignalKey::new(&key.signal, &key.key))
+                    .collect()
+            }),
         },
         // Terminal records never reach here: they leave the graph.
         TaskState::Completing { outcome } | TaskState::Terminal { outcome } => {

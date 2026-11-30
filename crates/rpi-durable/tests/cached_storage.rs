@@ -57,6 +57,7 @@ async fn publication_shares_arc_records_and_keeps_awaited_terminal_tasks() {
         conversation_id,
         TaskState::Pending {
             checkpoint: serde_json::json!({ "phase": "prepare" }),
+            wake: None,
         },
     );
     cache

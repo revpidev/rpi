@@ -15,11 +15,12 @@ use crate::chord::delta::Op;
 use crate::chord::json::{JsonObject, JsonValue};
 use crate::errors::StorageResult;
 use crate::ids::{ConversationId, DocumentId, EntryId, SubmissionId, TaskId, id_from_number};
+use crate::signals::SignalKey;
 use crate::types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
     DocumentCreate, DocumentPoint, DocumentQuery, DocumentScope, EntryQuery, EntryRecord,
-    InputSubmissionStatus, ScanOrder, Storage, StorageExt, StorageWrite, SubmissionQuery,
-    SubmissionRecord, TaskQuery, TaskRecord, TaskState,
+    InputSubmissionStatus, JoinPolicy, ScanOrder, Storage, StorageExt, StorageWrite,
+    SubmissionQuery, SubmissionRecord, TaskQuery, TaskRecord, TaskState, WakeReason,
 };
 
 /// Boxed case future.
@@ -107,6 +108,7 @@ fn pending_task(id: TaskId, conversation_id: ConversationId, phase: &str) -> Tas
         ended_at: None,
         state: TaskState::Pending {
             checkpoint: serde_json::json!({ "phase": phase }),
+            wake: None,
         },
         memos: None,
     }
@@ -136,6 +138,7 @@ fn input_queued(
         id,
         conversation_id,
         request_id: request_id.map(str::to_string),
+        notify: None,
         status: InputSubmissionStatus::Queued,
         trace: None,
     }
@@ -228,6 +231,7 @@ fn case_2_mixed_commit_rollback(storage: Arc<dyn Storage>) -> ConformanceFuture 
             id: submission_id,
             conversation_id: root,
             request_id: Some("request-1".to_string()),
+            notify: None,
             status: InputSubmissionStatus::Placed { entry: entry_id },
             trace: None,
         };
@@ -265,11 +269,13 @@ fn case_2_mixed_commit_rollback(storage: Arc<dyn Storage>) -> ConformanceFuture 
         let mut running = task.clone();
         running.state = TaskState::Running {
             checkpoint: serde_json::json!({ "phase": "effect" }),
+            wake: None,
         };
         let done_input = SubmissionRecord::Input {
             id: submission_id,
             conversation_id: root,
             request_id: Some("request-1".to_string()),
+            notify: None,
             status: InputSubmissionStatus::Done {
                 entry: entry_id,
                 answer: transient_entry_id,
@@ -341,11 +347,13 @@ fn case_3_detaches_writes(storage: Arc<dyn Storage>) -> ConformanceFuture {
         let mut stored_task = pending_task(task_id, root, "ready");
         stored_task.state = TaskState::Pending {
             checkpoint: serde_json::json!({ "phase": "ready", "nested": { "count": 1 } }),
+            wake: None,
         };
         let stored_input = SubmissionRecord::Input {
             id: submission_id,
             conversation_id: root,
             request_id: None,
+            notify: None,
             status: InputSubmissionStatus::Unanswered {
                 entry: None,
                 reason: "failed".to_string(),
@@ -1617,6 +1625,7 @@ fn case_11_task_replacement_and_pages(storage: Arc<dyn Storage>) -> ConformanceF
         let mut running = first_task.clone();
         running.state = TaskState::Running {
             checkpoint: serde_json::json!({ "phase": "effect", "attempt": 1 }),
+            wake: None,
         };
         running.abort_requested = true;
         storage
@@ -1848,7 +1857,8 @@ fn case_sleeping(storage: Arc<dyn Storage>) -> ConformanceFuture {
         let mut sleeping = pending_task(sleeping_id, root, "next");
         sleeping.state = TaskState::Sleeping {
             checkpoint: serde_json::json!({ "phase": "next" }),
-            until: 61_000.0,
+            until: Some(61_000.0),
+            signals: None,
         };
         sleeping.memos = Some({
             let mut memos = JsonObject::new();
@@ -1890,6 +1900,7 @@ fn case_sleeping(storage: Arc<dyn Storage>) -> ConformanceFuture {
         let running = TaskRecord {
             state: TaskState::Running {
                 checkpoint: serde_json::json!({ "phase": "next" }),
+                wake: None,
             },
             ..sleeping
         };
@@ -1909,6 +1920,112 @@ fn case_sleeping(storage: Arc<dyn Storage>) -> ConformanceFuture {
         check_eq!(
             scan(crate::types::TaskStatus::Running).await?,
             vec![running]
+        );
+        Ok(())
+    })
+}
+
+fn case_sleeps_on_signals(storage: Arc<dyn Storage>) -> ConformanceFuture {
+    Box::pin(async move {
+        let root = create_root(&storage).await?;
+        let mut ids: Vec<TaskId> = Vec::new();
+        for _ in 0..5 {
+            ids.push(id_from_number(
+                storage.mint_id().await.map_err(|e| e.to_string())?,
+            ));
+        }
+        let signals = vec![SignalKey::new("app.answer", "a")];
+        let mut memos = JsonObject::new();
+        memos.insert(
+            "pi.signal.app.answer/a".to_string(),
+            serde_json::json!({ "version": 1, "value": { "text": "yes" } }),
+        );
+        let tasks: Vec<TaskRecord> = vec![
+            // A sleep without `until`, waiting only for a signal.
+            TaskRecord {
+                state: TaskState::Sleeping {
+                    checkpoint: serde_json::json!({ "phase": "next" }),
+                    until: None,
+                    signals: Some(signals.clone()),
+                },
+                ..pending_task(ids[0], root, "next")
+            },
+            TaskRecord {
+                state: TaskState::Sleeping {
+                    checkpoint: serde_json::json!({ "phase": "next" }),
+                    until: Some(61_000.0),
+                    signals: Some(signals.clone()),
+                },
+                memos: Some(memos),
+                ..pending_task(ids[1], root, "next")
+            },
+            TaskRecord {
+                state: TaskState::Waiting {
+                    checkpoint: serde_json::json!({ "phase": "next" }),
+                    on: vec![ids[0], ids[1]],
+                    policy: JoinPolicy::Any,
+                },
+                ..pending_task(ids[2], root, "next")
+            },
+            TaskRecord {
+                state: TaskState::Pending {
+                    checkpoint: serde_json::json!({ "phase": "next" }),
+                    wake: Some(WakeReason::Tasks {
+                        ended: vec![ids[0]],
+                    }),
+                },
+                ..pending_task(ids[3], root, "next")
+            },
+            TaskRecord {
+                state: TaskState::Running {
+                    checkpoint: serde_json::json!({ "phase": "next" }),
+                    wake: Some(WakeReason::Signal {
+                        signal: "app.answer".to_string(),
+                        key: "a".to_string(),
+                    }),
+                },
+                ..pending_task(ids[4], root, "next")
+            },
+        ];
+        storage
+            .commit_one(
+                &tasks
+                    .iter()
+                    .cloned()
+                    .map(|value| StorageWrite::Task { value })
+                    .collect::<Vec<_>>(),
+                &BACKGROUND_CONTEXT,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        for task in &tasks {
+            check_eq!(task_by_id(&storage, task.id).await?, task.clone());
+        }
+        let scan = |status| {
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .scan_tasks(
+                        TaskQuery {
+                            status: Some(status),
+                            ..Default::default()
+                        },
+                        10,
+                        None,
+                        &BACKGROUND_CONTEXT,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .map(|page| page.items)
+            }
+        };
+        check_eq!(
+            scan(crate::types::TaskStatus::Sleeping).await?,
+            vec![tasks[0].clone(), tasks[1].clone()]
+        );
+        check_eq!(
+            scan(crate::types::TaskStatus::Waiting).await?,
+            vec![tasks[2].clone()]
         );
         Ok(())
     })
@@ -1980,6 +2097,7 @@ fn case_13_request_ids(storage: Arc<dyn Storage>) -> ConformanceFuture {
             id: second,
             conversation_id: root,
             request_id: Some("other".to_string()),
+            notify: None,
             status: InputSubmissionStatus::Placed {
                 entry: id_from_number(storage.mint_id().await.map_err(|e| e.to_string())?),
             },
@@ -2090,6 +2208,7 @@ fn case_14_passive_submissions(storage: Arc<dyn Storage>) -> ConformanceFuture {
             id: done_id,
             conversation_id: root,
             request_id: Some("passive-done".to_string()),
+            notify: None,
             status: crate::types::WriteSubmissionStatus::Queued,
             trace: None,
         };
@@ -2097,6 +2216,7 @@ fn case_14_passive_submissions(storage: Arc<dyn Storage>) -> ConformanceFuture {
             id: failed_id,
             conversation_id: root,
             request_id: Some("passive-failed".to_string()),
+            notify: None,
             status: crate::types::WriteSubmissionStatus::Queued,
             trace: None,
         };
@@ -2118,6 +2238,7 @@ fn case_14_passive_submissions(storage: Arc<dyn Storage>) -> ConformanceFuture {
             id: done_id,
             conversation_id: root,
             request_id: Some("passive-done".to_string()),
+            notify: None,
             status: crate::types::WriteSubmissionStatus::Done {
                 entry: id_from_number(storage.mint_id().await.map_err(|e| e.to_string())?),
             },
@@ -2127,6 +2248,7 @@ fn case_14_passive_submissions(storage: Arc<dyn Storage>) -> ConformanceFuture {
             id: failed_id,
             conversation_id: root,
             request_id: Some("passive-failed".to_string()),
+            notify: None,
             status: crate::types::WriteSubmissionStatus::Unanswered {
                 reason: "closed".to_string(),
                 detail: Some(serde_json::json!({ "retryable": false })),
@@ -3500,6 +3622,7 @@ fn case_21_document_rollback(storage: Arc<dyn Storage>) -> ConformanceFuture {
                             value: TaskRecord {
                                 state: TaskState::Running {
                                     checkpoint: serde_json::json!({ "phase": "effect" }),
+                                    wake: None,
                                 },
                                 ..task_value.clone()
                             },
@@ -3509,6 +3632,7 @@ fn case_21_document_rollback(storage: Arc<dyn Storage>) -> ConformanceFuture {
                                 id: submission,
                                 conversation_id: root,
                                 request_id: Some("atomic".to_string()),
+                                notify: None,
                                 status: InputSubmissionStatus::Unanswered {
                                     entry: None,
                                     reason: "failed".to_string(),
@@ -4076,6 +4200,10 @@ pub fn create_storage_conformance() -> Vec<ConformanceCase> {
             run: case_sleeping,
         },
         ConformanceCase {
+            name: "round-trips sleeps on signals, any waits, and wakes",
+            run: case_sleeps_on_signals,
+        },
+        ConformanceCase {
             name: "indexes request IDs per conversation and replaces complete submission records",
             run: case_13_request_ids,
         },
@@ -4165,7 +4293,11 @@ mod tests {
     #[test]
     fn includes_the_complete_upstream_case_list() {
         let cases = create_storage_conformance();
-        assert_eq!(cases.len(), 26);
+        assert_eq!(cases.len(), 27);
         assert_eq!(cases[12].name, "stores and scans sleeping tasks by status");
+        assert_eq!(
+            cases[13].name,
+            "round-trips sleeps on signals, any waits, and wakes"
+        );
     }
 }

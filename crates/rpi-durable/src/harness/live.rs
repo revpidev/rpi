@@ -871,6 +871,7 @@ mod tests {
                             .create_submission(SubmissionCreate::Input {
                                 conversation_id: record.id,
                                 request_id: None,
+                                notify: None,
                             })
                             .await?;
                         let live = tx

@@ -199,6 +199,7 @@ async fn watch_reports_the_latest_committed_revision() {
         task,
         TaskState::Running {
             checkpoint: serde_json::json!({ "phase": "request" }),
+            wake: None,
         },
     )
     .await;
@@ -267,6 +268,7 @@ async fn synchronous_observers_attach_atomically_detach_and_close_as_failed() {
         task,
         TaskState::Running {
             checkpoint: serde_json::json!({ "phase": "request" }),
+            wake: None,
         },
     )
     .await;
@@ -311,6 +313,7 @@ async fn a_panicking_task_graph_observer_reports_listener_error_and_detaches() {
         task,
         TaskState::Running {
             checkpoint: serde_json::json!({ "phase": "request" }),
+            wake: None,
         },
     )
     .await;
@@ -488,7 +491,8 @@ async fn a_sleeping_task_is_in_the_first_graph_mount() {
         .expect("record");
     record.state = TaskState::Sleeping {
         checkpoint: serde_json::json!({ "phase": "step", "count": 1 }),
-        until: 42_000.0,
+        until: Some(42_000.0),
+        signals: None,
     };
     stamp_task(&opened.harness, record).await;
 

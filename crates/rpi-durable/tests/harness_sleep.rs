@@ -282,7 +282,7 @@ async fn sleeping_task_holds_no_invocation_and_resumes_at_its_checkpoint() {
             .iter()
             .find(|task| task.record.id == id)
             .map(|task| &task.state),
-        Some(TaskInspectionState::Sleeping { until }) if *until == 2_000.0
+        Some(TaskInspectionState::Sleeping { until: Some(until) }) if *until == 2_000.0
     ));
     assert!(!timer.armed.lock().expect("armed").is_empty());
 

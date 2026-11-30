@@ -35,6 +35,7 @@ fn task(id: TaskId, kind: &str, version: u64, input: serde_json::Value) -> TaskR
         ended_at: None,
         state: TaskState::Pending {
             checkpoint: serde_json::json!({ "phase": "call" }),
+            wake: None,
         },
         memos: None,
     }
@@ -109,6 +110,7 @@ async fn old_tool_and_generation_records_migrate_on_jsonl_and_sqlite() {
                         value: TaskRecord {
                             state: TaskState::Pending {
                                 checkpoint: serde_json::json!({ "phase": "prepare", "attempt": 1 }),
+                                wake: None,
                             },
                             ..task(id_from_number(4), "pi.generation", 1, serde_json::json!({}))
                         },

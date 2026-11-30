@@ -305,6 +305,7 @@ pub fn input(
 ) -> SubmissionDraft {
     SubmissionDraft::Input(InputSubmissionDraft {
         request_id: request_id.map(str::to_string),
+        notify: None,
         content: UserContent::Text(content.to_string()),
         when_busy,
         when_idle: None,
@@ -321,6 +322,7 @@ pub fn input_with_entry(
 ) -> SubmissionDraft {
     SubmissionDraft::Input(InputSubmissionDraft {
         request_id: None,
+        notify: None,
         content: UserContent::Text(content.to_string()),
         when_busy,
         when_idle: None,
@@ -333,6 +335,7 @@ pub fn input_with_entry(
 pub fn write(entry: EntryDraft, request_id: Option<&str>) -> SubmissionDraft {
     SubmissionDraft::Write(WriteSubmissionDraft {
         request_id: request_id.map(str::to_string),
+        notify: None,
         entry,
     })
 }

@@ -417,8 +417,8 @@ async fn wait_for_sleeping(opened: &generation_support::Opened, id: TaskId) {
 
 fn poll_at(record: &rpi_durable::types::TaskRecord) -> f64 {
     match &record.state {
-        rpi_durable::types::TaskState::Pending { checkpoint }
-        | rpi_durable::types::TaskState::Running { checkpoint }
+        rpi_durable::types::TaskState::Pending { checkpoint, .. }
+        | rpi_durable::types::TaskState::Running { checkpoint, .. }
         | rpi_durable::types::TaskState::Sleeping { checkpoint, .. } => {
             checkpoint["pollAt"].as_f64().expect("persisted pollAt")
         }
@@ -626,8 +626,8 @@ async fn wait_for_phase(opened: &generation_support::Opened, id: TaskId, phase: 
             .expect("task")
             .expect("record");
         let current = match &record.state {
-            rpi_durable::types::TaskState::Pending { checkpoint }
-            | rpi_durable::types::TaskState::Running { checkpoint }
+            rpi_durable::types::TaskState::Pending { checkpoint, .. }
+            | rpi_durable::types::TaskState::Running { checkpoint, .. }
             | rpi_durable::types::TaskState::Waiting { checkpoint, .. }
             | rpi_durable::types::TaskState::Sleeping { checkpoint, .. } => {
                 checkpoint.get("phase").and_then(|value| value.as_str())
@@ -650,13 +650,16 @@ async fn simulate_crash(opened: &generation_support::Opened, id: TaskId, restart
         .expect("task")
         .expect("record");
     let checkpoint = match &record.state {
-        rpi_durable::types::TaskState::Pending { checkpoint }
-        | rpi_durable::types::TaskState::Running { checkpoint }
+        rpi_durable::types::TaskState::Pending { checkpoint, .. }
+        | rpi_durable::types::TaskState::Running { checkpoint, .. }
         | rpi_durable::types::TaskState::Waiting { checkpoint, .. }
         | rpi_durable::types::TaskState::Sleeping { checkpoint, .. } => checkpoint.clone(),
         _ => panic!("crash fixture needs a live task"),
     };
-    record.state = rpi_durable::types::TaskState::Running { checkpoint };
+    record.state = rpi_durable::types::TaskState::Running {
+        checkpoint,
+        wake: None,
+    };
     record.restarts = restarts;
     opened
         .storage
@@ -1864,6 +1867,7 @@ async fn queue_steering(
             rpi_durable::harness::SubmissionDraft::Input(
                 rpi_durable::harness::InputSubmissionDraft {
                     request_id: None,
+                    notify: None,
                     content: rpi_ai::types::UserContent::Text(content.to_string()),
                     when_busy: Some(rpi_durable::harness::WhenBusy::Steer),
                     when_idle: None,
@@ -1886,6 +1890,7 @@ async fn queue_entry_write(
             rpi_durable::harness::SubmissionDraft::Write(
                 rpi_durable::harness::WriteSubmissionDraft {
                     request_id: None,
+                    notify: None,
                     entry,
                 },
             ),
@@ -2139,6 +2144,7 @@ async fn queue_follow_up(
         .submit(
             SubmissionDraft::Input(InputSubmissionDraft {
                 request_id: None,
+                notify: None,
                 content: rpi_ai::types::UserContent::Text(content.to_string()),
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
@@ -2321,6 +2327,7 @@ async fn submit_with(
             rpi_durable::harness::SubmissionDraft::Input(
                 rpi_durable::harness::InputSubmissionDraft {
                     request_id: None,
+                    notify: None,
                     content: rpi_ai::types::UserContent::Text(content.to_string()),
                     when_busy,
                     when_idle: None,

@@ -48,6 +48,7 @@ async fn seed_interrupted_task(storage: Arc<dyn Storage>) -> rpi_durable::ids::T
         .expect("task record");
     record.state = TaskState::Running {
         checkpoint: serde_json::json!({ "phase": "step", "count": 1 }),
+        wake: None,
     };
     stamp_task(&opened.harness, record).await;
     id

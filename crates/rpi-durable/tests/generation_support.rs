@@ -688,6 +688,7 @@ pub async fn submit_input(
         .submit(
             SubmissionDraft::Input(InputSubmissionDraft {
                 request_id: None,
+                notify: None,
                 content: rpi_ai::types::UserContent::Text(content.to_string()),
                 when_busy: None,
                 when_idle: None,

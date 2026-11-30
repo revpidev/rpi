@@ -851,6 +851,47 @@ pub async fn open_with_telemetry_and_extensions(
     }
 }
 
+/// Open a Harness over `storage` whose registry holds `tasks`, letting `tune`
+/// adjust the options (clock, `onWake`, timers).
+pub async fn open_with_options(
+    storage: Arc<dyn Storage>,
+    tasks: Vec<AnyTask>,
+    tune: impl FnOnce(&mut HarnessOptions),
+) -> Opened {
+    let registry = Arc::new(RegistryImpl::with_builtins(builtins()));
+    if !tasks.is_empty() {
+        let extension = Extension {
+            name: "test".into(),
+            tasks,
+            ..Extension::default()
+        };
+        registry.install(extension).expect("install test extension");
+    }
+    let mut options = HarnessOptions {
+        telemetry: None,
+        models: Models::new(None).into(),
+        identity: None,
+        registry: Arc::clone(&registry) as Arc<dyn rpi_durable::harness::RegistryReader>,
+        settings: None,
+        env: None,
+        conversation_created: None,
+        now: None,
+        set_timer: None,
+        on_wake: None,
+        on_report: None,
+        read_only: false,
+    };
+    tune(&mut options);
+    let harness = open_harness(Arc::clone(&storage), options, &context())
+        .await
+        .expect("open harness");
+    Opened {
+        harness,
+        registry,
+        storage,
+    }
+}
+
 /// All test definitions, each registered under `test.*`.
 pub fn all_tasks() -> Vec<AnyTask> {
     vec![
@@ -1022,8 +1063,8 @@ pub async fn stamp_task(harness: &Arc<HarnessImpl>, record: rpi_durable::types::
 /// The runnable checkpoint of a record, or `null` when it has an outcome.
 pub fn checkpoint(record: &rpi_durable::types::TaskRecord) -> JsonValue {
     match &record.state {
-        TaskState::Pending { checkpoint }
-        | TaskState::Running { checkpoint }
+        TaskState::Pending { checkpoint, .. }
+        | TaskState::Running { checkpoint, .. }
         | TaskState::Waiting { checkpoint, .. }
         | TaskState::Sleeping { checkpoint, .. } => checkpoint.clone(),
         TaskState::Completing { .. } | TaskState::Terminal { .. } => JsonValue::Null,

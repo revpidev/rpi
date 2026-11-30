@@ -58,6 +58,7 @@ use crate::session::{
     SessionImpl, SessionResult, Subscription, TaskCreate, TaskOwnership, Transaction,
     TransactionScope, commit_fn,
 };
+use crate::signals::{SignalState, SignalToken};
 use crate::timers::Timers;
 // The scheduler couples to the conversation host through `bound_conversation`,
 // which composes the invocation-bound handle from the composition module.
@@ -65,7 +66,7 @@ use crate::harness::harness::bound_conversation;
 use crate::harness::types::ConversationHandle;
 use crate::types::{
     JoinPolicy, Storage, StorageWrite, SubmissionQuery, SubmissionRecord, SubmissionStatusFilter,
-    TaskOutcome, TaskOutcomeError, TaskQuery, TaskRecord, TaskState, TaskStatus,
+    TaskOutcome, TaskOutcomeError, TaskQuery, TaskRecord, TaskState, TaskStatus, WakeReason,
 };
 
 /// Page size of scheduler scans (upstream `SCAN_PAGE_SIZE`).
@@ -823,16 +824,18 @@ impl SchedulerInner {
                     && record.abandon_on_restart
                     && !record.abort_requested;
                 if !self.session.is_read_only()
-                    && let TaskState::Running { checkpoint } = &record.state
+                    && let TaskState::Running { checkpoint, wake } = &record.state
                 {
                     // A crash, eviction, or reset cut the phase off: count it and
-                    // write the task back as pending. A normal close writes the
-                    // same state in `join` without counting.
+                    // write the task back as pending, with the wake it woke with.
+                    // A normal close writes the same state in `join` without
+                    // counting.
                     record.restarts = Some(record.restarts.unwrap_or(0) + 1);
                     let mut pending = with_state(
                         &record,
                         TaskState::Pending {
                             checkpoint: checkpoint.clone(),
+                            wake: wake.clone(),
                         },
                     );
                     pending.restarts = record.restarts;
@@ -1039,22 +1042,21 @@ impl SchedulerInner {
             if matches!(record.state, TaskState::Completing { .. }) {
                 continue;
             }
-            if let TaskState::Waiting { on, .. } = &record.state
-                && !record.abort_requested
-                && on.iter().any(|id| {
-                    self.live
-                        .lock()
-                        .map(|live| live.contains_key(id))
-                        .unwrap_or(false)
-                })
+            if !record.abort_requested
+                && matches!(record.state, TaskState::Waiting { .. })
+                && !self.waiting_on(&record).is_empty()
             {
                 continue;
             }
-            if let TaskState::Sleeping { until, .. } = &record.state
-                && !record.abort_requested
-                && *until > now
-            {
-                at = Some(at.map_or(*until, |current| current.min(*until)));
+            if asleep(&record, now) {
+                // A sleep without `until` waits only for signals, which a
+                // delivery's commit wakes.
+                if let TaskState::Sleeping {
+                    until: Some(until), ..
+                } = &record.state
+                {
+                    at = Some(at.map_or(*until, |current| current.min(*until)));
+                }
                 continue;
             }
             if active {
@@ -1236,16 +1238,13 @@ impl SchedulerInner {
                                 .ok()
                                 .and_then(|live| live.get(&id).cloned());
                             if let Some(record) = record
-                                && let TaskState::Running { checkpoint } = &record.state
+                                && let TaskState::Running { .. } = &record.state
                             {
                                 // A close does not count a restart, but it keeps
-                                // the count a crash already accumulated.
-                                let next = with_state(
-                                    &record,
-                                    TaskState::Pending {
-                                        checkpoint: checkpoint.clone(),
-                                    },
-                                );
+                                // the count a crash already accumulated, and the
+                                // wake the task woke with.
+                                let next =
+                                    with_state(&record, pending_again(&record, &record.state));
                                 tx.set_task(next)?;
                             }
                         }
@@ -2879,6 +2878,7 @@ impl SchedulerInner {
         }
         self.load_scopes(false).await?;
         self.wake_due();
+        let now = (self.now)();
         let candidates: Vec<TaskId> = self
             .runnable
             .lock()
@@ -2906,10 +2906,7 @@ impl SchedulerInner {
             if matches!(record.state, TaskState::Completing { .. }) {
                 continue;
             }
-            if let TaskState::Sleeping { until, .. } = &record.state
-                && !record.abort_requested
-                && *until > (self.now)()
-            {
+            if asleep(&record, now) {
                 continue;
             }
             if !record.abort_requested
@@ -2994,9 +2991,14 @@ impl SchedulerInner {
                     task,
                     record: resolved,
                 } => {
+                    // How a run-mode reservation ends a wait or a sleep (spec
+                    // suspendable §2.4): the wake it records, and the signal
+                    // memos it marks consumed or expired.
+                    let woke = (mode == InvocationMode::Run)
+                        .then(|| self.woke(&record, now))
+                        .flatten();
                     if *resolved != record || resolved.status() != TaskStatus::Running {
-                        let checkpoint = record_checkpoint(&resolved);
-                        tx.set_task(with_state(&resolved, TaskState::Running { checkpoint }))?;
+                        tx.set_task(reserved(&resolved, woke.as_ref()))?;
                     }
                     let invocation = self.create_invocation(&record, mode);
                     if let Ok(mut values) = out.lock() {
@@ -3016,18 +3018,53 @@ impl SchedulerInner {
         if record.abort_requested {
             return self.owned_children(record.id, None);
         }
+        let TaskState::Waiting { on, policy, .. } = &record.state else {
+            return Vec::new();
+        };
+        let live = |id: &TaskId| {
+            self.live
+                .lock()
+                .map(|live| live.contains_key(id))
+                .unwrap_or(false)
+        };
+        // An `any` wait one of whose tasks ended holds the waiter no longer.
+        if *policy == JoinPolicy::Any && !on.iter().all(live) {
+            return Vec::new();
+        }
+        on.iter().filter(|id| live(id)).copied().collect()
+    }
+
+    /// How a run-mode reservation ends a record's wait or sleep (spec
+    /// suspendable §2.4): a wait's wake names the terminal tasks of its `on`
+    /// (all of them unless `any`), read as task records; a sleep's, the key
+    /// that woke it, consumed, or its deadline, with the keys that hold nothing
+    /// expired. `None` for a record that neither waits nor sleeps.
+    fn woke(self: &Arc<Self>, record: &TaskRecord, now: f64) -> Option<Woke> {
         match &record.state {
-            TaskState::Waiting { on, .. } => on
-                .iter()
-                .filter(|id| {
-                    self.live
-                        .lock()
-                        .map(|live| live.contains_key(id))
-                        .unwrap_or(false)
+            TaskState::Waiting { on, policy, .. } => {
+                let ended = if *policy == JoinPolicy::Any {
+                    on.iter()
+                        .filter(|id| {
+                            self.live
+                                .lock()
+                                .map(|live| !live.contains_key(id))
+                                .unwrap_or(false)
+                        })
+                        .copied()
+                        .collect()
+                } else {
+                    on.clone()
+                };
+                Some(Woke {
+                    wake: WakeReason::Tasks { ended },
+                    memos: JsonObject::new(),
                 })
-                .copied()
-                .collect(),
-            _ => Vec::new(),
+            }
+            TaskState::Sleeping { .. } => {
+                crate::signals::sleep_wake(&record.state, record.memos.as_ref(), now)
+                    .map(|(wake, memos)| Woke { wake, memos })
+            }
+            _ => None,
         }
     }
 
@@ -3044,10 +3081,7 @@ impl SchedulerInner {
                 .lock()
                 .ok()
                 .and_then(|live| live.get(&id).cloned())
-                .is_some_and(|record| {
-                    record.abort_requested
-                        || matches!(record.state, TaskState::Sleeping { until, .. } if until <= now)
-                });
+                .is_some_and(|record| !asleep(&record, now));
             if due {
                 if let Ok(mut sleeping) = self.sleeping.lock() {
                     sleeping.remove(&id);
@@ -3080,7 +3114,10 @@ impl SchedulerInner {
                         let mut migrated = record.clone();
                         migrated.version = task.version();
                         migrated.input = input;
-                        migrated.state = TaskState::Pending { checkpoint };
+                        migrated.state = TaskState::Pending {
+                            checkpoint,
+                            wake: record.state.wake().cloned(),
+                        };
                         Resolution::Ready {
                             task,
                             record: Box::new(migrated),
@@ -3573,10 +3610,12 @@ impl SchedulerInner {
                 if !same {
                     if let Some(next) = &next
                         && can_reserve(next, &current.record)
-                        && let Some(checkpoint) = current.checkpoint().cloned()
                     {
-                        let next = with_state(&current.record, TaskState::Pending { checkpoint });
-                        tx.set_task(next)?;
+                        let pending = with_state(
+                            &current.record,
+                            pending_again(&current.record, &current.record.state),
+                        );
+                        tx.set_task(pending)?;
                         return Ok(Decision::End);
                     }
                     let already = {
@@ -3753,22 +3792,21 @@ impl SchedulerInner {
             self.validate_wait(tx, invocation, current, on, *policy)
                 .await?;
         }
-        if let NextTaskState::Sleeping { until, .. } = &next {
-            // Upstream `validateSleep`: a time on the Harness clock, and never
-            // in an abort handler (whose cut-off budget could otherwise reset
-            // on every sleep).
-            if invocation.mode == InvocationMode::Abort {
-                return Err(SessionError::message(format!(
-                    "Abort handler of task {} cannot sleep",
-                    current.id()
-                )));
-            }
-            if !until.is_finite() || *until < 0.0 {
-                return Err(SessionError::message(format!(
-                    "Task {} cannot sleep until {until}: not a time in milliseconds",
-                    current.id()
-                )));
-            }
+        if let NextTaskState::Sleeping {
+            checkpoint,
+            until,
+            signals,
+        } = &next
+        {
+            validate_sleep(
+                invocation,
+                &current.record,
+                &TaskState::Sleeping {
+                    checkpoint: checkpoint.clone(),
+                    until: *until,
+                    signals: signals.clone(),
+                },
+            )?;
         }
         if let NextTaskState::Terminal { outcome } = &next {
             let overlay = overlay_of(tx);
@@ -3788,7 +3826,10 @@ impl SchedulerInner {
             }
         }
         let state = match next {
-            NextTaskState::Running { checkpoint } => TaskState::Running { checkpoint },
+            NextTaskState::Running { checkpoint, .. } => TaskState::Running {
+                checkpoint,
+                wake: None,
+            },
             NextTaskState::Waiting {
                 checkpoint,
                 on,
@@ -3798,16 +3839,28 @@ impl SchedulerInner {
                 on,
                 policy,
             },
-            NextTaskState::Sleeping { checkpoint, until } => {
-                TaskState::Sleeping { checkpoint, until }
-            }
+            NextTaskState::Sleeping {
+                checkpoint,
+                until,
+                signals,
+            } => TaskState::Sleeping {
+                checkpoint,
+                until,
+                signals,
+            },
             NextTaskState::Terminal { outcome } => TaskState::Terminal { outcome },
         };
         // A committed state that differs from the current one is progress: the
-        // restart count starts over. Committing the same checkpoint again, as
-        // intent before an effect, is not.
-        let same =
-            serde_json::to_value(&current.record.state).ok() == serde_json::to_value(&state).ok();
+        // restart count starts over. The same checkpoint committed again, as
+        // intent before an effect, is not, and keeps the wake; any other state
+        // drops it.
+        let same = serde_json::to_value(current.record.state.without_wake()).ok()
+            == serde_json::to_value(state.clone()).ok();
+        let state = if same {
+            current.record.state.clone()
+        } else {
+            state
+        };
         let base = if same {
             current.record.clone()
         } else {
@@ -3961,8 +4014,13 @@ impl SchedulerInner {
         if !on.is_empty() {
             return TaskInspectionState::Waiting { on };
         }
-        if let Some(until) = not_due(record, (self.now)()) {
-            return TaskInspectionState::Sleeping { until };
+        if asleep(record, (self.now)()) {
+            return TaskInspectionState::Sleeping {
+                until: match &record.state {
+                    TaskState::Sleeping { until, .. } => *until,
+                    _ => None,
+                },
+            };
         }
         match self.fit(record, snapshot.task(&record.kind)) {
             Fit::Blocked { reason, error } => TaskInspectionState::Blocked { reason, error },
@@ -4308,6 +4366,34 @@ impl TaskRuntime for InvocationRuntime {
             .ok()
             .and_then(|live| live.get(&self.invocation.task_id).cloned());
         Ok(memo_of(record.as_ref(), name))
+    }
+
+    async fn read_signal(
+        &self,
+        token: &SignalToken,
+        key: &str,
+        _context: &Context,
+    ) -> Result<Option<SignalState>, SessionError> {
+        self.ensure_open()?;
+        let inner = Arc::clone(&self.inner);
+        let token = token.clone();
+        let key = key.to_string();
+        let task_id = self.invocation.task_id;
+        let session = Arc::clone(&inner.session);
+        session
+            .read_on_line(move || {
+                let inner = Arc::clone(&inner);
+                let token = token.clone();
+                let key = key.clone();
+                Box::pin(async move {
+                    let memos = inner.live.lock().ok().and_then(|live| {
+                        live.get(&task_id).and_then(|record| record.memos.clone())
+                    });
+                    crate::signals::read_signal(memos.as_ref(), &token, &key)
+                        .map_err(|error| SessionError::message(error.to_string()))
+                })
+            })
+            .await
     }
 
     async fn memo_set(
@@ -4805,7 +4891,13 @@ impl TaskRuntime for InvocationRuntime {
     ) -> SessionResult<()> {
         let change: TaskCommitFn = Arc::new(move |_tx, _current| {
             let checkpoint = checkpoint.clone();
-            Box::pin(async move { Ok(Some(NextTaskState::Sleeping { checkpoint, until })) })
+            Box::pin(async move {
+                Ok(Some(NextTaskState::Sleeping {
+                    checkpoint,
+                    until: Some(until),
+                    signals: None,
+                }))
+            })
         });
         self.commit(change, context).await
     }
@@ -5054,7 +5146,7 @@ impl SchedulerService for UnavailableScheduler {
 /// The phase a `NextTaskState::Running` checkpoint moves to, if any.
 fn next_running_phase(next: &NextTaskState) -> Option<String> {
     match next {
-        NextTaskState::Running { checkpoint } => checkpoint
+        NextTaskState::Running { checkpoint, .. } => checkpoint
             .get("phase")
             .and_then(JsonValue::as_str)
             .map(str::to_string),
@@ -5086,14 +5178,97 @@ fn stage_mark(
     marks.insert(record.id, (record.clone(), reason.map(str::to_string)));
 }
 
-/// A sleep whose `until` the clock has not reached; an abort mark ends a sleep
-/// (upstream `#notDue`).
-fn not_due(record: &TaskRecord, now: f64) -> Option<f64> {
-    match &record.state {
-        TaskState::Sleeping { until, .. } if !record.abort_requested && *until > now => {
-            Some(*until)
+/// A sleeping record that cannot wake yet: no abort mark, no listed key with
+/// an unused value, `until` not reached (upstream `asleep()`).
+fn asleep(record: &TaskRecord, now: f64) -> bool {
+    matches!(record.state, TaskState::Sleeping { .. })
+        && !record.abort_requested
+        && !crate::signals::sleep_due(&record.state, record.memos.as_ref(), now)
+}
+
+/// How a reservation in run mode ends a wait or a sleep: its wake, and the
+/// signal memos it marks consumed or expired (upstream `Woke`).
+struct Woke {
+    wake: WakeReason,
+    memos: JsonObject,
+}
+
+/// A sleep's `until`, when set, is a time on the Harness clock; it waits for
+/// `until` or a non-empty `signals`, none of whose keys served a wait
+/// (`check_sleep()`); an abort handler cannot sleep (upstream `validateSleep`).
+fn validate_sleep(
+    invocation: &Invocation,
+    current: &TaskRecord,
+    next: &TaskState,
+) -> SessionResult<()> {
+    let TaskState::Sleeping { until, .. } = next else {
+        return Ok(());
+    };
+    if invocation.mode == InvocationMode::Abort {
+        return Err(SessionError::message(format!(
+            "Abort handler of task {} cannot sleep",
+            current.id
+        )));
+    }
+    if let Some(until) = until
+        && (!until.is_finite() || *until < 0.0)
+    {
+        return Err(SessionError::message(format!(
+            "Task {} cannot sleep until {until}: not a time in milliseconds",
+            current.id
+        )));
+    }
+    crate::signals::check_sleep(next, current.memos.as_ref(), current.id)
+        .map_err(SessionError::message)
+}
+
+/// The record a reservation writes: `running` at the checkpoint, with the wake
+/// that ends its wait or sleep and the signal memos it marks; a task written
+/// back as `pending` keeps the wake it woke with (upstream `reserved()`).
+fn reserved(record: &TaskRecord, woke: Option<&Woke>) -> TaskRecord {
+    let checkpoint = record_checkpoint(record);
+    match woke {
+        Some(woke) => {
+            let mut memos = record.memos.clone().unwrap_or_default();
+            memos.extend(woke.memos.clone());
+            let with_memos = TaskRecord {
+                memos: Some(memos),
+                ..record.clone()
+            };
+            with_state(
+                &with_memos,
+                TaskState::Running {
+                    checkpoint,
+                    wake: Some(woke.wake.clone()),
+                },
+            )
         }
-        _ => None,
+        None => match &record.state {
+            TaskState::Pending { wake, .. } | TaskState::Running { wake, .. } => with_state(
+                record,
+                TaskState::Running {
+                    checkpoint,
+                    wake: wake.clone(),
+                },
+            ),
+            _ => with_state(
+                record,
+                TaskState::Running {
+                    checkpoint,
+                    wake: None,
+                },
+            ),
+        },
+    }
+}
+
+/// The record written back as `pending` (open, close, handover): its
+/// checkpoint, and the wake it woke with, if any (upstream `pendingAgain()`).
+fn pending_again(record: &TaskRecord, running: &TaskState) -> TaskState {
+    let wake = running.wake().cloned();
+    TaskState::Pending {
+        checkpoint: record_checkpoint(record),
+        wake,
     }
 }
 
@@ -5300,8 +5475,8 @@ fn progressed(record: &TaskRecord) -> TaskRecord {
 /// The checkpoint of a runnable record, or `null`.
 fn record_checkpoint(record: &TaskRecord) -> JsonValue {
     match &record.state {
-        TaskState::Pending { checkpoint }
-        | TaskState::Running { checkpoint }
+        TaskState::Pending { checkpoint, .. }
+        | TaskState::Running { checkpoint, .. }
         | TaskState::Waiting { checkpoint, .. }
         | TaskState::Sleeping { checkpoint, .. } => checkpoint.clone(),
         TaskState::Completing { .. } | TaskState::Terminal { .. } => JsonValue::Null,
@@ -5406,6 +5581,7 @@ mod tests {
             ended_at: None,
             state: TaskState::Running {
                 checkpoint: serde_json::json!({ "phase": "step" }),
+                wake: None,
             },
             memos: None,
         };

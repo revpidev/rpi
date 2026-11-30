@@ -735,6 +735,7 @@ async fn restart_reason_cascades_to_owned_work() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     record.restarts = None;
     scheduler_support::stamp_task(&opened.harness, record).await;
@@ -815,6 +816,7 @@ async fn abort_request_upgrades_a_restart_mark_down_the_tree() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     scheduler_support::stamp_task(&opened.harness, record).await;
 

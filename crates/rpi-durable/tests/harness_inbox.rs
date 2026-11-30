@@ -52,6 +52,7 @@ async fn seed(
                             .create_submission(SubmissionCreate::Write {
                                 conversation_id,
                                 request_id: None,
+                                notify: None,
                             })
                             .await?;
                         items.push(InboxItem::Write {
@@ -65,6 +66,7 @@ async fn seed(
                             .create_submission(SubmissionCreate::Input {
                                 conversation_id,
                                 request_id: None,
+                                notify: None,
                             })
                             .await?;
                         items.push(InboxItem::Steer {
@@ -80,6 +82,7 @@ async fn seed(
                             .create_submission(SubmissionCreate::Input {
                                 conversation_id,
                                 request_id: None,
+                                notify: None,
                             })
                             .await?;
                         items.push(InboxItem::FollowUp {

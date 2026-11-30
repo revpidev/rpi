@@ -441,6 +441,7 @@ async fn a_submission_stores_its_admission_trace() {
         .submit(
             SubmissionDraft::Write(WriteSubmissionDraft {
                 request_id: None,
+                notify: None,
                 entry: EntryDraft {
                     kind: "note".to_string(),
                     data: Some(serde_json::json!({ "text": "hello" })),
@@ -1076,6 +1077,7 @@ async fn report_events_carry_only_their_kind_attributes() {
         .expect("record");
     record.state = rpi_durable::types::TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     record.restarts = Some(4);
     storage

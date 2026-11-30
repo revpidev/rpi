@@ -1191,7 +1191,8 @@ async fn interrupted(
                         until,
                         poll: polled,
                     }),
-                    until,
+                    until: Some(until),
+                    signals: None,
                 }));
             }
             end_run(
@@ -1356,7 +1357,8 @@ async fn classify(
                 write_state(&live, &state)?;
                 Ok(Some(NextTaskState::Sleeping {
                     checkpoint: serde_json::to_value(checkpoint).unwrap_or(JsonValue::Null),
-                    until: poll_at,
+                    until: Some(poll_at),
+                    signals: None,
                 }))
             })
         });

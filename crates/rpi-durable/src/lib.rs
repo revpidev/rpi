@@ -1,5 +1,5 @@
 //! Durable storage stack: port of `packages/durable` (`@earendil-works/pi-durable`
-//! @ b4afdddf / v1.5.2) — the M4 storage foundation.
+//! @ fb0fe823 / v1.7.0) — the M4 storage foundation.
 //!
 //! **Experimental.** The API changes without notice between releases.
 //!
@@ -29,6 +29,7 @@ pub mod harness;
 pub mod ids;
 pub mod search;
 pub mod session;
+pub mod signals;
 pub mod storage;
 pub mod testing;
 pub mod timers;
@@ -56,7 +57,8 @@ pub use types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
     DocumentCreate, DocumentPoint, DocumentQuery, DocumentRecord, DocumentScope, EntryQuery,
     EntryRecord, Page, ScanOrder, Storage, StorageExt, StorageWrite, StoredDocument, StoredEntry,
-    SubmissionQuery, SubmissionRecord, TaskQuery, TaskRecord, TaskState,
+    SubmissionNotify, SubmissionQuery, SubmissionRecord, TaskQuery, TaskRecord, TaskState,
+    WakeReason,
 };
 
 pub use chord::context::{BACKGROUND_CONTEXT, Context, ContextKey, TODO_CONTEXT};
@@ -76,6 +78,10 @@ pub use session::{
     SessionResult, Subscription, TaskCreate, TaskOwnership, Transaction, TransactionScope,
     WatchCall, WatchEnd, WatchListener, commit_fn, create_session, prepare_fork_document_copies,
     watch_listener,
+};
+pub use signals::{
+    SUBMISSION_SETTLED, SignalDefinition, SignalError, SignalKey, SignalMigrate, SignalResult,
+    SignalState, SignalToken, define_signal, is_settled,
 };
 
 // Code mode (port of `packages/durable/src/codemode` @ `b4afdddf`).

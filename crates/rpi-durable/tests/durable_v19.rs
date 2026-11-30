@@ -371,6 +371,7 @@ async fn after_run_children_hold_the_final_boundary_and_expose_raw_history() {
         .submit(
             SubmissionDraft::Input(InputSubmissionDraft {
                 request_id: None,
+                notify: None,
                 content: rpi_ai::types::UserContent::Text("next".to_string()),
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
@@ -480,6 +481,7 @@ async fn continue_rejects_busy_and_failed_run_items_continue_first() {
         .submit(
             SubmissionDraft::Continue(ContinueSubmissionDraft {
                 request_id: None,
+                notify: None,
                 when_busy: None,
                 when_idle: None,
             }),
@@ -496,6 +498,7 @@ async fn continue_rejects_busy_and_failed_run_items_continue_first() {
         .submit(
             SubmissionDraft::Input(InputSubmissionDraft {
                 request_id: None,
+                notify: None,
                 content: rpi_ai::types::UserContent::Text("queued".to_string()),
                 when_busy: Some(WhenBusy::FollowUp),
                 when_idle: None,
@@ -538,6 +541,7 @@ async fn continue_rejects_busy_and_failed_run_items_continue_first() {
         .submit(
             SubmissionDraft::Continue(ContinueSubmissionDraft {
                 request_id: None,
+                notify: None,
                 when_busy: None,
                 when_idle: None,
             }),
@@ -589,6 +593,7 @@ async fn continue_after_an_answer_is_nothing_to_answer_without_a_request() {
         .submit(
             SubmissionDraft::Continue(ContinueSubmissionDraft {
                 request_id: None,
+                notify: None,
                 when_busy: None,
                 when_idle: None,
             }),
@@ -745,6 +750,7 @@ async fn idle_reject_does_not_write() {
         .submit(
             SubmissionDraft::Input(InputSubmissionDraft {
                 request_id: None,
+                notify: None,
                 content: rpi_ai::types::UserContent::Text("no run".to_string()),
                 when_busy: None,
                 when_idle: Some(WhenIdle::Reject),
@@ -975,6 +981,7 @@ async fn continue_after_turn_limit_preserves_the_failed_run_first_entry() {
         .submit(
             SubmissionDraft::Continue(ContinueSubmissionDraft {
                 request_id: None,
+                notify: None,
                 when_busy: None,
                 when_idle: None,
             }),
@@ -1444,7 +1451,10 @@ async fn after_tool_processes_interrupted_abandoned_and_aborted_results() {
         } else {
             serde_json::json!({ "phase": "execute", "arguments": {}, "replay": "safe" })
         };
-        task.state = TaskState::Running { checkpoint };
+        task.state = TaskState::Running {
+            checkpoint,
+            wake: None,
+        };
         task.abort_requested = true;
         task.abort_reason = (index != 2).then_some("restart".to_string());
         task.restarts = None;

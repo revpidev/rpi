@@ -39,9 +39,10 @@ use crate::session::{
     CommittedWatch, ConversationCreatedHook, ConversationOwnership, DocOwner, EntryDraft,
     SessionError, SessionFuture, SessionResult, TaskOwnership, Transaction,
 };
+use crate::signals::{SignalKey, SignalState, SignalToken};
 use crate::types::{
-    Cursor, EntryQuery, EntryRecord, JoinPolicy, Page, SubmissionRecord, TaskOutcome, TaskRecord,
-    TaskState,
+    Cursor, EntryQuery, EntryRecord, JoinPolicy, Page, SubmissionNotify, SubmissionRecord,
+    TaskOutcome, TaskRecord, TaskState, WakeReason,
 };
 
 /// A boxed future returned by the harness seam traits.
@@ -300,6 +301,12 @@ pub struct InputEntry {
 pub struct InputSubmissionDraft {
     /// Host deduplication key, scoped to the conversation.
     pub request_id: Option<String>,
+    /// When the submission settles, deliver `SubmissionSettled` (the settled
+    /// record) to `notify.task_id` under `notify.key`, in the settling commit; a
+    /// delivery the task refuses (`closed`, `not_found`) fails nothing. A
+    /// submission that settles before the task sleeps on the key wakes the
+    /// sleep at once.
+    pub notify: Option<SubmissionNotify>,
     /// User input content.
     pub content: UserInput,
     /// Busy-queue behaviour.
@@ -317,6 +324,8 @@ pub struct InputSubmissionDraft {
 #[derive(Debug, Clone)]
 pub struct ContinueSubmissionDraft {
     pub request_id: Option<String>,
+    /// See [`InputSubmissionDraft::notify`].
+    pub notify: Option<SubmissionNotify>,
     pub when_busy: Option<WhenBusy>,
     pub when_idle: Option<WhenIdle>,
 }
@@ -326,6 +335,8 @@ pub struct ContinueSubmissionDraft {
 pub struct WriteSubmissionDraft {
     /// Host deduplication key, scoped to the conversation.
     pub request_id: Option<String>,
+    /// See [`InputSubmissionDraft::notify`].
+    pub notify: Option<SubmissionNotify>,
     /// Entry to append.
     pub entry: EntryDraft,
 }
@@ -439,8 +450,8 @@ impl RunningTask {
     /// Durable checkpoint while the task can run (`pending`/`running`/`waiting`).
     pub fn checkpoint(&self) -> Option<&JsonValue> {
         match &self.record.state {
-            TaskState::Pending { checkpoint }
-            | TaskState::Running { checkpoint }
+            TaskState::Pending { checkpoint, .. }
+            | TaskState::Running { checkpoint, .. }
             | TaskState::Waiting { checkpoint, .. }
             | TaskState::Sleeping { checkpoint, .. } => Some(checkpoint),
             TaskState::Completing { .. } | TaskState::Terminal { .. } => None,
@@ -451,12 +462,19 @@ impl RunningTask {
     pub fn phase(&self) -> Option<&str> {
         self.checkpoint()?.get("phase").and_then(JsonValue::as_str)
     }
+
+    /// Why the task woke from its last wait or sleep (`pending`/`running`).
+    pub fn wake(&self) -> Option<&WakeReason> {
+        self.record.state.wake()
+    }
 }
 
 /// Next state a task commits for itself (upstream `NextTaskState`, `types.ts:145`).
 ///
 /// A returned [`NextTaskState::Terminal`] is stored as `completing` while the
-/// task's ordinary owned work below is live (spec §5.5).
+/// task's ordinary owned work below is live (spec §5.5). A task never writes
+/// its own `wake`: a commit of the same checkpoint keeps it, any other state
+/// drops it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum NextTaskState {
     /// Replace the checkpoint and keep running.
@@ -464,21 +482,26 @@ pub enum NextTaskState {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
     },
-    /// Park without an invocation until every task in `on` is terminal.
+    /// Park without an invocation until every task in `on` is terminal, or —
+    /// with `policy: any` — until one of them is.
     Waiting {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
         /// Tasks this task waits on.
         on: Vec<TaskId>,
-        /// How the wait reacts to failures.
+        /// How the wait reacts to failures and endings.
         policy: JoinPolicy,
     },
-    /// Park without an invocation until the Harness clock reaches `until`.
+    /// Park without an invocation until the Harness clock reaches `until`, or
+    /// one of `signals` holds a value no wake used, whichever comes first.
+    /// Needs `until` or a non-empty `signals`.
     Sleeping {
         /// Complete durable state from which execution resumes.
         checkpoint: JsonValue,
         /// Deadline on the Harness clock.
-        until: f64,
+        until: Option<f64>,
+        /// Signal keys the sleep wakes on.
+        signals: Option<Vec<SignalKey>>,
     },
     /// The task's outcome; stored `terminal`, or `completing` while owned work drains.
     Terminal {
@@ -500,7 +523,20 @@ impl NextTaskState {
 
     /// Park until the Harness clock reaches `until`.
     pub fn sleeping(checkpoint: JsonValue, until: f64) -> Self {
-        Self::Sleeping { checkpoint, until }
+        Self::Sleeping {
+            checkpoint,
+            until: Some(until),
+            signals: None,
+        }
+    }
+
+    /// Park until `until` (when set), or one of `signals` holds a value.
+    pub fn sleeping_on(checkpoint: JsonValue, until: Option<f64>, signals: Vec<SignalKey>) -> Self {
+        Self::Sleeping {
+            checkpoint,
+            until,
+            signals: (!signals.is_empty()).then_some(signals),
+        }
     }
 }
 
@@ -579,6 +615,16 @@ pub trait TaskRuntime: Send + Sync {
         value: JsonValue,
         context: &Context,
     ) -> SessionResult<JsonValue>;
+    /// A signal key's committed state in this task, the value migrated to the
+    /// token's version; `None` while nothing came. Fails when the stored value
+    /// cannot be migrated or the migrated value does not match the schema. Read
+    /// the value as its type with [`SignalState::value_as`].
+    async fn read_signal(
+        &self,
+        token: &SignalToken,
+        key: &str,
+        context: &Context,
+    ) -> Result<Option<SignalState>, SessionError>;
     /// Create a task of `definition` and commit its record on the Session line
     /// (upstream `TaskRuntime.createTask`).
     async fn create_task(
@@ -670,14 +716,31 @@ pub trait TaskRuntime: Send + Sync {
         callback: Arc<dyn Fn() + Send + Sync>,
         delay_ms: u64,
     ) -> SessionResult<TimerDisarm>;
-    /// Commit a sleep: the task holds no invocation until the Harness clock
-    /// reaches `until`, then resumes at `checkpoint`.
+    /// Sleep until the Harness clock reaches `until`, then resume at `checkpoint`.
     async fn sleep_until(
         &self,
         until: f64,
         checkpoint: JsonValue,
         context: &Context,
     ) -> SessionResult<()>;
+    /// Sleep until `until` (when set), or until one of `signals` holds a value
+    /// no wake used; then resume at `checkpoint`.
+    async fn sleep_on(
+        &self,
+        until: Option<f64>,
+        signals: Vec<SignalKey>,
+        checkpoint: JsonValue,
+        context: &Context,
+    ) -> SessionResult<()> {
+        let change: TaskCommitFn = Arc::new(move |_tx, _current| {
+            let checkpoint = checkpoint.clone();
+            let signals = signals.clone();
+            Box::pin(
+                async move { Ok(Some(NextTaskState::sleeping_on(checkpoint, until, signals))) },
+            )
+        });
+        self.commit(change, context).await
+    }
 }
 
 /// Erased executable task definition stored in the registry (upstream `AnyTask`).
@@ -1835,10 +1898,11 @@ pub enum TaskInspectionState {
         /// Waited task IDs.
         on: Vec<TaskId>,
     },
-    /// Sleeps until the Harness clock reaches `until`.
+    /// Sleeps until the Harness clock reaches `until`, if set, or a signal it
+    /// sleeps on arrives.
     Sleeping {
-        /// Deadline on the Harness clock.
-        until: f64,
+        /// Deadline on the Harness clock; absent for a sleep on signals only.
+        until: Option<f64>,
     },
     /// Outcome held until its ordinary owned work drains.
     Completing,
@@ -2054,6 +2118,17 @@ pub trait Harness: Send + Sync {
     ) -> Result<SubmissionAbortResult, SessionError>;
     /// Commit the abort mark, signal, and join an active run invocation.
     async fn abort_task(&self, id: TaskId, context: &Context) -> Result<TaskAbort, SessionError>;
+    /// `tx.signal()` in a commit of its own: deliver `value` to task `task_id`
+    /// under `key`. Enables scheduling, so a host arms its recovery wakeup
+    /// first, as before `submit()`. Checks nothing about the caller.
+    async fn signal(
+        &self,
+        task_id: TaskId,
+        token: &SignalToken,
+        key: &str,
+        value: &JsonValue,
+        context: &Context,
+    ) -> Result<crate::signals::SignalResult, SessionError>;
     /// Resolve with the terminal receipt.
     async fn wait_for_task(
         &self,
@@ -2096,6 +2171,15 @@ pub trait HookApi: Send + Sync {
         value: JsonValue,
         context: &Context,
     ) -> Result<JsonValue, SessionError>;
+    /// A signal key's committed state in the asking task, as `TaskRuntime::read_signal()`.
+    async fn read_signal(
+        &self,
+        token: &SignalToken,
+        key: &str,
+        context: &Context,
+    ) -> Result<Option<SignalState>, SessionError>;
+    /// The Harness clock.
+    fn now(&self) -> Result<f64, SessionError>;
     /// Read one entry visible in the asking conversation.
     async fn entry(
         &self,
@@ -2156,6 +2240,19 @@ impl HookApi for RuntimeHookApi<'_> {
         context: &Context,
     ) -> Result<JsonValue, SessionError> {
         self.runtime.memo_set(name, value, context).await
+    }
+
+    async fn read_signal(
+        &self,
+        token: &SignalToken,
+        key: &str,
+        context: &Context,
+    ) -> Result<Option<SignalState>, SessionError> {
+        self.runtime.read_signal(token, key, context).await
+    }
+
+    fn now(&self) -> Result<f64, SessionError> {
+        self.runtime.now()
     }
 
     async fn entry(

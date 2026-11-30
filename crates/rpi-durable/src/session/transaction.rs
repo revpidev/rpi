@@ -116,6 +116,8 @@ pub enum SubmissionCreate {
         conversation_id: ConversationId,
         /// Host deduplication key.
         request_id: Option<String>,
+        /// Where a settling submission delivers `SubmissionSettled`.
+        notify: Option<crate::types::SubmissionNotify>,
     },
     /// Continue the last run without appending an input entry.
     Continue {
@@ -123,6 +125,8 @@ pub enum SubmissionCreate {
         conversation_id: ConversationId,
         /// Host deduplication key.
         request_id: Option<String>,
+        /// Where a settling submission delivers `SubmissionSettled`.
+        notify: Option<crate::types::SubmissionNotify>,
     },
     /// A passive write submission.
     Write {
@@ -130,6 +134,8 @@ pub enum SubmissionCreate {
         conversation_id: ConversationId,
         /// Host deduplication key.
         request_id: Option<String>,
+        /// Where a settling submission delivers `SubmissionSettled`.
+        notify: Option<crate::types::SubmissionNotify>,
     },
 }
 
@@ -158,31 +164,37 @@ impl SubmissionCreate {
             SubmissionCreate::Input {
                 conversation_id,
                 request_id,
+                notify,
             } => SubmissionRecord::Input {
                 id,
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: InputSubmissionStatus::Queued,
             },
             SubmissionCreate::Continue {
                 conversation_id,
                 request_id,
+                notify,
             } => SubmissionRecord::Continue {
                 id,
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: crate::types::ContinueSubmissionStatus::Placed,
             },
             SubmissionCreate::Write {
                 conversation_id,
                 request_id,
+                notify,
             } => SubmissionRecord::Write {
                 id,
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: WriteSubmissionStatus::Queued,
             },
         }
@@ -812,6 +824,11 @@ impl Transaction {
     }
 
     /// The telemetry context of this commit (the admission or phase span).
+    /// The Harness clock, as the host's `now` callback reads it.
+    pub fn now(&self) -> f64 {
+        self.host.now()
+    }
+
     pub fn telemetry(&self) -> crate::chord::telemetry::TelemetryContext {
         self.context.telemetry()
     }
@@ -1083,6 +1100,7 @@ impl Transaction {
             ended_at: None,
             state: TaskState::Pending {
                 checkpoint: create.checkpoint,
+                wake: None,
             },
             memos: None,
         };
@@ -1133,10 +1151,48 @@ impl Transaction {
         Ok(())
     }
 
-    /// Replace one task record completely (internal task replacement path).
+    /// Replace one task record completely. Tasks change their own state through
+    /// their runtime. A live replacement keeps the memos an earlier write of
+    /// this transaction staged, such as a signal delivered to a task whose own
+    /// commit then changes its state: no write erases another.
     pub fn set_task(&mut self, value: TaskRecord) -> SessionResult<()> {
         self.assert_open()?;
         self.has_table_write = true;
+        self.stage_task(value)
+    }
+
+    /// Deliver a signal to a task (spec suspendable §3.2): a read of the task,
+    /// then a write of it when the key changes. Reads the task, so it throws
+    /// `ReadAfterWrite` after the commit's first table write; the result is
+    /// provisional until the commit is stored. Checks nothing about the caller.
+    pub async fn signal(
+        &mut self,
+        task_id: TaskId,
+        token: &crate::signals::SignalToken,
+        key: &str,
+        value: &JsonValue,
+        now: f64,
+    ) -> SessionResult<crate::signals::SignalResult> {
+        self.read("signal")?;
+        let committed = self.committed_task(task_id).await?;
+        // Read after the await: a delivery started alongside, in one commit,
+        // may have staged the key since.
+        let record = self
+            .tasks
+            .get(&task_id)
+            .and_then(|task| task.write.as_ref().map(|write| write.record.clone()))
+            .or(committed);
+        let (result, record) =
+            crate::signals::deliver_signal(record.as_ref(), token, key, Some(value), now);
+        if let Some(record) = record {
+            self.set_task(record)?;
+        }
+        Ok(result)
+    }
+
+    /// Stage a task record over the transaction's candidate (upstream
+    /// `#stageTask`): also during assembly, without the open check.
+    fn stage_task(&mut self, value: TaskRecord) -> SessionResult<()> {
         let existing = self.tasks.get(&value.id).cloned().unwrap_or_default();
         if let Some(write) = &existing.write {
             if is_terminal(&write.record.state) {
@@ -1152,7 +1208,31 @@ impl Transaction {
                 )));
             }
         }
-        let stamped = self.stamp_times(value, existing.write.as_ref().map(|w| &w.record));
+        // A live replacement keeps the memos an earlier write staged, such as a
+        // signal delivered to a task whose own commit then changes its state.
+        let status = value.state.status();
+        let staged_memos = existing
+            .write
+            .as_ref()
+            .and_then(|write| write.record.memos.as_ref());
+        let composed = match staged_memos.filter(|_| status != "terminal" && status != "completing")
+        {
+            Some(staged) => {
+                let mut memos = staged.clone();
+                if let Some(value_memos) = &value.memos {
+                    memos.extend(
+                        value_memos
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                }
+                let mut next = value.clone();
+                next.memos = Some(memos);
+                next
+            }
+            None => value,
+        };
+        let stamped = self.stamp_times(composed, existing.write.as_ref().map(|w| &w.record));
         let kind = if existing.write.as_ref().map(|w| w.kind) == Some(TaskWriteKind::Create) {
             TaskWriteKind::Create
         } else {
@@ -1829,6 +1909,9 @@ impl Transaction {
     }
 
     async fn resolve_submission_changes(&mut self) -> SessionResult<()> {
+        // Settled by a change: each one with `notify` signals its task
+        // (spec suspendable §4.5).
+        let mut settling: Vec<crate::types::SubmissionNotify> = Vec::new();
         for (id, change) in &self.submission_changes {
             let current = match self.submissions.get(id) {
                 Some(record) => record.clone(),
@@ -1843,7 +1926,47 @@ impl Transaction {
                     })?,
             };
             let next = apply_submission_change(current, change.clone())?;
+            if crate::signals::is_settled(&next)
+                && let Some(notify) = next.notify()
+            {
+                settling.push(notify.clone());
+            }
             self.submissions.insert(*id, next);
+        }
+        for notify in settling {
+            self.notify(notify).await?;
+        }
+        Ok(())
+    }
+
+    /// Deliver `SubmissionSettled` for a submission this commit settles,
+    /// against the transaction's latest candidate of the task; a delivery the
+    /// task refuses changes nothing and fails nothing.
+    async fn notify(&mut self, notify: crate::types::SubmissionNotify) -> SessionResult<()> {
+        let Some(record) = self
+            .submissions
+            .values()
+            .find(|record| record.notify() == Some(&notify))
+        else {
+            return Ok(());
+        };
+        let record = record.clone();
+        let committed = self.committed_task(notify.task_id).await?;
+        let target = self
+            .tasks
+            .get(&notify.task_id)
+            .and_then(|task| task.write.as_ref().map(|write| write.record.clone()))
+            .or(committed);
+        let value = serde_json::to_value(&record).unwrap_or(JsonValue::Null);
+        let (_, delivered) = crate::signals::deliver_signal(
+            target.as_ref(),
+            &crate::signals::SUBMISSION_SETTLED,
+            &notify.key,
+            Some(&value),
+            self.host.now(),
+        );
+        if let Some(delivered) = delivered {
+            self.stage_task(delivered)?;
         }
         Ok(())
     }
@@ -2224,12 +2347,14 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: InputSubmissionStatus::Queued,
             } => Ok(SubmissionRecord::Input {
                 id,
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: InputSubmissionStatus::Placed { entry },
             }),
             SubmissionRecord::Write {
@@ -2237,12 +2362,14 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: WriteSubmissionStatus::Queued,
             } => Ok(SubmissionRecord::Write {
                 id,
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: WriteSubmissionStatus::Done { entry },
             }),
             other => Err(SessionError::message(format!(
@@ -2257,6 +2384,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     status: InputSubmissionStatus::Placed { entry },
                 },
                 SubmissionSettlement::Done { answer },
@@ -2265,6 +2393,7 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: InputSubmissionStatus::Done { entry, answer },
             }),
             (
@@ -2273,6 +2402,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     status,
                 },
                 SubmissionSettlement::Unanswered { reason, detail },
@@ -2286,6 +2416,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     status: InputSubmissionStatus::Unanswered {
                         entry,
                         reason,
@@ -2299,6 +2430,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     status: crate::types::ContinueSubmissionStatus::Placed,
                 },
                 SubmissionSettlement::Done { answer },
@@ -2307,6 +2439,7 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: crate::types::ContinueSubmissionStatus::Done { answer },
             }),
             (
@@ -2315,6 +2448,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     ..
                 },
                 SubmissionSettlement::Unanswered { reason, detail },
@@ -2323,6 +2457,7 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: crate::types::ContinueSubmissionStatus::Unanswered { reason, detail },
             }),
             (
@@ -2331,6 +2466,7 @@ fn apply_submission_change(
                     conversation_id,
                     trace,
                     request_id,
+                    notify,
                     ..
                 },
                 SubmissionSettlement::Unanswered { reason, detail },
@@ -2339,6 +2475,7 @@ fn apply_submission_change(
                 conversation_id,
                 trace,
                 request_id,
+                notify,
                 status: WriteSubmissionStatus::Unanswered { reason, detail },
             }),
             (record, _) => Err(SessionError::message(format!(

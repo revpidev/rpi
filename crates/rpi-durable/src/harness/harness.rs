@@ -444,6 +444,30 @@ impl HarnessImpl {
         self.submissions.abort(id, context, conversation_id).await
     }
 
+    /// `tx.signal()` in a commit of its own: deliver `value` to task `task_id`
+    /// under `key`. Enables scheduling, so a host arms its recovery wakeup
+    /// first, as before `submit()`. Checks nothing about the caller.
+    pub async fn signal(
+        &self,
+        task_id: TaskId,
+        token: &crate::signals::SignalToken,
+        key: &str,
+        value: &JsonValue,
+        context: &Context,
+    ) -> SessionResult<crate::signals::SignalResult> {
+        self.tasks.resume()?;
+        let token = token.clone();
+        let key = key.to_string();
+        let value = value.clone();
+        let change = commit_fn(move |tx| {
+            let token = token.clone();
+            let key = key.clone();
+            let value = value.clone();
+            Box::pin(async move { tx.signal(task_id, &token, &key, &value, tx.now()).await })
+        });
+        self.session.commit_with(change, context, None).await
+    }
+
     /// Close the harness: seal admission, join task invocations, close storage.
     pub async fn close(&self, context: &Context) -> SessionResult<()> {
         self.closed.store(true, Ordering::SeqCst);
@@ -597,6 +621,7 @@ impl ConversationImpl {
         }
         let draft = SubmissionDraft::Write(crate::harness::types::WriteSubmissionDraft {
             request_id: None,
+            notify: None,
             entry,
         });
         self.harness
@@ -893,6 +918,18 @@ impl Harness for HarnessImpl {
 
     async fn abort_task(&self, id: TaskId, context: &Context) -> SessionResult<TaskAbort> {
         HarnessImpl::abort_task(self, id, context).await
+    }
+
+    async fn signal(
+        &self,
+        task_id: TaskId,
+        token: &crate::signals::SignalToken,
+        key: &str,
+        value: &JsonValue,
+        context: &Context,
+    ) -> Result<crate::signals::SignalResult, SessionError> {
+        let harness = self.shared()?;
+        harness.signal(task_id, token, key, value, context).await
     }
 
     async fn wait_for_task(

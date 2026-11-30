@@ -32,6 +32,7 @@ fn running_task() -> TaskRecord {
         ended_at: None,
         state: TaskState::Running {
             checkpoint: serde_json::json!({"phase": "work"}),
+            wake: None,
         },
         memos: None,
     }

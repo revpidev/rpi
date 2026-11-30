@@ -48,6 +48,7 @@ async fn rewinds_interrupted_running_to_pending() {
         .expect("task record");
     record.state = TaskState::Running {
         checkpoint: serde_json::json!({ "phase": "step", "count": 1 }),
+        wake: None,
     };
     stamp_task(&opened.harness, record).await;
 
@@ -189,6 +190,7 @@ async fn stamp_running_raw(storage: &Arc<dyn Storage>, id: rpi_durable::ids::Tas
         .clone();
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     storage
         .commit_one(
@@ -484,6 +486,7 @@ async fn abort_handler_at_the_limit_faults() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     record.abort_requested = true;
     record.restarts = Some(5);
@@ -909,6 +912,7 @@ async fn abort_handler_of_a_parked_task_runs() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     stamp_task(&opened.harness, record).await;
     // Reopen: one restart with limit 1 parks it.
@@ -981,6 +985,7 @@ async fn abandoned_task_without_a_definition_waits_as_blocked() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     stamp_task(&opened.harness, record).await;
     let reopened =
@@ -1057,6 +1062,7 @@ async fn an_abandoned_running_task_still_runs_its_abort_handler() {
         .expect("task");
     record.state = TaskState::Running {
         checkpoint: scheduler_support::checkpoint(&record),
+        wake: None,
     };
     stamp_task(&opened.harness, record).await;
     let reopened = open_with_storage_settings_and_report(
@@ -1102,7 +1108,8 @@ async fn a_due_sleep_without_a_definition_inspects_as_blocked() {
         .expect("task");
     record.state = TaskState::Sleeping {
         checkpoint: scheduler_support::checkpoint(&record),
-        until: 0.0,
+        until: Some(0.0),
+        signals: None,
     };
     stamp_task(&opened.harness, record).await;
     let reopened =

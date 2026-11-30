@@ -128,6 +128,7 @@ fn task_record(id: TaskId, phase: &str, terminal: bool) -> TaskRecord {
         } else {
             TaskState::Pending {
                 checkpoint: serde_json::json!({ "phase": phase }),
+                wake: None,
             }
         },
         memos: None,
@@ -206,8 +207,9 @@ async fn legacy_sleeping_task_does_not_resume_as_pending() {
     };
     let mut task = task_record(id_from_number(2), "step", false);
     task.state = TaskState::Sleeping {
-        until: 42.0,
+        until: Some(42.0),
         checkpoint: serde_json::json!({ "phase": "step" }),
+        signals: None,
     };
     let line = serde_json::json!({
         "format": 1,
@@ -236,7 +238,7 @@ async fn legacy_sleeping_task_does_not_resume_as_pending() {
         .expect("record");
     assert!(matches!(
         record.state,
-        TaskState::Sleeping { until, .. } if until == 42.0
+        TaskState::Sleeping { until: Some(until), .. } if until == 42.0
     ));
     storage.close(&BACKGROUND_CONTEXT).await.expect("close");
 }
