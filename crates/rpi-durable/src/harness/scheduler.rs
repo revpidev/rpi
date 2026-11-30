@@ -336,6 +336,8 @@ struct Reservation {
     invocation: Arc<Invocation>,
     task: AnyTask,
     snapshot: Arc<dyn RegistrySnapshot>,
+    /// Registry publications seen when `snapshot` was taken (`#publications`).
+    publication: u64,
 }
 
 /// The ownership fields of a task (upstream `TaskNode`).
@@ -419,6 +421,8 @@ enum Decider {
         previous: Option<PhaseResult>,
         task: AnyTask,
         snapshot: Arc<Mutex<Arc<dyn RegistrySnapshot>>>,
+        /// Registry publications seen when `snapshot` was last taken.
+        publication: Arc<AtomicU64>,
         reported: Arc<Mutex<Option<Option<AnyTask>>>>,
     },
     Abort {
@@ -524,6 +528,12 @@ struct SchedulerInner {
     runnable: Mutex<BTreeSet<TaskId>>,
     finalize_checks: Mutex<BTreeSet<TaskId>>,
     sleeping: Mutex<BTreeSet<TaskId>>,
+    /// Registry publications so far: a phase that took its snapshot at an
+    /// older count ran under a replaced registry.
+    publications: AtomicU64,
+    /// Sleeping calls parked at a gate that the registry or open wakes before
+    /// their time (`wake_gate`).
+    gate_wakes: Mutex<BTreeSet<TaskId>>,
     waiters: Mutex<BTreeMap<TaskId, BTreeSet<TaskId>>>,
     unloaded: Mutex<BTreeSet<TaskId>>,
     owned_by: Mutex<BTreeMap<TaskId, BTreeSet<TaskId>>>,
@@ -562,6 +572,9 @@ struct SchedulerInner {
     unsubscribe_registry: Mutex<Option<Subscription>>,
     enabled: AtomicBool,
     closing: AtomicBool,
+    /// Cancelled at the seal: cancels the cleanups an abort must not cancel
+    /// (`close_signal`), unlike a run invocation's own signal.
+    closed: CancellationToken,
     dirty: AtomicBool,
     draining: AtomicBool,
 }
@@ -593,6 +606,9 @@ impl SchedulerInner {
             runnable: Mutex::new(BTreeSet::new()),
             finalize_checks: Mutex::new(BTreeSet::new()),
             sleeping: Mutex::new(BTreeSet::new()),
+            publications: AtomicU64::new(0),
+            gate_wakes: Mutex::new(BTreeSet::new()),
+            closed: CancellationToken::new(),
             waiters: Mutex::new(BTreeMap::new()),
             unloaded: Mutex::new(BTreeSet::new()),
             owned_by: Mutex::new(BTreeMap::new()),
@@ -702,6 +718,7 @@ impl SchedulerInner {
             .subscribe_close(Arc::new(move || sealer.seal()));
         let kicker = Arc::clone(self);
         let subscription = self.registry.subscribe(Arc::new(move || {
+            kicker.publications.fetch_add(1, Ordering::SeqCst);
             let ids: Vec<TaskId> = kicker
                 .live
                 .lock()
@@ -711,6 +728,28 @@ impl SchedulerInner {
                 runnable.extend(ids);
             }
             kicker.notify_blocked();
+            // Calls parked at a gate are asked again: the gates installed now
+            // decide (spec suspendable §5.2).
+            // Locks are taken in turn, never nested: `wake_snapshot()` takes
+            // `runnable`, then `sleeping`, then `live`.
+            let sleeping: Vec<TaskId> = kicker
+                .sleeping
+                .lock()
+                .map(|sleeping| sleeping.iter().copied().collect())
+                .unwrap_or_default();
+            let records: Vec<TaskRecord> = sleeping
+                .iter()
+                .filter_map(|id| {
+                    kicker
+                        .live
+                        .lock()
+                        .ok()
+                        .and_then(|live| live.get(id).cloned())
+                })
+                .collect();
+            for record in records {
+                kicker.wake_gate(&record);
+            }
             kicker.kick();
         }));
         if let Ok(mut slot) = self.unsubscribe_registry.lock() {
@@ -851,6 +890,9 @@ impl SchedulerInner {
                     live.insert(record.id, record.clone());
                 }
                 self.track_transition(None, &record);
+                // The registry may differ from the one a call parked at its
+                // gates under.
+                self.wake_gate(&record);
                 self.telemetry.record_metric(
                     "pi.durable.tasks.active",
                     1.0,
@@ -1069,7 +1111,7 @@ impl SchedulerInner {
             {
                 continue;
             }
-            if asleep(&record, now) {
+            if self.asleep(&record, now) {
                 // A sleep without `until` waits only for signals, which a
                 // delivery's commit wakes.
                 if let TaskState::Sleeping {
@@ -1524,7 +1566,11 @@ impl SchedulerInner {
 
     fn seal(self: &Arc<Self>) {
         self.closing.store(true, Ordering::SeqCst);
+        self.closed.cancel();
         self.disarm_timers();
+        if let Ok(mut gates) = self.gate_wakes.lock() {
+            gates.clear();
+        }
         if let Ok(mut slot) = self.unsubscribe_registry.lock()
             && let Some(subscription) = slot.take()
         {
@@ -1663,6 +1709,9 @@ impl SchedulerInner {
             if let Ok(mut sleeping) = self.sleeping.lock() {
                 sleeping.remove(&record.id);
             }
+            if let Ok(mut gates) = self.gate_wakes.lock() {
+                gates.remove(&record.id);
+            }
             if let Ok(mut checks) = self.finalize_checks.lock() {
                 checks.remove(&record.id);
             }
@@ -1708,6 +1757,9 @@ impl SchedulerInner {
                 sleeping.insert(record.id);
             } else {
                 sleeping.remove(&record.id);
+                if let Ok(mut gates) = self.gate_wakes.lock() {
+                    gates.remove(&record.id);
+                }
             }
         }
         if let Ok(mut checks) = self.finalize_checks.lock() {
@@ -2927,7 +2979,7 @@ impl SchedulerInner {
             if matches!(record.state, TaskState::Completing { .. }) {
                 continue;
             }
-            if asleep(&record, now) {
+            if self.asleep(&record, now) {
                 continue;
             }
             if !record.abort_requested
@@ -3027,6 +3079,7 @@ impl SchedulerInner {
                             invocation,
                             task,
                             snapshot: Arc::clone(&snap),
+                            publication: self.publications.load(Ordering::SeqCst),
                         });
                     }
                 }
@@ -3089,6 +3142,32 @@ impl SchedulerInner {
         }
     }
 
+    /// A sleeping record that cannot wake yet (`asleep()`), unless a gate wake
+    /// runs it before its time.
+    fn asleep(self: &Arc<Self>, record: &TaskRecord, now: f64) -> bool {
+        asleep(record, now)
+            && !self
+                .gate_wakes
+                .lock()
+                .map(|gates| gates.contains(&record.id))
+                .unwrap_or(false)
+    }
+
+    /// Wake a call parked at a gate, so its gates are asked again; a sleep
+    /// whose deadline passed takes the deadline path when reserved (`woke`).
+    /// Other records are left alone.
+    fn wake_gate(self: &Arc<Self>, record: &TaskRecord) {
+        if !crate::harness::tool::gated_call(record) {
+            return;
+        }
+        if let Ok(mut gates) = self.gate_wakes.lock() {
+            gates.insert(record.id);
+        }
+        if let Ok(mut runnable) = self.runnable.lock() {
+            runnable.insert(record.id);
+        }
+    }
+
     fn wake_due(self: &Arc<Self>) {
         let now = (self.now)();
         let sleeping: Vec<TaskId> = self
@@ -3102,7 +3181,7 @@ impl SchedulerInner {
                 .lock()
                 .ok()
                 .and_then(|live| live.get(&id).cloned())
-                .is_some_and(|record| !asleep(&record, now));
+                .is_some_and(|record| !self.asleep(&record, now));
             if due {
                 if let Ok(mut sleeping) = self.sleeping.lock() {
                     sleeping.remove(&id);
@@ -3300,10 +3379,12 @@ impl SchedulerInner {
         let task = Arc::clone(&reservation.task);
         let snapshot_cell = Arc::new(Mutex::new(Arc::clone(&reservation.snapshot)));
         let reported: Arc<Mutex<Option<Option<AnyTask>>>> = Arc::new(Mutex::new(None));
+        let publication = Arc::new(AtomicU64::new(reservation.publication));
         let initial = Decider::Run {
             previous: None,
             task: Arc::clone(&task),
             snapshot: Arc::clone(&snapshot_cell),
+            publication: Arc::clone(&publication),
             reported: Arc::clone(&reported),
         };
         let mut current = self.step(&invocation, initial, &invocation.context).await?;
@@ -3340,6 +3421,7 @@ impl SchedulerInner {
                 previous: Some(previous.clone()),
                 task: Arc::clone(&task),
                 snapshot: Arc::clone(&snapshot_cell),
+                publication: Arc::clone(&publication),
                 reported: Arc::clone(&reported),
             };
             let next = self.step(&invocation, decider, &phase_context).await;
@@ -3371,6 +3453,21 @@ impl SchedulerInner {
             // A failed commit or a failed Session also ends the phase: the span
             // and its metric carry the outcome before the error returns.
             current = next?;
+        }
+        // A gate's sleep committed under a snapshot the registry has since
+        // replaced: the phase could not take a fresh one, so it is woken as a
+        // publication would have woken it.
+        // The guard is released before `kick()`, whose wake snapshot locks `live`.
+        let record = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.get(&invocation.task_id).cloned());
+        if self.publications.load(Ordering::SeqCst) != publication.load(Ordering::SeqCst)
+            && let Some(record) = record
+        {
+            self.wake_gate(&record);
+            self.kick();
         }
         Ok(())
     }
@@ -3600,6 +3697,7 @@ impl SchedulerInner {
                 previous,
                 task,
                 snapshot,
+                publication,
                 reported,
             } => {
                 if current.record.abort_requested {
@@ -3623,6 +3721,7 @@ impl SchedulerInner {
                 if let Ok(mut slot) = snapshot.lock() {
                     *slot = Arc::clone(&next_snapshot);
                 }
+                publication.store(self.publications.load(Ordering::SeqCst), Ordering::SeqCst);
                 let next = next_snapshot.task(current.kind());
                 let same = next
                     .as_ref()
@@ -3962,6 +4061,9 @@ impl SchedulerInner {
                 map.remove(&invocation.task_id);
             }
         }
+        if let Ok(mut gates) = self.gate_wakes.lock() {
+            gates.remove(&invocation.task_id);
+        }
         if let Ok(mut watches) = invocation.watches.lock() {
             for watch in watches.drain(..) {
                 watch.cancel();
@@ -4035,7 +4137,7 @@ impl SchedulerInner {
         if !on.is_empty() {
             return TaskInspectionState::Waiting { on };
         }
-        if asleep(record, (self.now)()) {
+        if self.asleep(record, (self.now)()) {
             return TaskInspectionState::Sleeping {
                 until: match &record.state {
                     TaskState::Sleeping { until, .. } => *until,
@@ -4284,6 +4386,10 @@ impl TaskRuntime for InvocationRuntime {
 
     fn signal(&self) -> CancellationToken {
         self.invocation.controller.clone()
+    }
+
+    fn close_signal(&self) -> CancellationToken {
+        self.inner.closed.clone()
     }
 
     fn registry(&self) -> Arc<dyn RegistrySnapshot> {

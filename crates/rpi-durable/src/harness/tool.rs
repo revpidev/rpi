@@ -658,8 +658,9 @@ async fn call_phase(
     };
     let agent = runtime.agent(context).await?;
     let mut block: Option<String> = None;
+    let mut sleep: Option<crate::harness::types::GateSleep> = None;
     for handlers in agent_hooks(&agent, TOOL_TASK_NAME) {
-        if block.is_some() {
+        if block.is_some() || sleep.is_some() {
             break;
         }
         if let HookHandlers::Tool(hooks) = handlers {
@@ -677,6 +678,8 @@ async fn call_phase(
             {
                 if let Some(reason) = decision.block {
                     block = Some(reason);
+                } else if let Some(gate) = decision.sleep {
+                    sleep = Some(gate);
                 } else if let Some(replacement) = decision.arguments {
                     args = replacement;
                 }
@@ -706,6 +709,9 @@ async fn call_phase(
             None,
         )
         .await;
+    }
+    if let Some(sleep) = sleep {
+        return park_at_gate(runtime, &input, &call, &tool, sleep, context).await;
     }
     let final_args = match validate(&tool, &call.call, args) {
         Ok(args) => args,
@@ -759,6 +765,86 @@ async fn call_phase(
         final_args,
         Resumed::default(),
         context,
+    )
+    .await
+}
+
+/// Park the call at its gates, before it runs (spec suspendable §5.1): the
+/// task sleeps at `call`, its slot `sleeping`, and every wake runs the whole
+/// phase again. A sleep the commit refuses (no `until` or signals, a used
+/// key, a bad deadline) ends the call `invalid_park`, through `afterTool`.
+async fn park_at_gate(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    call: &ToolHookCall,
+    tool: &ToolRegistration,
+    sleep: crate::harness::types::GateSleep,
+    context: &Context,
+) -> SessionResult<()> {
+    let conversation_id = runtime.conversation_id();
+    let task_id = runtime.task_id();
+    let change: TaskCommitFn = Arc::new(move |tx, _current| {
+        let sleep = sleep.clone();
+        Box::pin(async move {
+            let live = tx
+                .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
+                .await?;
+            let mut state: LiveState = crate::harness::types::read_state(&live)?;
+            if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
+                slot.progress().status = ToolSlotStatus::Sleeping;
+            }
+            crate::harness::types::write_state(&live, &state)?;
+            Ok(Some(NextTaskState::Sleeping {
+                checkpoint: serde_json::to_value(ToolCheckpoint::Call).unwrap_or(JsonValue::Null),
+                until: sleep.until,
+                signals: sleep.signals,
+            }))
+        })
+    });
+    match runtime.commit(change, context).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A close seals the Session before it signals the run; an abort
+            // mark does not.
+            if runtime.signal().is_cancelled() || runtime.close_signal().is_cancelled() {
+                return Err(error);
+            }
+            let invalid = harness_error(
+                "invalid_park",
+                &format!(
+                    "Tool call {} cannot wait at its gates: {}",
+                    call.call.id, error
+                ),
+            );
+            reject(runtime, input, call, Some(tool), invalid, context).await
+        }
+    }
+}
+
+/// Settle a result the Harness decided in the `call` phase, without running
+/// the tool (upstream `reject`): the tool did not resolve, the arguments are
+/// invalid, `beforeTool` blocked the call, or its sleep was refused.
+/// `afterTool` applies as to an executed call's result.
+async fn reject(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    call: &ToolHookCall,
+    tool: Option<&ToolRegistration>,
+    result: ToolExecutionResult,
+    context: &Context,
+) -> SessionResult<()> {
+    let settled = prepare_harness_result(runtime, input, call, tool, result, context).await?;
+    settle(
+        runtime,
+        input,
+        call,
+        Ending::Completed,
+        {
+            let owned = settled.clone();
+            Arc::new(move |_| owned.clone())
+        },
+        context,
+        None,
     )
     .await
 }

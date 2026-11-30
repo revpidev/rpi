@@ -1244,6 +1244,7 @@ impl rpi_durable::harness::ToolHooks for InspectToolHooks {
         (call.call.name == "blocked").then(|| rpi_durable::harness::BeforeToolResult {
             arguments: None,
             block: Some("policy".to_string()),
+            sleep: None,
         })
     }
 

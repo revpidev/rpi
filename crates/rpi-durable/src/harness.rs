@@ -104,7 +104,7 @@ pub use types::{
     ContinueSubmissionDraft, Conversation, ConversationAbortOptions, ConversationCreateOptions,
     ConversationHandle, ConversationInit, DeferredOption, DeferredWindow, DiagnosticSeverity,
     EnvFactory, EnvTarget, ExecutionEnv, Extension, ExtensionsChange, ExtensionsEdit,
-    ExtensionsSelection, GenerationHooks, Harness, HarnessInspection, HarnessOptions,
+    ExtensionsSelection, GateSleep, GenerationHooks, Harness, HarnessInspection, HarnessOptions,
     HarnessSettings, HookApi, HookHandlers, HookRegistration, InputEntry, InputOnAbort,
     InputSubmissionDraft, Migration, ModelRef, ModelToolsChange, ModelToolsSelection, ModelsSource,
     NestedCallOptions, NestedCallParent, NestedToolCall, NestedToolExecutionResult, NextTaskState,

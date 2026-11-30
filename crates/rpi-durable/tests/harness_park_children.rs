@@ -816,7 +816,7 @@ async fn a_restart_abandons_the_parked_children_of_a_replay_unsafe_call_cut_off_
                         )
                         .await
                         .map_err(|error| -> ToolExecuteError { Box::new(error) })?;
-                        started.notify_waiters();
+                        started.notify_one();
                         let signal = ctx.abort_signal().expect("bound signal");
                         signal.cancelled().await;
                         Err(SessionCancelled.into())

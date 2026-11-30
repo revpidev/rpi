@@ -811,7 +811,7 @@ async fn cancel_runs_after_an_abort_that_cut_off_a_woken_run_which_cleans_up_thr
                             signals: Some(vec![done_key("done")]),
                         }));
                     }
-                    running.notify_waiters();
+                    running.notify_one();
                     let signal = ctx
                         .abort_signal()
                         .expect("the invocation's context is bound to its signal");
@@ -938,7 +938,7 @@ async fn cancel_runs_in_the_run_itself_when_the_parks_commit_finds_the_call_abor
                 let release = Arc::clone(&release);
                 let entered = Arc::clone(&entered);
                 Box::pin(async move {
-                    entered.notify_waiters();
+                    entered.notify_one();
                     // The abort arrives while the tool still runs; it ignores the
                     // signal and parks anyway.
                     release.notified().await;
@@ -1107,7 +1107,7 @@ async fn settles_a_woken_unsafe_run_cut_off_by_a_crash_interrupted_after_cancel(
                     api.details(serde_json::json!({ "woken": true }), ctx)
                         .await
                         .map_err(|error| -> ToolExecuteError { Box::new(error) })?;
-                    started.notify_waiters();
+                    started.notify_one();
                     let signal = ctx.abort_signal().expect("bound signal");
                     signal.cancelled().await;
                     Err(SessionCancelled.into())
@@ -1227,7 +1227,7 @@ async fn reruns_a_woken_safe_run_cut_off_by_a_crash_keeping_the_slots_details_an
                     }
                     if seen.lock().unwrap().len() == 2 {
                         api.output(b"cut off\n", None).expect("output");
-                        started.notify_waiters();
+                        started.notify_one();
                         let signal = ctx.abort_signal().expect("bound signal");
                         signal.cancelled().await;
                         return Err(SessionCancelled.into());

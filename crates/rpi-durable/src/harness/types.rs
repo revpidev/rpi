@@ -2456,6 +2456,19 @@ pub struct ContinueInput {
     pub continue_input: UserInput,
 }
 
+/// What a `beforeTool` hook sleeps for (upstream `GateSleep`): a deadline,
+/// signals, or both.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateSleep {
+    /// Deadline on the Harness clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<f64>,
+    /// Signal keys the sleep wakes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals: Option<Vec<SignalKey>>,
+}
+
 /// `beforeTool` decision.
 #[derive(Debug, Clone, Default)]
 pub struct BeforeToolResult {
@@ -2463,6 +2476,12 @@ pub struct BeforeToolResult {
     pub arguments: Option<JsonObject>,
     /// Block reason.
     pub block: Option<String>,
+    /// Park the call before it runs (spec suspendable §5): every wake, and
+    /// every registry change, runs the whole `call` phase again, so a gate
+    /// reads the key it waited on with `api.read_signal()` and passes, blocks,
+    /// or sleeps on a new key. A sleep that breaks a rule ends the call
+    /// `invalid_park`.
+    pub sleep: Option<GateSleep>,
 }
 
 /// How a completed run is presented to after-run hooks.
@@ -2560,7 +2579,9 @@ pub trait GenerationHooks: Send + Sync {
 /// Hooks of the built-in tool task.
 #[async_trait]
 pub trait ToolHooks: Send + Sync {
-    /// Before intent; the first block wins, otherwise `arguments` replace the call's.
+    /// Before intent; `arguments` replace the call's arguments, and the first
+    /// `block` or `sleep` stops the chain. A `sleep` parks the call before it
+    /// runs (upstream gates, spec suspendable §5).
     async fn before_tool(
         &self,
         call: &ToolHookCall,
