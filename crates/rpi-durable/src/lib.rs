@@ -84,20 +84,22 @@ pub use signals::{
     SignalState, SignalToken, define_signal, is_settled,
 };
 
-// Code mode (port of `packages/durable/src/codemode` @ `b4afdddf`).
+// Code mode (port of `packages/durable/src/codemode` @ fb0fe823: namespaces
+// are declared by extensions, durable `5e24c6b1f`).
+pub use codemode::describe::{declared_namespaces, namespaces_of};
 pub use codemode::{
     CATALOG_GLOBALS, CLASSIFY_TOOL, CODEMODE_INTERNAL_PREFIX, CODEMODE_JOURNAL_DOC,
     CODEMODE_MODULE_VERSION, CODEMODE_RUN_DOC, CODEMODE_STORE_DOC, CODEMODE_TOOL_NAME,
     CodemodeCallStatus, CodemodeCatalog, CodemodeDeclaration, CodemodeGlobalInfo,
     CodemodeGlobalOutcome, CodemodeGlobalSpec, CodemodeHost, CodemodeImage, CodemodeJournal,
-    CodemodeJournalEntry, CodemodeJournalError, CodemodeNamespace, CodemodeNamespaceInfo,
-    CodemodeNestedCall, CodemodeOutcome, CodemodeRunState, CodemodeSandbox, CodemodeStart,
-    CodemodeStoreState, CodemodeTextItem, CodemodeToolDetails, CodemodeToolInfo,
-    CodemodeToolOptions, DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_MAX_OUTPUT_TOKENS,
-    DEFAULT_SEARCH_LIMIT, DISCOVERY_GLOBALS, EnvOutputFile, FormattedOutput, GENERATE_IMAGES_TOOL,
+    CodemodeJournalEntry, CodemodeJournalError, CodemodeNamespaceInfo, CodemodeNestedCall,
+    CodemodeOutcome, CodemodeRunState, CodemodeSandbox, CodemodeStart, CodemodeStoreState,
+    CodemodeTextItem, CodemodeToolDetails, CodemodeToolInfo, CodemodeToolOptions,
+    DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_SEARCH_LIMIT,
+    DISCOVERY_GLOBALS, EnvOutputFile, FormattedOutput, GENERATE_IMAGES_TOOL,
     MAX_CONCURRENT_MODEL_CALLS, MODEL_CALLS, MODELS_DESCRIPTION, OutputFileWriter, OutputLimits,
-    args_fingerprint, catalog_call, codemode_description, codemode_section,
+    ToolNamespace, args_fingerprint, catalog_call, codemode_description, codemode_section,
     create_codemode_extension, create_codemode_tool, create_model_tools, declaration_of,
-    format_outcome, format_with_limits, model_call_arguments, model_tool_for, namespace_of,
-    sample_of, schema_to_type, to_codemode_identifier,
+    format_outcome, format_with_limits, model_call_arguments, model_tool_for, sample_of,
+    schema_to_type, to_codemode_identifier,
 };

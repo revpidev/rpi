@@ -69,7 +69,7 @@ fn catalog() -> CodemodeCatalog {
         ],
         vec![CodemodeNamespaceInfo {
             name: "mcp__github".to_string(),
-            description: Some("GitHub tools".to_string()),
+            description: "GitHub tools".to_string(),
             instructions: Some("Use the repository's owner/name.".to_string()),
             tools: vec![
                 "mcp__github__create_issue".to_string(),

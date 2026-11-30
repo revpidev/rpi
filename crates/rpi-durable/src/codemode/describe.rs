@@ -14,7 +14,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::harness::types::ToolRegistration;
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::sync::Arc;
+
+use crate::harness::types::{Extension, ToolRegistration};
 use crate::search::{SearchDocument, rank_documents};
 
 use super::models::MODELS_DESCRIPTION;
@@ -50,24 +54,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// A group of tools named by a common prefix, such as an MCP server's
-/// `mcp__github__`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CodemodeNamespace {
-    /// Namespace name shown to scripts.
-    pub name: String,
-    /// Short description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Longer instructions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    /// Tool names starting with it belong to the namespace; the longest
-    /// matching prefix wins.
-    pub prefix: String,
-}
-
 /// One tool as scripts see it: `tools.<jsName>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,9 +78,8 @@ pub struct CodemodeToolInfo {
 pub struct CodemodeNamespaceInfo {
     /// Namespace name.
     pub name: String,
-    /// Short description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    /// One-line description.
+    pub description: String,
     /// Longer instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -310,21 +295,41 @@ fn compact(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "unknown".to_string())
 }
 
-/// `namespaceOf`: the namespace with the longest prefix the tool name starts
-/// with.
-pub fn namespace_of<'a>(
-    name: &str,
-    namespaces: &'a [CodemodeNamespace],
-) -> Option<&'a CodemodeNamespace> {
-    let mut found: Option<&CodemodeNamespace> = None;
-    for namespace in namespaces {
-        if name.starts_with(&namespace.prefix)
-            && found.is_none_or(|current| namespace.prefix.len() > current.prefix.len())
-        {
-            found = Some(namespace);
+/// The namespace a tool belongs to, as the extension that brings it declares
+/// (upstream `ToolNamespace`; the Rust port keeps it beside the catalog).
+pub use crate::harness::types::ToolNamespace;
+
+/// The namespace of each tool the extensions bring, by tool name: its
+/// extension's `namespace`. A tool several extensions name belongs to the
+/// first one's (with none when the first declares none).
+pub fn namespaces_of(extensions: &[std::sync::Arc<Extension>]) -> BTreeMap<String, ToolNamespace> {
+    let mut namespaces = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for extension in extensions {
+        for tool in &extension.tools {
+            if !seen.insert(tool.name().to_string()) {
+                continue;
+            }
+            if let Some(namespace) = &extension.namespace {
+                namespaces.insert(tool.name().to_string(), namespace.clone());
+            }
         }
     }
-    found
+    namespaces
+}
+
+/// The namespaces the extensions declare, by name (the first declaration of a
+/// name wins), sorted by name.
+pub fn declared_namespaces(extensions: &[std::sync::Arc<Extension>]) -> Vec<ToolNamespace> {
+    let mut by_name = BTreeMap::new();
+    for extension in extensions {
+        if let Some(namespace) = &extension.namespace
+            && !by_name.contains_key(&namespace.name)
+        {
+            by_name.insert(namespace.name.clone(), namespace.clone());
+        }
+    }
+    by_name.into_values().collect()
 }
 
 fn render_tool_section(tool: &ToolRegistration) -> String {
@@ -344,7 +349,7 @@ struct CatalogEntry {
 }
 
 struct CatalogGroup {
-    namespace: Option<CodemodeNamespace>,
+    namespace: Option<ToolNamespace>,
     entries: Vec<CatalogEntry>,
 }
 
@@ -396,86 +401,73 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> std::collections::H
     shown
 }
 
-/// The `codemode` section: the tools scripts can call, grouped by namespace,
-/// with their declarations as far as the budget allows. `None` without tools.
+/// The `codemode` section: the tools scripts can call (ungrouped ones first),
+/// then every namespace the selected `extensions` declare, by name, as
+/// `## <name>` and its description, each followed by its tools' declarations as
+/// far as the budget allows. Headers carry no counts, so the text changes only
+/// with the declared tools. `None` without callable tools and namespaces.
 pub fn codemode_section(
     tools: &[ToolRegistration],
-    namespaces: &[CodemodeNamespace],
+    extensions: &[std::sync::Arc<Extension>],
     budget: usize,
 ) -> Option<String> {
-    if tools.is_empty() {
+    let namespaces = declared_namespaces(extensions);
+    if tools.is_empty() && namespaces.is_empty() {
         return None;
     }
-    let mut groups: Vec<CatalogGroup> = vec![CatalogGroup {
+    let tool_namespaces = namespaces_of(extensions);
+    let mut ungrouped = CatalogGroup {
         namespace: None,
         entries: Vec::new(),
-    }];
-    for tool in tools {
-        let namespace = namespace_of(tool.name(), namespaces);
-        let key = namespace.map(|namespace| namespace.name.clone());
-        let index = groups.iter().position(|group| {
-            group.namespace.as_ref().map(|candidate| &candidate.name) == key.as_ref()
-        });
-        let index = match index {
-            Some(index) => index,
-            None => {
-                groups.push(CatalogGroup {
-                    namespace: namespace.cloned(),
+    };
+    let mut groups: BTreeMap<String, CatalogGroup> = namespaces
+        .iter()
+        .map(|namespace| {
+            (
+                namespace.name.clone(),
+                CatalogGroup {
+                    namespace: Some(namespace.clone()),
                     entries: Vec::new(),
-                });
-                groups.len() - 1
-            }
+                },
+            )
+        })
+        .collect();
+    for tool in tools {
+        let namespace = tool_namespaces.get(tool.name());
+        let group = match namespace {
+            None => &mut ungrouped,
+            Some(namespace) => groups.get_mut(&namespace.name).expect("declared"),
         };
         let section = render_tool_section(tool);
-        groups[index].entries.push(CatalogEntry {
+        group.entries.push(CatalogEntry {
             name: tool.name().to_string(),
             cost: section.len().div_ceil(CHARS_PER_TOKEN),
             section,
         });
     }
-    groups.sort_by(|left, right| match (&left.namespace, &right.namespace) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Less,
-        (Some(_), None) => std::cmp::Ordering::Greater,
-        (Some(left), Some(right)) => left.name.cmp(&right.name),
-    });
-    let shown = select_catalog(&groups, budget);
+    let ordered: Vec<CatalogGroup> = std::iter::once(ungrouped)
+        .chain(groups.into_values())
+        .collect();
+    let shown = select_catalog(&ordered, budget);
 
     let mut tool_sections: Vec<String> =
         vec!["Tools scripts can call (`await tools.<name>(args)`):".to_string()];
-    for group in &groups {
-        if group.entries.is_empty() {
-            continue;
-        }
-        let visible: Vec<&CatalogEntry> = group
-            .entries
-            .iter()
-            .filter(|entry| shown.contains(&entry.name))
-            .collect();
+    if shown.len() < tools.len() {
+        tool_sections
+            .push("Some tools are not listed: find them with `searchTools()`.".to_string());
+    }
+    for group in &ordered {
         if let Some(namespace) = &group.namespace {
-            let listing = if visible.len() == group.entries.len() {
-                ""
-            } else if visible.is_empty() {
-                " (tools not listed)"
-            } else {
-                " (some tools not listed)"
-            };
-            let description = namespace.description.as_deref().unwrap_or("").trim();
             tool_sections.push(format!(
-                "## {}{listing}{}",
+                "## {}\n{}",
                 namespace.name,
-                if description.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{description}")
-                }
+                namespace.description.trim()
             ));
-        } else if visible.len() < group.entries.len() {
-            tool_sections
-                .push("Some tools are not listed: find them with `searchTools()`.".to_string());
         }
-        for entry in visible {
-            tool_sections.push(entry.section.clone());
+        for entry in &group.entries {
+            if shown.contains(&entry.name) {
+                tool_sections.push(entry.section.clone());
+            }
         }
     }
     Some(tool_sections.join("\n\n"))
@@ -541,7 +533,7 @@ impl CodemodeCatalog {
             let namespace_text = own.map(|namespace| {
                 [
                     Some(namespace.name.clone()),
-                    namespace.description.clone(),
+                    Some(namespace.description.clone()),
                     namespace.instructions.clone(),
                 ]
                 .into_iter()
@@ -578,12 +570,10 @@ impl CodemodeCatalog {
         let namespace = self.resolve_namespace(name)?;
         let mut object = serde_json::Map::new();
         object.insert("name".to_string(), Value::String(namespace.name.clone()));
-        if let Some(description) = &namespace.description {
-            object.insert(
-                "description".to_string(),
-                Value::String(description.clone()),
-            );
-        }
+        object.insert(
+            "description".to_string(),
+            Value::String(namespace.description.clone()),
+        );
         if let Some(instructions) = &namespace.instructions {
             object.insert(
                 "instructions".to_string(),
@@ -624,24 +614,176 @@ mod tests {
         assert_eq!(to_codemode_identifier(""), "_");
     }
 
+    struct Noop;
+
+    #[async_trait::async_trait]
+    impl crate::harness::types::ToolExecute for Noop {
+        async fn execute_result(
+            &self,
+            _args: serde_json::Map<String, Value>,
+            _api: &dyn crate::harness::types::ToolExecutionApi,
+            _context: &crate::chord::context::Context,
+        ) -> Result<
+            crate::harness::types::ToolExecutionResult,
+            crate::harness::types::ToolExecuteError,
+        > {
+            Ok(Default::default())
+        }
+    }
+
+    fn tool(name: &str, description: &str) -> ToolRegistration {
+        ToolRegistration {
+            tool: rpi_ai::types::Tool {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                constrained_sampling: None,
+            },
+            replay: crate::harness::types::ToolReplay::Unsafe,
+            execution_mode: None,
+            prepare_arguments: None,
+            output_limits: None,
+            structured_output_schema: None,
+            callers: None,
+            deferred: false,
+            execute: Arc::new(Noop),
+        }
+    }
+
+    fn extension(
+        name: &str,
+        tools: Vec<ToolRegistration>,
+        namespace: Option<ToolNamespace>,
+    ) -> Arc<Extension> {
+        Arc::new(Extension {
+            name: name.to_string(),
+            namespace,
+            tools,
+            ..Extension::default()
+        })
+    }
+
+    fn github() -> ToolNamespace {
+        ToolNamespace {
+            name: "mcp__github".to_string(),
+            description: "GitHub MCP server".to_string(),
+            instructions: Some("Pass repositories as owner/name.".to_string()),
+        }
+    }
+
     #[test]
-    fn namespace_of_picks_the_longest_prefix() {
-        let namespaces = vec![
-            CodemodeNamespace {
-                name: "mcp".to_string(),
-                prefix: "mcp__".to_string(),
-                ..Default::default()
-            },
-            CodemodeNamespace {
-                name: "github".to_string(),
-                prefix: "mcp__github__".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(
-            namespace_of("mcp__github__search", &namespaces)
-                .map(|namespace| namespace.name.as_str()),
-            Some("github")
+    fn a_tool_belongs_to_its_extensions_namespace_and_the_first_extension_naming_a_tool_wins() {
+        let issues = tool("list_issues", "List issues.");
+        let shared = tool("read", "Read a file.");
+        let map = namespaces_of(&[
+            extension("coding", vec![shared.clone()], None),
+            extension("github", vec![issues, shared.clone()], Some(github())),
+        ]);
+        assert_eq!(map.get("list_issues"), Some(&github()));
+        // `read` came first from an extension without a namespace: ungrouped.
+        assert!(!map.contains_key("read"));
+        let map = namespaces_of(&[
+            extension(
+                "github",
+                vec![tool("list_issues", "List issues."), shared.clone()],
+                Some(github()),
+            ),
+            extension("coding", vec![shared], None),
+        ]);
+        assert_eq!(map.get("read"), Some(&github()));
+    }
+
+    #[test]
+    fn the_section_lists_ungrouped_tools_first_then_each_namespaces_heading_and_description_then_its_declarations()
+     {
+        let read = tool("read", "Read a file.");
+        let issues = tool("list_issues", "List issues.");
+        let section = codemode_section(
+            &[read, issues],
+            &[
+                extension("coding", vec![tool("read", "Read a file.")], None),
+                extension(
+                    "github",
+                    vec![tool("list_issues", "List issues.")],
+                    Some(github()),
+                ),
+            ],
+            3000,
+        )
+        .unwrap();
+        assert!(section.contains("### `read`\nRead a file."));
+        assert!(section.contains("read(args: "));
+        assert!(section.contains("## mcp__github\nGitHub MCP server"));
+        // Instructions only through describeNamespace().
+        assert!(!section.contains("owner/name"));
+        assert!(
+            section.find("### `read`").unwrap() < section.find("## mcp__github").unwrap(),
+            "{section}"
         );
+        assert!(
+            section.find("## mcp__github").unwrap() < section.find("### `list_issues`").unwrap(),
+            "{section}"
+        );
+        assert!(section.contains("Promise<string>"));
+    }
+
+    #[test]
+    fn the_section_lists_a_namespace_without_tools_and_nothing_without_tools_and_namespaces() {
+        let section = codemode_section(
+            &[],
+            &[extension("github", Vec::new(), Some(github()))],
+            3000,
+        )
+        .unwrap();
+        assert!(section.contains("## mcp__github\nGitHub MCP server"));
+        assert!(codemode_section(&[], &[extension("coding", Vec::new(), None)], 3000).is_none());
+    }
+
+    #[test]
+    fn the_section_stays_identical_before_and_after_a_namespaces_deferred_tools_appear() {
+        let read = tool("read", "Read a file.");
+        let before = codemode_section(
+            std::slice::from_ref(&read),
+            &[
+                extension("coding", vec![tool("read", "Read a file.")], None),
+                extension("github", Vec::new(), Some(github())),
+            ],
+            3000,
+        );
+        // The server connected: its tools are installed, deferred, and
+        // callable by scripts; the section's caller passes the non-deferred
+        // callable tools (deferred ones are found with searchTools()).
+        let mut issues = tool("list_issues", "List issues.");
+        issues.deferred = true;
+        let after = codemode_section(
+            &[read],
+            &[
+                extension("coding", vec![tool("read", "Read a file.")], None),
+                extension("github", vec![issues], Some(github())),
+            ],
+            3000,
+        );
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn the_section_lists_what_fits_the_budget_every_namespace_before_any_is_complete_with_no_counts()
+     {
+        let github_tools: Vec<ToolRegistration> = (0..30)
+            .map(|index| tool(&format!("tool{index}"), &"x".repeat(200)))
+            .collect();
+        let read = tool("read", "Read a file.");
+        let extensions = [
+            extension("coding", vec![tool("read", "Read a file.")], None),
+            extension("github", github_tools.clone(), Some(github())),
+        ];
+        let mut tools = vec![read];
+        tools.extend(github_tools);
+        let section = codemode_section(&tools, &extensions, 400).unwrap();
+        assert!(section.contains("### `read`"));
+        assert!(section.contains("Some tools are not listed: find them with `searchTools()`."));
+        assert!(section.contains("## mcp__github\nGitHub MCP server"));
+        assert!(!section.contains("tool29"));
+        assert!(!section.contains("not listed)"));
     }
 }

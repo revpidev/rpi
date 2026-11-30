@@ -1329,11 +1329,31 @@ pub enum Wrap {
     },
 }
 
+/// A named group of tools for code mode: the extension that brings the tools
+/// declares it (upstream `ToolNamespace`). `description` is one line, shown
+/// in the `codemode` prompt section; `instructions` is the longer how-to,
+/// returned only by `describeNamespace()`; `searchTools()` searches both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolNamespace {
+    /// Namespace name.
+    pub name: String,
+    /// One-line description.
+    pub description: String,
+    /// Longer instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
 /// Named bundle of code installed in a registry and selected by name.
 #[derive(Clone, Default)]
 pub struct Extension {
     /// Extension name.
     pub name: String,
+    /// The code-mode namespace of this extension's tools (a tool named by
+    /// several extensions belongs to the first). The `codemode` section lists
+    /// it while the extension is selected, also before it has any tools.
+    pub namespace: Option<ToolNamespace>,
     /// Offered tools.
     pub tools: Vec<ToolRegistration>,
     /// Offered prompt sections.
@@ -1350,6 +1370,7 @@ impl std::fmt::Debug for Extension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Extension")
             .field("name", &self.name)
+            .field("namespace", &self.namespace)
             .field("tools", &self.tools)
             .field("sections", &self.sections.len())
             .field("hooks", &self.hooks.len())

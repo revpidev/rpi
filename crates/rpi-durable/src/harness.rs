@@ -46,7 +46,7 @@ pub use crate::chord::telemetry::{
     durable_telemetry_schema,
 };
 pub use crate::codemode::{
-    CodemodeHost, CodemodeImage, CodemodeJournal, CodemodeJournalEntry, CodemodeNamespace,
+    CodemodeHost, CodemodeImage, CodemodeJournal, CodemodeJournalEntry, CodemodeNamespaceInfo,
     CodemodeOutcome, CodemodeSandbox, CodemodeStart, CodemodeStoreState, CodemodeTextItem,
     CodemodeToolOptions, create_codemode_extension, create_codemode_tool,
 };
@@ -117,9 +117,9 @@ pub use types::{
     SubmissionDraft, TaskAbort, TaskCommitFn, TaskDefinition, TaskInspection, TaskInspectionState,
     TaskRuntime, TimerDisarm, TimerOptions, ToolCaller, ToolCommitFn, ToolControl, ToolDiagnostic,
     ToolExecute, ToolExecuteError, ToolExecutionApi, ToolExecutionMode, ToolExecutionResult,
-    ToolHookCall, ToolHooks, ToolPark, ToolRegistration, ToolReplay, ToolReturned, ToolsChange,
-    ToolsSelection, UserInput, Wake, WakeFn, WhenBusy, WhenIdle, Wrap, WriteSubmissionDraft,
-    YieldDecision,
+    ToolHookCall, ToolHooks, ToolNamespace, ToolPark, ToolRegistration, ToolReplay, ToolReturned,
+    ToolsChange, ToolsSelection, UserInput, Wake, WakeFn, WhenBusy, WhenIdle, Wrap,
+    WriteSubmissionDraft, YieldDecision,
 };
 pub use usage::{USAGE_DOC, UsageBucket, UsageState, add_usage, add_usage_state, record_usage};
 pub use util::{WaitError, WaitFuture, Waiters, closed_error, scan_all};

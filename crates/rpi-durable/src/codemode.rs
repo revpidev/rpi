@@ -44,10 +44,11 @@ use crate::session::{DocOwner, Transaction};
 use crate::tools::tool_error;
 use crate::types::{DocumentFork, DocumentHistory};
 
+use describe::namespaces_of as tool_namespaces_of;
 pub use describe::{
-    CodemodeCatalog, CodemodeDeclaration, CodemodeGlobalInfo, CodemodeNamespace,
-    CodemodeNamespaceInfo, CodemodeToolInfo, DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_SEARCH_LIMIT,
-    codemode_description, codemode_section, declaration_of, namespace_of, sample_of,
+    CodemodeCatalog, CodemodeDeclaration, CodemodeGlobalInfo, CodemodeNamespaceInfo,
+    CodemodeToolInfo, DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_SEARCH_LIMIT, ToolNamespace,
+    codemode_description, codemode_section, declaration_of, declared_namespaces, sample_of,
     schema_to_type, to_codemode_identifier,
 };
 pub use models::{
@@ -120,7 +121,9 @@ pub struct CodemodeStart {
     /// Tools the script can call.
     #[serde(default)]
     pub tools: Vec<CodemodeToolInfo>,
-    /// Namespaces of those tools.
+    /// The namespaces the selected extensions declare (`Extension.namespace`),
+    /// with their tools, as `describeNamespace()` and `searchTools()` see them;
+    /// a namespace without tools yet is listed too.
     #[serde(default)]
     pub namespaces: Vec<CodemodeNamespaceInfo>,
     /// Globals the sandbox exposes.
@@ -735,8 +738,6 @@ pub struct CodemodeGlobalSpec {
 pub struct CodemodeToolOptions {
     /// The host's deterministic sandbox.
     pub sandbox: Arc<dyn CodemodeSandbox>,
-    /// Groups of tools by name prefix, for the `codemode` section and search.
-    pub namespaces: Vec<CodemodeNamespace>,
     /// Estimated tokens the tool declarations in the section may use.
     pub inline_budget: usize,
     /// Give scripts `models.*`.
@@ -766,7 +767,6 @@ impl Default for CodemodeToolOptions {
     fn default() -> Self {
         Self {
             sandbox: Arc::new(MissingSandbox),
-            namespaces: Vec::new(),
             inline_budget: DEFAULT_CODEMODE_INLINE_BUDGET,
             models: true,
             globals: Vec::new(),
@@ -838,33 +838,31 @@ fn agent_tools(agent: &Agent) -> Vec<ToolRegistration> {
     tools
 }
 
-fn namespaces_of(
+/// The start data's namespaces: every namespace the selected extensions
+/// declare, with the callable tools that belong to each (a namespace without
+/// tools yet is listed with none).
+pub fn namespaces_of(
     tools: &[ToolRegistration],
-    namespaces: &[CodemodeNamespace],
+    extensions: &[Arc<Extension>],
 ) -> Vec<CodemodeNamespaceInfo> {
-    let mut built: Vec<CodemodeNamespaceInfo> = Vec::new();
-    for tool in tools {
-        let Some(namespace) = namespace_of(tool.name(), namespaces) else {
-            continue;
-        };
-        let index = built
-            .iter()
-            .position(|candidate| candidate.name == namespace.name);
-        let index = match index {
-            Some(index) => index,
-            None => {
-                built.push(CodemodeNamespaceInfo {
-                    name: namespace.name.clone(),
-                    description: namespace.description.clone(),
-                    instructions: namespace.instructions.clone(),
-                    tools: Vec::new(),
-                });
-                built.len() - 1
-            }
-        };
-        built[index].tools.push(tool.name().to_string());
-    }
-    built
+    let tool_namespaces = tool_namespaces_of(extensions);
+    declared_namespaces(extensions)
+        .into_iter()
+        .map(|namespace| CodemodeNamespaceInfo {
+            tools: tools
+                .iter()
+                .filter(|tool| {
+                    tool_namespaces
+                        .get(tool.name())
+                        .is_some_and(|own| own.name == namespace.name)
+                })
+                .map(|tool| tool.name().to_string())
+                .collect(),
+            name: namespace.name,
+            description: namespace.description,
+            instructions: namespace.instructions,
+        })
+        .collect()
 }
 
 fn globals_of(options_models: bool, globals: &[CodemodeGlobalSpec]) -> Vec<CodemodeGlobalInfo> {
@@ -950,7 +948,6 @@ struct CodemodeLookup {
 
 struct CodemodeTool {
     sandbox: Arc<dyn CodemodeSandbox>,
-    namespaces: Vec<CodemodeNamespace>,
     models: bool,
     globals: Vec<CodemodeGlobalSpec>,
 }
@@ -1804,7 +1801,7 @@ impl ToolExecute for CodemodeTool {
             .map_err(|error| tool_error(error.to_string()))?;
         let tools = agent_tools(&agent);
         let declared: Vec<CodemodeToolInfo> = tools.iter().map(CodemodeToolInfo::of).collect();
-        let namespaces = namespaces_of(&tools, &self.namespaces);
+        let namespaces = namespaces_of(&tools, &agent.extensions);
         let globals = globals_of(self.models, &self.globals);
         let task_id = api.task_id();
         let conversation_id = api.conversation_id();
@@ -2112,7 +2109,6 @@ pub fn create_codemode_tool(options: CodemodeToolOptions) -> ToolRegistration {
         deferred: false,
         execute: Arc::new(CodemodeTool {
             sandbox: options.sandbox,
-            namespaces: options.namespaces,
             models: options.models,
             globals: options.globals,
         }),
@@ -2122,7 +2118,6 @@ pub fn create_codemode_tool(options: CodemodeToolOptions) -> ToolRegistration {
 /// `createCodemodeExtension`: the code mode tool (and the internal model tools),
 /// plus the `codemode` prompt section listing the tools scripts can call.
 pub fn create_codemode_extension(options: CodemodeToolOptions) -> Extension {
-    let namespaces = options.namespaces.clone();
     let inline_budget = options.inline_budget;
     let models = options.models;
     let mut tools = vec![create_codemode_tool(options)];
@@ -2130,7 +2125,7 @@ pub fn create_codemode_extension(options: CodemodeToolOptions) -> Extension {
         tools.extend(create_model_tools());
     }
     let render: PromptRender = Arc::new(move |input, _context| {
-        let namespaces = namespaces.clone();
+        let extensions = input.agent.extensions.clone();
         let tools: Vec<ToolRegistration> = input
             .agent
             .callable
@@ -2138,7 +2133,7 @@ pub fn create_codemode_extension(options: CodemodeToolOptions) -> Extension {
             .filter(|tool| !is_internal(tool.name()) && !tool.deferred)
             .cloned()
             .collect();
-        Box::pin(async move { codemode_section(&tools, &namespaces, inline_budget) })
+        Box::pin(async move { codemode_section(&tools, &extensions, inline_budget) })
     });
     define_extension(Extension {
         name: "codemode".to_string(),
