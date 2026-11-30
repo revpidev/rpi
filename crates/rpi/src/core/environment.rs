@@ -142,20 +142,54 @@ pub fn skip_version_check() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Telemetry (core/telemetry.ts:3-12)
+// `--agent-dir` (packages/coding-agent/src/cli/agent-dir-arg.ts @ fb0fe823)
 // ---------------------------------------------------------------------------
 
-/// `PI_TELEMETRY` (telemetry.ts:10) — Rpi rename (ADR-0001).
-pub const ENV_TELEMETRY: &str = "RPI_TELEMETRY";
+/// `applyAgentDirArg` (agent-dir-arg.ts:22-28 @ fb0fe823): `--agent-dir <dir>`
+/// is applied by setting `RPI_CODING_AGENT_DIR`, as an absolute path so the
+/// resume command rpi reports does not depend on the directory it runs in;
+/// the flag wins over a variable that was already set (it is assigned).
+/// Called by the binary entry points only, before the runtime exists.
+pub fn set_agent_dir_override(dir: &str) {
+    // SAFETY: entry-point-only contract (same as the markers above) —
+    // called from single-threaded process startup, before the runtime
+    // spawns any worker thread that could read the environment.
+    // `resolve(expandTildePath(dir))`: absolute without requiring the
+    // directory to exist (node's `path.resolve` does not touch the disk).
+    let expanded = crate::config::expand_tilde_path(dir);
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(expanded),
+            Err(_) => expanded,
+        }
+    };
+    // SAFETY: see the function doc.
+    unsafe {
+        std::env::set_var(crate::config::ENV_AGENT_DIR, absolute);
+    };
+}
 
-/// `isInstallTelemetryEnabled` env layer (telemetry.ts:10-12): when
-/// `RPI_TELEMETRY` is set (even to an empty string), it overrides the
-/// `enableInstallTelemetry` setting; `1/true/yes` enable, everything else
-/// disables. `None` = unset, the caller falls back to the setting.
-pub fn telemetry_enabled_override() -> Option<bool> {
-    std::env::var(ENV_TELEMETRY)
-        .ok()
-        .map(|v| is_truthy_env_flag(Some(&v)))
+// ---------------------------------------------------------------------------
+// Program Resume (packages/tui/src/program-resume.ts:24-35 @ fb0fe823)
+// ---------------------------------------------------------------------------
+
+/// `takeProgramResumeToken()` on the process environment (Pi v1.7.0): the
+/// terminal hands its OSC 7577 token to the first process through
+/// `OSC7577_TOKEN` (the protocol's name, not rpi's); interactive mode reads
+/// it once and rpi removes it from its own environment so no child process
+/// inherits it. A missing or empty token means "no support" (`None`) and is
+/// removed as well.
+pub fn take_program_resume_token() -> Option<String> {
+    let token = std::env::var_os(rpi_tui::program_resume::PROGRAM_RESUME_TOKEN_ENV)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned());
+    // SAFETY: entry-point-only contract (same as the `set_var` writers
+    // above) — called from single-threaded process startup, before the
+    // runtime spawns any worker thread that could read the environment.
+    unsafe { std::env::remove_var(rpi_tui::program_resume::PROGRAM_RESUME_TOKEN_ENV) };
+    token
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ pub mod cache_warming;
 pub mod changelog;
 pub mod compaction_runner;
 pub mod config_schemas;
+pub mod console_signals;
 pub mod crash_attribution;
 pub mod deprecated_extensions;
 pub mod download;

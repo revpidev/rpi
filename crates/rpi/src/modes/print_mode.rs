@@ -151,6 +151,30 @@ pub async fn run_print_mode(
         PrintOutputMode::Json => ExtensionMode::Json,
         PrintOutputMode::Text => ExtensionMode::Print,
     };
+    // Subscribe BEFORE binding so events emitted by `session_start`
+    // handlers (for example `entry_appended` from `pi.appendEntry()`) reach
+    // the JSON stream (print-mode.ts @ fb0fe823, #12232 / V110-02 FR-C R2).
+    let json_mode = options.mode == PrintOutputMode::Json;
+    let event_out = out.clone();
+    let _unsubscribe = session.subscribe(std::sync::Arc::new(move |event: AgentSessionEvent| {
+        if json_mode {
+            // `toJsonEvent` can throw on invariant violations
+            // (json-event.ts:50, :24-26); upstream's unguarded call crashes
+            // the process. rpi rejects the event instead — stderr
+            // diagnostic, no wire line (the V14-03 section 5 implementation choice).
+            match to_json_event(&event) {
+                Ok(wire) => {
+                    if let Ok(mut line) = serde_json::to_string(&wire) {
+                        line.push('\n');
+                        event_out.write(&line);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("json event conversion failed: {error}");
+                }
+            }
+        }
+    }));
     session
         .bind_extensions(crate::core::agent_session::ExtensionBindings {
             mode: Some(print_mode),
@@ -196,27 +220,6 @@ pub async fn run_print_mode(
     // slow consumer stalls the event source itself instead of filling an
     // unbounded buffer (print-mode.ts:113-118 backpressure hook, fused; see
     // `core::output_guard`).
-    let json_mode = options.mode == PrintOutputMode::Json;
-    let event_out = out.clone();
-    let _unsubscribe = session.subscribe(std::sync::Arc::new(move |event: AgentSessionEvent| {
-        if json_mode {
-            // `toJsonEvent` can throw on invariant violations
-            // (json-event.ts:50, :24-26); upstream's unguarded call crashes
-            // the process. rpi rejects the event instead — stderr
-            // diagnostic, no wire line (the V14-03 section 5 implementation choice).
-            match to_json_event(&event) {
-                Ok(wire) => {
-                    if let Ok(mut line) = serde_json::to_string(&wire) {
-                        line.push('\n');
-                        event_out.write(&line);
-                    }
-                }
-                Err(error) => {
-                    eprintln!("json event conversion failed: {error}");
-                }
-            }
-        }
-    }));
     runtime.set_rebind_session(Some(Box::new(|_session| {
         Box::pin(async move {
             // Print mode never replaces its session (no session-replacement

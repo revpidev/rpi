@@ -24,6 +24,16 @@ fn main() {
 
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     args.extend(std::env::args().skip(1));
+    // `applyAgentDirArg` + `takeProgramResumeToken()` before the runtime
+    // exists (V110-02 FR-B; the RPC mode never reports, but its children
+    // must not inherit the token either).
+    let launch = match rpi::app::prepare_launch(args) {
+        Ok(launch) => launch,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            rpi::process_exit::exit_fatal(1);
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -35,7 +45,7 @@ fn main() {
             rpi::process_exit::exit_fatal(1);
         }
     };
-    let exit_code = runtime.block_on(rpi::app::run_app(args));
+    let exit_code = runtime.block_on(rpi::app::run_app_with_launch(launch));
     // V19-09 hook #2: the unified exit outlet (Windows).
     #[cfg(windows)]
     rpi::process_exit::exit(exit_code);

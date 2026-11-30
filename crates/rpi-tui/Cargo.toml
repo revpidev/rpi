@@ -18,6 +18,8 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 tracing.workspace = true
 base64.workspace = true
+# OSC 7577 program-resume report MAC (plain SHA-256 of `body:token`, spec-chosen).
+sha2.workspace = true
 regex.workspace = true
 tokio.workspace = true
 comrak.workspace = true

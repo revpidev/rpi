@@ -6,6 +6,7 @@
 //! 0.82.1 (2efa728), updated to 4181f66 (v0.84.1+) for v0.11 T23 teardown
 //! ordering (abort before `session_shutdown`, #7022).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -114,6 +115,10 @@ pub struct AgentSessionRuntime {
     diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
     model_fallback_message: Option<String>,
     rebind_session: Option<RebindSessionCallback>,
+    /// `reportedDiagnosticKeys` (agent-session-runtime.ts:82, 127-135 @
+    /// fb0fe823): `(is error, message)` of every diagnostic
+    /// [`Self::take_unreported_diagnostics`] returned so far.
+    reported_diagnostic_keys: HashSet<(bool, String)>,
 }
 
 /// Setup callback for `new_session` (agent-session-runtime.ts:225).
@@ -139,14 +144,38 @@ impl AgentSessionRuntime {
         diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
         model_fallback_message: Option<String>,
     ) -> Self {
-        AgentSessionRuntime {
+        let mut runtime = AgentSessionRuntime {
             session,
             services,
             create_runtime,
-            diagnostics,
+            diagnostics: Vec::new(),
             model_fallback_message,
             rebind_session: None,
+            reported_diagnostic_keys: HashSet::new(),
+        };
+        runtime.diagnostics = runtime.fold_model_fallback(diagnostics);
+        runtime
+    }
+
+    /// `main.ts:943-944 @ fb0fe823`: a model fallback while a model is
+    /// selected is a warning like the others, so it reaches every mode at
+    /// startup and after each replacement through
+    /// [`Self::take_unreported_diagnostics`]; the "no model at all" case
+    /// keeps the dedicated [`Self::model_fallback_message`] (each mode
+    /// decides whether that is fatal).
+    fn fold_model_fallback(
+        &self,
+        mut diagnostics: Vec<AgentSessionRuntimeDiagnostic>,
+    ) -> Vec<AgentSessionRuntimeDiagnostic> {
+        if let Some(message) = self.model_fallback_message.as_deref()
+            && self.session.model().is_some()
+        {
+            diagnostics.push(AgentSessionRuntimeDiagnostic {
+                level: crate::cli::diagnostics::DiagnosticLevel::Warning,
+                message: message.to_owned(),
+            });
         }
+        diagnostics
     }
 
     pub fn services(&self) -> &AgentSessionServices {
@@ -163,6 +192,30 @@ impl AgentSessionRuntime {
 
     pub fn diagnostics(&self) -> &[AgentSessionRuntimeDiagnostic] {
         &self.diagnostics
+    }
+
+    /// `takeUnreportedDiagnostics()` (agent-session-runtime.ts:127-135 @
+    /// fb0fe823): the current runtime's diagnostics that were not reported
+    /// yet, marking them reported. The host calls this at startup and after
+    /// each session replacement (/new, /resume, /fork, import), whose
+    /// runtime collects its diagnostics again; a diagnostic with the same
+    /// type and message as one returned before is left out, so an unchanged
+    /// settings warning is not repeated on every replacement.
+    pub fn take_unreported_diagnostics(&mut self) -> Vec<AgentSessionRuntimeDiagnostic> {
+        let mut unreported = Vec::new();
+        for diagnostic in &self.diagnostics {
+            let key = (
+                matches!(
+                    diagnostic.level,
+                    crate::cli::diagnostics::DiagnosticLevel::Error
+                ),
+                diagnostic.message.clone(),
+            );
+            if self.reported_diagnostic_keys.insert(key) {
+                unreported.push(diagnostic.clone());
+            }
+        }
+        unreported
     }
 
     pub fn model_fallback_message(&self) -> Option<&str> {
@@ -250,8 +303,8 @@ impl AgentSessionRuntime {
     fn apply(&mut self, result: CreateAgentSessionRuntimeResult) {
         self.session = result.session;
         self.services = result.services;
-        self.diagnostics = result.diagnostics;
         self.model_fallback_message = result.model_fallback_message;
+        self.diagnostics = self.fold_model_fallback(result.diagnostics);
     }
 
     /// `finishSessionReplacement` (agent-session-runtime.ts:184-191).

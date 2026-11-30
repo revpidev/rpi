@@ -216,10 +216,11 @@ rpi auth logout <provider>   # 删除 provider 凭据
 | `RPI_REGISTRY_URL` | `https://revpi.dev` | 扩展 registry 基址；字面量 `off` 关闭 |
 | `RPI_SHARE_VIEWER_URL` | `https://revpi.dev/session` | 会话分享查看页；字面量 `off` 关闭 |
 | `RPI_CODEMODE_MAX_WORKERS` | `2` | 本进程内同时存活的 codemode worker 上限；超出的脚本等待空闲 worker |
-| `RPI_CODING_AGENT_DIR` | `~/.rpi/agent` | 配置与状态目录 |
+| `RPI_CODING_AGENT_DIR` | `~/.rpi/agent` | 配置与状态目录；`--agent-dir <dir>` 是其命令行形式，优先于环境变量 |
 | `RPI_CODING_AGENT_SESSION_DIR` | `~/.rpi/agent/sessions` | 会话存储目录 |
 | `RPI_PACKAGE_DIR` | 可执行文件目录 | 覆盖 package 根目录（Nix/Guix store 路径） |
 | `RPI_PROGRAM_STATUS` | 自动探测 | `1`/`0` 强制开启/关闭 OSC 7501 程序状态上报 |
+| `OSC7577_TOKEN` | — | 由支持 Program Resume（OSC 7577）的终端设置：交互模式上报 `rpi --session <id> [--agent-dir <dir>] [flags]`，终端重启后可据此恢复会话；rpi 会从自身及所有子进程环境中移除该 token |
 | `RPI_TUI_COLOR_TIMEOUT` | 本地 100ms / SSH 500ms | 终端颜色查询超时（毫秒；issue #77 调优入口） |
 | `RPI_CLIPBOARD_OSC52` | — | 设为 `1` 时复制内容同时走 OSC 52，适用于没有 SSH 标记的远程客户端（多路复用器接入、IDE 守护进程） |
 | `RPI_HYPERLINKS` / `RPI_IMAGE_PROTOCOL` / `RPI_TRUE_COLOR` | 自动探测 | 终端能力覆盖 |

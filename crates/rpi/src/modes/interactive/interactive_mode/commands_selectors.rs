@@ -56,8 +56,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClipboardPaste, EditorInput, FocusableRegion, InteractiveMode, InteractiveUi, SharedChild,
-    UiCommand, child_address, install_global_keybindings, lock, remove_child_by_address,
+    ClipboardPaste, EditorInput, FocusableRegion, InteractiveMode, InteractiveUi,
+    ProgramResumeReport, SharedChild, UiCommand, child_address, install_global_keybindings, lock,
+    remove_child_by_address,
 };
 use crate::core::agent_session::{
     AgentSession, BashChunkCallback, CycleDirection, ExecuteBashOptions, ExtensionBindings,
@@ -3219,6 +3220,28 @@ impl InteractiveMode {
         self.handle_resume_session_path(path, None).await;
     }
 
+    /// `showRuntimeDiagnostics(takeUnreportedDiagnostics())`
+    /// (interactive-mode.ts:745, 2285-2296 @ fb0fe823): errors →
+    /// showError, warnings → showWarning, info → showStatus. Called at
+    /// startup (through `startup_diagnostics`) and after every session
+    /// replacement.
+    pub(crate) fn show_runtime_diagnostics(&mut self) {
+        let diagnostics = self.runtime.take_unreported_diagnostics();
+        for diagnostic in diagnostics {
+            match diagnostic.level {
+                crate::cli::diagnostics::DiagnosticLevel::Error => {
+                    self.ui_state.show_error(&diagnostic.message);
+                }
+                crate::cli::diagnostics::DiagnosticLevel::Warning => {
+                    self.ui_state.show_warning(&diagnostic.message);
+                }
+                crate::cli::diagnostics::DiagnosticLevel::Info => {
+                    self.ui_state.show_status(&diagnostic.message);
+                }
+            }
+        }
+    }
+
     /// `rebindCurrentSession({ renderBeforeBind: true })`
     /// (interactive-mode.ts:1732-1758): detach the old subscription, swap the
     /// bound session everywhere, rebuild the chat from the new session's
@@ -3243,6 +3266,11 @@ impl InteractiveMode {
         // `this.programStatus.reset()` (interactive-mode.ts:2095): forget
         // the outgoing session's run, then report the resting idle status.
         self.ui_state.reset_program_status();
+        // `this.programResume?.report()` (interactive-mode.ts:2303 @
+        // fb0fe823): the terminal holds one command per process; the new
+        // session's command (or a clear) replaces the old one.
+        self.ui_state
+            .report_program_resume(ProgramResumeReport::Report);
 
         self.ui_state.set_session(session.clone());
         self.ui_state.apply_runtime_settings(&session);
@@ -3353,6 +3381,13 @@ impl InteractiveMode {
         self.ui_state.update_available_provider_count();
         self.ui_state.update_editor_border_color();
         self.ui_state.update_terminal_title();
+        // `showRuntimeDiagnostics(this.runtimeHost.takeUnreportedDiagnostics())`
+        // (interactive-mode.ts:745 @ fb0fe823, #11264), after the chat is
+        // rebuilt: problems of the new session's runtime (a project
+        // extension that fails to load after /resume, a `Could not restore
+        // model` fallback, an empty `enabledModels` match) reach the chat;
+        // an already reported diagnostic is not repeated.
+        self.show_runtime_diagnostics();
     }
 }
 
@@ -4454,7 +4489,16 @@ mod tests {
     /// runtime-dependent commands (`/new`, `/resume`, `/clone`) can switch
     /// sessions.
     async fn switchable_harness() -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
-        switchable_harness_inner(None, false).await
+        switchable_harness_inner(None, false, Vec::new()).await
+    }
+
+    /// [`switchable_harness`] whose session factory reports the given
+    /// diagnostics on every replacement (V110-02 FR-C: diagnostics of the
+    /// new runtime reach the chat once).
+    async fn switchable_harness_with_rebind_diagnostics(
+        rebind_diagnostics: Vec<crate::core::agent_session_services::AgentSessionRuntimeDiagnostic>,
+    ) -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
+        switchable_harness_inner(None, false, rebind_diagnostics).await
     }
 
     /// Like [`switchable_harness`] but the session manager persists into a
@@ -4463,7 +4507,7 @@ mod tests {
     /// to the process cwd.
     async fn switchable_harness_with_session_dir()
     -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
-        switchable_harness_inner(None, true).await
+        switchable_harness_inner(None, true, Vec::new()).await
     }
 
     /// Like [`switchable_harness`] but the session factory always fails with
@@ -4472,12 +4516,13 @@ mod tests {
     async fn failing_factory_harness(
         factory_error: &str,
     ) -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
-        switchable_harness_inner(Some(factory_error.to_owned()), false).await
+        switchable_harness_inner(Some(factory_error.to_owned()), false, Vec::new()).await
     }
 
     async fn switchable_harness_inner(
         factory_error: Option<String>,
         persistent_sessions: bool,
+        rebind_diagnostics: Vec<crate::core::agent_session_services::AgentSessionRuntimeDiagnostic>,
     ) -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
         install_global_keybindings();
         let tmp = TempDir::new();
@@ -4554,10 +4599,12 @@ mod tests {
                     let services = services.clone();
                     let cwd = cwd.clone();
                     let agent_dir = agent_dir.clone();
+                    let rebind_diagnostics = rebind_diagnostics.clone();
                     Arc::new(move |options: CreateRuntimeOptions| {
                         let services = services.clone();
                         let cwd = cwd.clone();
                         let agent_dir = agent_dir.clone();
+                        let rebind_diagnostics = rebind_diagnostics.clone();
                         Box::pin(async move {
                             let created = create_agent_session(CreateAgentSessionOptions {
                                 cwd: Some(cwd),
@@ -4572,7 +4619,7 @@ mod tests {
                             Ok(CreateAgentSessionRuntimeResult {
                                 session: created.session,
                                 services: created.services.expect("services round-trip"),
-                                diagnostics: Vec::new(),
+                                diagnostics: rebind_diagnostics.clone(),
                                 model_fallback_message: created.model_fallback_message,
                             })
                         })
@@ -5779,6 +5826,47 @@ mod tests {
             !chat.contains("Cloned to new session"),
             "clone did not succeed, chat: {chat}"
         );
+    }
+
+    /// V110-02 FR-C (interactive-mode.ts:745 @ fb0fe823, #11264): problems
+    /// of the new session's runtime reach the chat after `/new`, and an
+    /// already reported diagnostic is not repeated on the next replacement.
+    #[tokio::test]
+    async fn session_replacement_shows_new_runtime_diagnostics_once() {
+        use crate::core::agent_session_services::AgentSessionRuntimeDiagnostic;
+        let (mut mode, _terminal, _session, _tmp) =
+            switchable_harness_with_rebind_diagnostics(vec![
+                AgentSessionRuntimeDiagnostic {
+                    level: crate::cli::diagnostics::DiagnosticLevel::Warning,
+                    message: "models.json error: Invalid models.json".to_owned(),
+                },
+                AgentSessionRuntimeDiagnostic {
+                    level: crate::cli::diagnostics::DiagnosticLevel::Error,
+                    message: "Failed to load extension \"/p/ext.ts\": boom".to_owned(),
+                },
+            ])
+            .await;
+        assert!(
+            !rendered_chat(&mode.ui_state).contains("Invalid models.json"),
+            "startup shows nothing the factory did not report"
+        );
+
+        mode.handle_new_command().await;
+        let chat = rendered_chat(&mode.ui_state);
+        assert!(
+            chat.contains("models.json error: Invalid models.json"),
+            "{chat}"
+        );
+        assert!(chat.contains("Failed to load extension"), "{chat}");
+
+        // Second replacement: the chat is rebuilt from the new session and
+        // the same diagnostics are not repeated (the runtime marked them
+        // reported).
+        mode.handle_new_command().await;
+        let chat = rendered_chat(&mode.ui_state);
+        assert!(chat.contains("✓ New session started"), "{chat}");
+        assert!(!chat.contains("models.json error"), "{chat}");
+        assert!(!chat.contains("Failed to load extension"), "{chat}");
     }
 
     #[tokio::test]

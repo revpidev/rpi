@@ -214,6 +214,18 @@ pub async fn create_agent_session_services(
     // `options.extension_flag_values`: applied post-load by the caller
     // (see header); intentionally not judged here.
     let _ = &options.extension_flag_values;
+    // A warning, like invalid settings (agent-session-services.ts:197-200 @
+    // fb0fe823, #12522): the runtime keeps working without the file's
+    // models, and an error would make the CLI exit. Every mode reports it
+    // (`create_agent_session_runtime` → `take_unreported_diagnostics`), so
+    // a typo such as `"contextWindow": "32000"` no longer surfaces only as
+    // `Model "..." not found` or `No API key found`.
+    if let Some(models_json_error) = model_runtime.get_error() {
+        diagnostics.push(AgentSessionRuntimeDiagnostic {
+            level: DiagnosticLevel::Warning,
+            message: format!("models.json error: {models_json_error}"),
+        });
+    }
 
     Ok(AgentSessionServices {
         cwd,
@@ -222,4 +234,82 @@ pub async fn create_agent_session_services(
         resource_loader: Arc::new(Mutex::new(loader)),
         diagnostics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// V110-02 FR-C R1 (agent-session-services.ts:197-200 @ fb0fe823,
+    /// #12522): an invalid `models.json` is reported as a warning
+    /// diagnostic — every mode and SDK runtime surfaces it, so a typo such
+    /// as `"contextWindow": "32000"` no longer shows up only as
+    /// `Model "..." not found` or `No API key found`.
+    #[tokio::test]
+    async fn invalid_models_json_is_reported_as_a_warning_diagnostic() {
+        let tmp = crate::modes::interactive::test_support::TempDir::new();
+        let agent_dir = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(
+            agent_dir.join("models.json"),
+            r#"{"providers": {"custom": {
+                "baseUrl": "https://api.example.com/v1",
+                "api": "openai-completions",
+                "apiKey": "RPI_TEST_COMPOSE_INVALID_KEY",
+                "models": [{"id": "m1", "contextWindow": "32000"}]
+            }}}"#,
+        )
+        .expect("write models.json");
+        let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+            cwd: tmp.path().join("cwd"),
+            agent_dir: Some(agent_dir.clone()),
+            settings_manager: None,
+            model_runtime: None,
+            extension_flag_values: Vec::new(),
+            resource_loader_options: None,
+        })
+        .await
+        .expect("services still come up without the file's models");
+        let warning = services
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.starts_with("models.json error: "))
+            .expect("models.json error diagnostic");
+        assert_eq!(warning.level, DiagnosticLevel::Warning);
+        assert!(
+            warning.message.contains("Invalid models.json schema"),
+            "{}",
+            warning.message
+        );
+
+        // A valid file produces no such diagnostic.
+        std::fs::write(
+            agent_dir.join("models.json"),
+            r#"{"providers": {"custom": {
+                "baseUrl": "https://api.example.com/v1",
+                "api": "openai-completions",
+                "apiKey": "RPI_TEST_COMPOSE_INVALID_KEY",
+                "models": [{"id": "m1", "contextWindow": 200000}]
+            }}}"#,
+        )
+        .expect("rewrite models.json");
+        let services = create_agent_session_services(CreateAgentSessionServicesOptions {
+            cwd: tmp.path().join("cwd"),
+            agent_dir: Some(agent_dir),
+            settings_manager: None,
+            model_runtime: None,
+            extension_flag_values: Vec::new(),
+            resource_loader_options: None,
+        })
+        .await
+        .expect("services");
+        assert!(
+            !services
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.starts_with("models.json error")),
+            "{:?}",
+            services.diagnostics
+        );
+    }
 }

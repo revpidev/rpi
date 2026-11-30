@@ -108,6 +108,75 @@ pub struct Args {
     /// like the upstream `Map<string, boolean | string>` (args.ts:53).
     pub unknown_flags: Vec<(String, UnknownFlagValue)>,
     pub diagnostics: Vec<Diagnostic>,
+    /// `resumeFlags` (args.ts:63 @ fb0fe823): the restriction and resource
+    /// flags (tools, extensions, skills, context files, project trust,
+    /// scoped models) with their values, as typed and in order. rpi repeats
+    /// them in the command a terminal resumes it with (OSC 7577).
+    pub resume_flags: Vec<String>,
+}
+
+/// `RESUME_FLAGS` (args.ts:81-111 @ fb0fe823): the flags a resumed process
+/// must receive unchanged so a terminal cannot resume a session with other
+/// tools or instructions than it had. rpi names the theme flag `--use-theme`
+/// (upstream `--theme`); `-ne`/`-ns` aliases follow the rpi spellings.
+const RESUME_FLAGS: &[&str] = &[
+    "--tools",
+    "-t",
+    "--exclude-tools",
+    "-xt",
+    "--no-tools",
+    "-nt",
+    "--no-builtin-tools",
+    "-nbt",
+    "--extension",
+    "-e",
+    "--no-extensions",
+    "--no-mcp",
+    "--skill",
+    "--no-skills",
+    "--prompt-template",
+    "--no-prompt-templates",
+    "--use-theme",
+    "--no-themes",
+    "--no-context-files",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--approve",
+    "--no-approve",
+    "--models",
+];
+
+/// `applyAgentDirArg` (cli/agent-dir-arg.ts @ fb0fe823): take
+/// `--agent-dir <dir>` out of the arguments (the last one wins; arguments
+/// after `--` are messages and are left alone). Returns the remaining
+/// arguments and the directory it named; a missing value is an error. The
+/// caller applies the directory to the environment
+/// ([`crate::core::environment::set_agent_dir_override`]) — never cached at
+/// module load, because rpi, extensions and child processes all read the
+/// agent dir from `RPI_CODING_AGENT_DIR`.
+pub fn take_agent_dir_arg(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+    let mut agent_dir: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            rest.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg != "--agent-dir" {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(dir) = args.get(i) else {
+            return Err("--agent-dir requires a directory".to_owned());
+        };
+        agent_dir = Some(dir.clone());
+        i += 1;
+    }
+    Ok((rest, agent_dir))
 }
 
 impl Args {
@@ -154,6 +223,7 @@ pub fn parse_args(args: &[String]) -> Args {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        let flag_start = i;
 
         if arg == "--" {
             // First bare `--` terminates option parsing (args.ts:82-92 @
@@ -448,6 +518,16 @@ pub fn parse_args(args: &[String]) -> Args {
             result.messages.push(arg.clone());
         }
 
+        // As typed, with the value the branch above consumed: a terminal
+        // compares the resume command with rpi's command line, so
+        // `-t read` must stay `-t read` and `./ext.ts` must stay relative
+        // (args.ts:313-317 @ fb0fe823).
+        if RESUME_FLAGS.contains(&arg.as_str()) {
+            result
+                .resume_flags
+                .extend(args[flag_start..=i].iter().cloned());
+        }
+
         i += 1;
     }
 
@@ -559,6 +639,7 @@ pub fn print_help(extension_flags: &[ExtensionFlag], use_ansi: bool) -> String {
   --session-id <id>              Use exact project session ID, creating it if missing
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup
+  --agent-dir <dir>              Config directory for settings, auth, and resources (overrides {ENV_AGENT_DIR})
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
@@ -699,7 +780,7 @@ Extensions can register additional flags (e.g., --plan from plan-mode extension)
   AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock
   AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)
   AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
-  {ENV_AGENT_DIR:<32} - Config directory (default: ~/{CONFIG_DIR_NAME}/agent)
+  {ENV_AGENT_DIR:<32} - Config directory (default: ~/{CONFIG_DIR_NAME}/agent, overridden by --agent-dir)
   {ENV_SESSION_DIR:<32} - Session storage directory (overridden by --session-dir)
   RPI_PACKAGE_DIR                  - Override package directory (for Nix/Guix store paths)
   RPI_OFFLINE                      - Disable startup network operations when set to 1/true/yes
@@ -1725,5 +1806,78 @@ mod tests {
         assert_eq!(result.thinking, Some(ThinkingLevel::High));
         assert_eq!(result.file_args, vec!["prompt.md".to_owned()]);
         assert_eq!(result.messages, vec!["Do the task".to_owned()]);
+    }
+
+    // `--agent-dir` (cli/agent-dir-arg.ts @ fb0fe823, V110-02 FR-B R2)
+
+    fn strings(input: &[&str]) -> Vec<String> {
+        input.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn test_take_agent_dir_arg_removes_the_flag_and_keeps_the_rest() {
+        let (rest, agent_dir) =
+            take_agent_dir_arg(&strings(&["--agent-dir", "~/profiles/work", "-p", "hi"]))
+                .expect("ok");
+        assert_eq!(agent_dir.as_deref(), Some("~/profiles/work"));
+        assert_eq!(rest, strings(&["-p", "hi"]));
+        // The last one wins.
+        let (_, agent_dir) =
+            take_agent_dir_arg(&strings(&["--agent-dir", "/a", "--agent-dir", "/b"])).expect("ok");
+        assert_eq!(agent_dir.as_deref(), Some("/b"));
+        // Nothing after `--` is touched.
+        let (rest, agent_dir) =
+            take_agent_dir_arg(&strings(&["--", "--agent-dir", "/x"])).expect("ok");
+        assert_eq!(agent_dir, None);
+        assert_eq!(rest, strings(&["--", "--agent-dir", "/x"]));
+        // A missing value is an error with the upstream message.
+        let error = take_agent_dir_arg(&strings(&["--agent-dir"])).expect_err("error");
+        assert_eq!(error, "--agent-dir requires a directory");
+        // `parse_args` itself no longer sees the flag (it is applied before).
+        let result = args(&["--session", "abc"]);
+        assert!(result.resume_flags.is_empty());
+    }
+
+    /// `resumeFlags` (args.ts:313-317 @ fb0fe823): restriction and resource
+    /// flags with their values, as typed and in order; everything else is
+    /// left out.
+    #[test]
+    fn test_resume_flags_collect_restriction_and_resource_flags_as_typed() {
+        let result = args(&[
+            "-t",
+            "read",
+            "./ext.ts",
+            "-e",
+            "./other.ts",
+            "--no-tools",
+            "--models",
+            "anthropic/*",
+            "--session",
+            "abc",
+            "--use-theme",
+            "dark",
+            "--skill",
+            "review",
+        ]);
+        assert_eq!(
+            result.resume_flags,
+            vec![
+                "-t",
+                "read",
+                "-e",
+                "./other.ts",
+                "--no-tools",
+                "--models",
+                "anthropic/*",
+                "--use-theme",
+                "dark",
+                "--skill",
+                "review",
+            ]
+        );
+        // `./ext.ts` is a positional message (it does not start with `-`).
+        assert_eq!(result.messages, vec!["./ext.ts"]);
+        // No restriction flags → nothing to repeat.
+        assert!(args(&["--session", "abc", "hello"]).resume_flags.is_empty());
     }
 }

@@ -24,6 +24,9 @@
 //! the no-op `ExtensionRunner` no requests are ever emitted.
 
 use std::io::Write;
+
+use crate::cli::diagnostics::DiagnosticLevel;
+use crate::core::agent_session_services::AgentSessionRuntimeDiagnostic;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -703,9 +706,25 @@ impl RpcState {
     }
 }
 
-/// `rebindSession` (rpc-mode.ts:316-363): bind extensions on the given
-/// session, then (re)subscribe its event stream to stdout. Used for the
-/// initial bind at startup and after every session replacement.
+/// `writeDiagnosticsToStderr` (rpc-mode.ts @ fb0fe823): `Error: ` /
+/// `Warning: ` prefixed lines on stderr, nothing for info.
+fn write_diagnostics_to_stderr(diagnostics: &[AgentSessionRuntimeDiagnostic]) {
+    let mut stderr = std::io::stderr();
+    for diagnostic in diagnostics {
+        let prefix = match diagnostic.level {
+            DiagnosticLevel::Error => "Error: ",
+            DiagnosticLevel::Warning => "Warning: ",
+            DiagnosticLevel::Info => "",
+        };
+        let _ = writeln!(stderr, "{prefix}{}", diagnostic.message);
+    }
+}
+
+/// `rebindSession` (rpc-mode.ts:316-363 @ fb0fe823): (re)subscribe the
+/// session's event stream to stdout first, then bind extensions — so
+/// `session_start` handlers' events reach the client. Used for the initial
+/// bind at startup and after every session replacement (the runtime callback
+/// is the only rebind; handlers never call it again, #10470).
 async fn rebind_session(
     state: &Arc<RpcState>,
     session: AgentSession,
@@ -741,36 +760,10 @@ async fn rebind_session(
         }));
         crate::core::extension_actions::bind_session_actions(&host, &session).await;
     }
-    let shutdown_state = Arc::downgrade(state);
-    session
-        .bind_extensions(ExtensionBindings {
-            mode: Some(ExtensionMode::Rpc),
-            shutdown: Some(Arc::new(move || {
-                if let Some(state) = shutdown_state.upgrade() {
-                    state.shutdown_requested.store(true, Ordering::SeqCst);
-                    if state.input_ready.load(Ordering::SeqCst)
-                        && state.active_commands.load(Ordering::SeqCst) == 0
-                        && state
-                            .session
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_idle()
-                    {
-                        let _ = state.shutdown.send(0);
-                    }
-                }
-            })),
-            on_error: Some(Arc::new(move |error| {
-                error_output.write(&serialize_json_line(&json!({
-                    "type": "extension_error",
-                    "extensionPath": error.extension_path,
-                    "event": error.event,
-                    "error": error.error,
-                })));
-            })),
-        })
-        .await;
-
+    // Subscribe BEFORE binding so events emitted by `session_start` handlers
+    // (for example `entry_appended` for entries they append) reach the
+    // client — at startup and on every replacement (rpc-mode.ts:323-336 @
+    // fb0fe823, #10470 / #12230).
     let event_output = state.output.clone();
     let state_weak = Arc::downgrade(state);
     let unsubscribe = session.subscribe(Arc::new(move |event: AgentSessionEvent| {
@@ -808,7 +801,7 @@ async fn rebind_session(
 
     {
         let mut current = state.session.write().unwrap_or_else(|e| e.into_inner());
-        *current = session;
+        *current = session.clone();
     }
     if let Some(previous) = state
         .unsubscribe
@@ -818,6 +811,36 @@ async fn rebind_session(
     {
         previous();
     }
+
+    let shutdown_state = Arc::downgrade(state);
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            shutdown: Some(Arc::new(move || {
+                if let Some(state) = shutdown_state.upgrade() {
+                    state.shutdown_requested.store(true, Ordering::SeqCst);
+                    if state.input_ready.load(Ordering::SeqCst)
+                        && state.active_commands.load(Ordering::SeqCst) == 0
+                        && state
+                            .session
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_idle()
+                    {
+                        let _ = state.shutdown.send(0);
+                    }
+                }
+            })),
+            on_error: Some(Arc::new(move |error| {
+                error_output.write(&serialize_json_line(&json!({
+                    "type": "extension_error",
+                    "extensionPath": error.extension_path,
+                    "event": error.event,
+                    "error": error.error,
+                })));
+            })),
+        })
+        .await;
 }
 
 // ============================================================================
@@ -918,12 +941,17 @@ async fn dispatch(
             Ok(Some(json!({ "steering": steering, "followUp": follow_up })))
         }
         RpcCommand::NewSession { parent_session, .. } => {
+            let mut runtime = runtime.lock().await;
             let cancelled = runtime
-                .lock()
-                .await
                 .new_session(parent_session.as_deref(), None, None)
                 .await
                 .map_err(|error| error_message(&error))?;
+            // `writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics())`
+            // (rpc-mode.ts:321 @ fb0fe823, #11264): stderr, never stdout
+            // (the protocol). Each diagnostic once. Taken here, after the
+            // replacement returned: the rebind callback runs while this
+            // task holds the runtime lock.
+            write_diagnostics_to_stderr(&runtime.take_unreported_diagnostics());
             Ok(Some(json!({ "cancelled": cancelled })))
         }
 
@@ -1135,21 +1163,21 @@ async fn dispatch(
             Ok(Some(json!({ "path": path })))
         }
         RpcCommand::SwitchSession { session_path, .. } => {
+            let mut runtime = runtime.lock().await;
             let cancelled = runtime
-                .lock()
-                .await
                 .switch_session(&session_path, None, None, None)
                 .await
                 .map_err(|error| error_message(&error))?;
+            write_diagnostics_to_stderr(&runtime.take_unreported_diagnostics());
             Ok(Some(json!({ "cancelled": cancelled })))
         }
         RpcCommand::Fork { entry_id, .. } => {
+            let mut runtime = runtime.lock().await;
             let result = runtime
-                .lock()
-                .await
                 .fork(&entry_id, ForkPosition::Before, None)
                 .await
                 .map_err(|error| error_message(&error))?;
+            write_diagnostics_to_stderr(&runtime.take_unreported_diagnostics());
             let mut data = Map::new();
             if let Some(text) = result.selected_text {
                 data.insert("text".to_owned(), Value::String(text));
@@ -1167,13 +1195,13 @@ async fn dispatch(
             let Some(leaf_id) = leaf_id else {
                 return Err("Cannot clone session: no current entry selected".to_owned());
             };
+            let mut runtime = runtime.lock().await;
             let cancelled = runtime
-                .lock()
-                .await
                 .fork(&leaf_id, ForkPosition::At, None)
                 .await
                 .map_err(|error| error_message(&error))?
                 .cancelled;
+            write_diagnostics_to_stderr(&runtime.take_unreported_diagnostics());
             Ok(Some(json!({ "cancelled": cancelled })))
         }
         RpcCommand::GetForkMessages { .. } => {

@@ -25,6 +25,16 @@ fn main() {
     rpi::core::environment::set_ai_agent_marker();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `applyAgentDirArg` + `takeProgramResumeToken()` (main.ts:609-619 @
+    // fb0fe823): both write the process environment, so they run here,
+    // before the runtime's worker threads exist (V110-02 FR-B).
+    let launch = match rpi::app::prepare_launch(args) {
+        Ok(launch) => launch,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            rpi::process_exit::exit_fatal(1);
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -36,7 +46,7 @@ fn main() {
             rpi::process_exit::exit_fatal(1);
         }
     };
-    let exit_code = runtime.block_on(rpi::app::run_app(args));
+    let exit_code = runtime.block_on(rpi::app::run_app_with_launch(launch));
     // V19-09 hook #2: the unified exit outlet marks the normal exit
     // (Windows); elsewhere it is the plain process exit.
     #[cfg(windows)]

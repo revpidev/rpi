@@ -120,6 +120,17 @@ pub fn get_agent_dir() -> PathBuf {
     }
 }
 
+/// `usesDefaultAgentDir` (config.ts:646-648 @ fb0fe823): whether the agent
+/// directory is the home default (`~/.rpi/agent`) — rpi's `--agent-dir` flag
+/// or `RPI_CODING_AGENT_DIR` point somewhere else when `false`.
+pub fn uses_default_agent_dir() -> bool {
+    let agent_dir = get_agent_dir();
+    match home_dir() {
+        Some(home) => agent_dir == home.join(CONFIG_DIR_NAME).join("agent"),
+        None => agent_dir == PathBuf::from(CONFIG_DIR_NAME).join("agent"),
+    }
+}
+
 /// `getSessionsDir` (config.ts:559-561).
 pub fn get_sessions_dir() -> PathBuf {
     get_agent_dir().join("sessions")

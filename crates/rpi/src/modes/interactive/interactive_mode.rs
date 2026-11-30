@@ -125,6 +125,7 @@ use crate::modes::interactive::components::{
 use crate::modes::interactive::custom_editor::{CustomEditor, CustomEditorRegion, EscapeHandler};
 use crate::modes::interactive::footer::{FooterComponent, FooterDataProvider};
 use crate::modes::interactive::header::{ExpandableText, build_builtin_header};
+use crate::modes::interactive::program_resume::ProgramResumeReporter;
 use crate::modes::interactive::program_status::{BlockedStatus, ProgramStatusReporter};
 use crate::modes::interactive::theme::markdown_theme_with_settings;
 use crate::tools::truncate::TruncationResult;
@@ -234,6 +235,15 @@ pub struct InteractiveModeOptions {
     /// paths, non-blocking).
     pub startup_diagnostics:
         Vec<crate::core::agent_session_services::AgentSessionRuntimeDiagnostic>,
+    /// `programResumeToken` (interactive-mode.ts:495 @ fb0fe823): the OSC
+    /// 7577 token the terminal supplied (`OSC7577_TOKEN`, taken out of the
+    /// environment at startup); interactive mode reports the resume command
+    /// only when present.
+    pub program_resume_token: Option<String>,
+    /// `programResumeFlags` (interactive-mode.ts:496-497 @ fb0fe823): the
+    /// restriction and resource flags rpi was started with, as typed
+    /// (`Args.resume_flags`), repeated in the OSC 7577 resume command.
+    pub program_resume_flags: Vec<String>,
 }
 
 /// Install the keybinding managers into both globals
@@ -296,11 +306,14 @@ fn quote_if_needed(value: &str) -> String {
     }
 }
 
-/// `formatResumeCommand` (interactive-mode.ts:231-244).
-fn format_resume_command(session: &AgentSession) -> Option<String> {
-    if !std::io::stdout().is_terminal() {
-        return None;
-    }
+/// `getResumeArgs` (interactive-mode.ts:352-370 @ fb0fe823): arguments that
+/// open the session in a new process, or `None` while the session has no
+/// file to open. `--agent-dir` is included when the config directory is not
+/// the default (`usesDefaultAgentDir`, config.ts:646-648): a terminal resumes
+/// the command without the environment rpi was started in, so the
+/// `RPI_CODING_AGENT_DIR` profile must travel in the command (Pi v1.7.0,
+/// [VARIANT]: rpi command name and config directory per ADR-0001/0010).
+fn get_resume_args(session: &AgentSession) -> Option<Vec<String>> {
     let session_manager_arc = session.session_manager();
     let manager = lock(&session_manager_arc);
     if !manager.is_persisted() {
@@ -311,6 +324,12 @@ fn format_resume_command(session: &AgentSession) -> Option<String> {
         return None;
     }
     let mut args = vec![APP_NAME.to_string()];
+    if !crate::config::uses_default_agent_dir() {
+        args.push("--agent-dir".to_string());
+        args.push(quote_if_needed(
+            &crate::config::get_agent_dir().display().to_string(),
+        ));
+    }
     if !manager.uses_default_session_dir() {
         args.push("--session-dir".to_string());
         args.push(quote_if_needed(
@@ -319,7 +338,60 @@ fn format_resume_command(session: &AgentSession) -> Option<String> {
     }
     args.push("--session".to_string());
     args.push(manager.get_session_id().to_string());
-    Some(args.join(" "))
+    Some(args)
+}
+
+/// `formatResumeCommand` (interactive-mode.ts:373-376 @ fb0fe823): the
+/// resume command as shell text for the user to copy.
+fn format_resume_command(session: &AgentSession) -> Option<String> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    get_resume_args(session).map(|args| args.join(" "))
+}
+
+/// `getProgramResumeCommand` (interactive-mode.ts:384-393 @ fb0fe823): the
+/// command a terminal runs to bring this session back (OSC 7577) — the
+/// command printed on exit plus the restriction and resource flags rpi was
+/// started with, run in the session's directory. `None`, so the terminal
+/// clears it, when there is no session file, or when flags were typed in
+/// another directory than the session's: a relative path in them would point
+/// elsewhere, and a session without its restrictions must not come back.
+fn get_program_resume_command(
+    session: &AgentSession,
+    resume_flags: &[String],
+) -> Option<rpi_tui::program_resume::ProgramResumeCommand> {
+    let argv = get_resume_args(session)?;
+    let cwd = session
+        .session_manager()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_cwd()
+        .display()
+        .to_string();
+    // rpi never changes its working directory, so it is still the one the
+    // flags were typed in (`pathsEqual`).
+    let process_cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    if !resume_flags.is_empty() && !paths_equal(&cwd, &process_cwd) {
+        return None;
+    }
+    let mut argv = argv;
+    argv.extend(resume_flags.iter().cloned());
+    Some(rpi_tui::program_resume::ProgramResumeCommand {
+        argv,
+        cwd: Some(cwd),
+    })
+}
+
+/// `pathsEqual` for the two directories compared above (same path after
+/// normalization; both are absolute here).
+fn paths_equal(a: &str, b: &str) -> bool {
+    fn normalize(p: &str) -> Vec<std::path::Component<'_>> {
+        std::path::Path::new(p).components().collect()
+    }
+    normalize(a) == normalize(b)
 }
 
 /// SIGINT last-resort restore: in raw mode Ctrl+C is an editor key and never
@@ -374,10 +446,38 @@ fn register_signal_handlers(shutdown_tx: watch::Sender<bool>) {
                             stream.recv().await;
                         });
                     }
+                    // A signal-ended rpi keeps the OSC 7577 resume command
+                    // (program-resume-reporter.ts:19-20 @ fb0fe823).
+                    crate::core::console_signals::mark_signal_shutdown();
                     let _ = shutdown_tx.send(true);
                 });
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        // Ctrl+Break shuts down normally with the terminal restored
+        // (#12553); closing the console window/tab runs the shutdown
+        // cleanup and kills the tracked shell trees (#11889, #12133).
+        let break_tx = shutdown_tx.clone();
+        if let Ok(mut stream) = tokio::signal::windows::ctrl_break() {
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                if let Ok(runtime) = runtime {
+                    runtime.block_on(async move {
+                        stream.recv().await;
+                    });
+                }
+                crate::core::console_signals::mark_signal_shutdown();
+                let _ = break_tx.send(true);
+            });
+        }
+        let close_tx = shutdown_tx.clone();
+        crate::core::console_signals::install_console_close_handler(Arc::new(move || {
+            let _ = close_tx.send(true);
+        }));
     }
 }
 
@@ -1280,6 +1380,17 @@ impl std::fmt::Debug for ExtensionSessionCommand {
     }
 }
 
+/// Which `ProgramResumeReporter` call a report request maps to
+/// (program-resume-reporter.ts: `report` / `reportIfNone` / `reportAgain` /
+/// `clear`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramResumeReport {
+    Report,
+    IfNone,
+    Again,
+    Clear,
+}
+
 /// `CompactionCostNotice.kind` (interactive-mode.ts:207-210 @ 836aee6d3):
 /// which persisted summary usage a cost notice derives from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1834,6 +1945,11 @@ pub(crate) struct InteractiveUi {
     /// blocked, done, and error states to terminals that support OSC 7501.
     /// Single status authority for the interactive layer (02 §1.3 裁决 3).
     pub(crate) program_status: Mutex<ProgramStatusReporter>,
+    /// OSC 7577 program-resume reporter (program-resume-reporter.ts @
+    /// fb0fe823); `None` unless the terminal supplied a token. The flags
+    /// are kept beside it because the command is derived per report.
+    pub(crate) program_resume: Mutex<Option<ProgramResumeReporter>>,
+    pub(crate) program_resume_flags: Vec<String>,
     /// `hiddenThinkingLabel` (interactive-mode.ts:351-352). Mutex: the T15
     /// extension UI bridge updates it (`setHiddenThinkingLabel`).
     hidden_thinking_label: Mutex<String>,
@@ -2788,6 +2904,9 @@ impl InteractiveUi {
                 lock(&self.status).invalidate();
             }
             UiCommand::MessageStart(message) => {
+                // Report the resume command once the session gets a file to
+                // resume (interactive-mode.ts:3630 @ fb0fe823).
+                self.report_program_resume(ProgramResumeReport::IfNone);
                 // message_start (interactive-mode.ts:2905-2926).
                 match &message {
                     AgentMessage::Custom(_) => {
@@ -3058,6 +3177,7 @@ impl InteractiveUi {
                 // idle for aborted runs (program-status-reporter.ts:66-69).
                 lock(&self.program_status).handle_agent_settled(aborted);
                 self.report_program_status();
+                self.report_program_resume(ProgramResumeReport::IfNone);
                 if self.shutdown_requested.load(Ordering::Relaxed) {
                     let _ = self.shutdown_tx.send(true);
                 }
@@ -5847,6 +5967,29 @@ impl InteractiveUi {
         self.report_program_status();
     }
 
+    /// Send the OSC 7577 resume report (`this.programResume?.…()`,
+    /// interactive-mode.ts:1142/2303/3630/4588/4735 @ fb0fe823). The command
+    /// is derived from the live session on every call; a `None` result from
+    /// the reporter means nothing changed and nothing is written.
+    pub(crate) fn report_program_resume(&self, how: ProgramResumeReport) {
+        let command = get_program_resume_command(&self.session(), &self.program_resume_flags);
+        let sequence = {
+            let mut guard = lock(&self.program_resume);
+            let Some(reporter) = guard.as_mut() else {
+                return;
+            };
+            match how {
+                ProgramResumeReport::Report => reporter.report(command.as_ref()),
+                ProgramResumeReport::IfNone => reporter.report_if_none(command.as_ref()),
+                ProgramResumeReport::Again => reporter.report_again(command.as_ref()),
+                ProgramResumeReport::Clear => reporter.clear(),
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.ui.with_terminal(|terminal| terminal.write(&sequence));
+        }
+    }
+
     pub(crate) fn register_extension_overlay(
         &self,
         handle: OverlayHandle,
@@ -6779,6 +6922,13 @@ impl InteractiveMode {
                 session.settings_manager(|settings| settings.get_output_pad()) as usize,
             ),
             program_status: Mutex::new(ProgramStatusReporter::new()),
+            program_resume: Mutex::new(
+                options
+                    .program_resume_token
+                    .clone()
+                    .map(ProgramResumeReporter::new),
+            ),
+            program_resume_flags: options.program_resume_flags.clone(),
             hidden_thinking_label: Mutex::new("Thinking...".to_string()),
             working_visible: AtomicBool::new(true),
             working_message: Mutex::new(None),
@@ -7170,6 +7320,10 @@ impl InteractiveMode {
         // `this.programStatus.report()` (interactive-mode.ts:1000): the
         // resting `idle` status reaches the terminal from startup on.
         self.ui_state.report_program_status();
+        // `this.programResume?.report()` (interactive-mode.ts:1142 @
+        // fb0fe823): a resumed/forked session has a file from the start.
+        self.ui_state
+            .report_program_resume(ProgramResumeReport::Report);
         // `this.ensurePngTranscoder()` (interactive-mode.ts:1001 @
         // a276dabe5, #10292).
         self.ui_state.ensure_png_transcoder();
@@ -7361,6 +7515,10 @@ impl InteractiveMode {
                 loop {
                     sigcont.recv().await;
                     resume_ui.start();
+                    // A program that ran while rpi was suspended may have
+                    // replaced its command (interactive-mode.ts:4735 @
+                    // fb0fe823).
+                    resume_state.report_program_resume(ProgramResumeReport::Again);
                     resume_state.render_handle.request_render();
                 }
             });
@@ -8295,6 +8453,15 @@ impl InteractiveMode {
             unsubscribe();
         }
 
+        // The user ended rpi, so the terminal must not bring it back
+        // (interactive-mode.ts:4588 @ fb0fe823). Signal shutdowns (SIGTERM,
+        // SIGHUP, console close, Ctrl+Break) keep the command: that is when
+        // the terminal needs it (program-resume-reporter.ts:19-20).
+        if !crate::core::console_signals::signal_shutdown_requested() {
+            self.ui_state
+                .report_program_resume(ProgramResumeReport::Clear);
+        }
+
         // Drain in-flight replies before stop clears the event channel
         // (interactive-mode.ts:3572-3583 `terminal.drainInput(1000)`): a late
         // DA1 / Kitty release left in the pty must not be re-read by the
@@ -8313,8 +8480,10 @@ impl InteractiveMode {
         self.runtime.dispose().await;
 
         if let Some(resume_command) = format_resume_command(&self.session) {
+            // Own line so the command can be selected with a triple-click
+            // (#12237, interactive-mode.ts:4593-4597 @ fb0fe823).
             println!(
-                "{} {resume_command}",
+                "{}\n{resume_command}",
                 lock(&self.ui_state.theme).fg("dim", "To resume this session:")
             );
         }
@@ -16649,5 +16818,258 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("Ctrl+P to cycle"), "{rendered}");
+    }
+
+    // ---------------------------------------------------------------------
+    // V110-02 FR-B: Program Resume (OSC 7577) and `--agent-dir`
+    // ---------------------------------------------------------------------
+
+    /// `getResumeArgs` / `getProgramResumeCommand` (interactive-mode.ts
+    /// :352-393 @ fb0fe823): a persisted session yields `rpi --session <id>`
+    /// (plus `--session-dir`/`--agent-dir` when not default), the OSC 7577
+    /// command adds the typed restriction flags and runs in the session's
+    /// directory, and flags typed in another directory than the session's
+    /// yield no command (so the terminal clears it).
+    #[tokio::test]
+    async fn program_resume_command_derives_from_the_persisted_session() {
+        let (_mode, _terminal, session, _tmp) = mode_harness_file_backed().await;
+        // No session file until the first entry is written.
+        assert_eq!(get_resume_args(&session), None);
+        assert_eq!(
+            get_program_resume_command(&session, &[]),
+            None,
+            "nothing to resume: the terminal clears the slot"
+        );
+        {
+            let manager = session.session_manager();
+            let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager
+                .append_message(user_message("hello"))
+                .expect("append user");
+        }
+        let args = get_resume_args(&session).expect("persisted session resumes");
+        assert_eq!(args[0], APP_NAME);
+        assert_eq!(
+            args.last().unwrap(),
+            session
+                .session_manager()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_session_id()
+        );
+        assert!(args.contains(&"--session".to_string()));
+        // The harness uses a non-default session directory and the default
+        // agent directory (the test environment removes the override).
+        assert!(args.contains(&"--session-dir".to_string()));
+        assert!(
+            !args.contains(&"--agent-dir".to_string()),
+            "default agent dir: {args:?}"
+        );
+
+        let command = get_program_resume_command(&session, &[]).expect("command without flags");
+        assert_eq!(command.argv, args);
+        assert_eq!(
+            command.cwd.as_deref().map(std::path::Path::new),
+            Some(
+                session
+                    .session_manager()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_cwd()
+            )
+        );
+
+        // The harness session lives in a temporary directory, not the
+        // process's working directory: restriction flags typed here would
+        // point elsewhere when the terminal resumes in the session's
+        // directory, so no command is reported (the terminal clears it).
+        let flags = vec![
+            "-t".to_owned(),
+            "read".to_owned(),
+            "--no-extensions".to_owned(),
+        ];
+        assert_eq!(
+            get_program_resume_command(&session, &flags),
+            None,
+            "flags typed in another directory than the session's"
+        );
+        // Without flags the directory does not matter.
+        assert!(get_program_resume_command(&session, &[]).is_some());
+    }
+
+    /// [`mode_harness_file_backed`] with explicit options (the token the
+    /// terminal supplied).
+    async fn mode_harness_file_backed_with(
+        options: InteractiveModeOptions,
+    ) -> (InteractiveMode, Arc<TestTerminal>, AgentSession, TempDir) {
+        let tmp = TempDir::new();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions dir");
+        let cwd = tmp.path().join("cwd");
+        std::fs::create_dir_all(&cwd).expect("cwd dir");
+        let manager = crate::core::session_manager::SessionManager::create(
+            &cwd,
+            Some(&sessions),
+            crate::core::session_manager::NewSessionOptions::default(),
+        )
+        .expect("file-backed session manager");
+        let harness = build_test_session_with_manager(Some(manager)).await;
+        let terminal = Arc::new(TestTerminal::new());
+        let mode = InteractiveMode::with_terminal(
+            harness.runtime,
+            options,
+            Box::new(TestTerminal::clone(&terminal)),
+        );
+        install_noop_product_transports(&mode);
+        (mode, terminal, harness.session, tmp)
+    }
+
+    /// The OSC 7577 report reaches the terminal only when the terminal
+    /// supplied a token; a session switch reports again, the user's quit
+    /// clears, and `--agent-dir` travels in the command when the agent dir
+    /// is not the default.
+    #[tokio::test]
+    async fn program_resume_reports_through_the_terminal_only_with_a_token() {
+        let (mode, terminal, session, _tmp) = mode_harness_file_backed().await;
+        {
+            let manager = session.session_manager();
+            let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager
+                .append_message(user_message("hello"))
+                .expect("append user");
+        }
+        let ui = &mode.ui_state;
+        // No token: nothing is ever written.
+        ui.report_program_resume(ProgramResumeReport::Report);
+        ui.report_program_resume(ProgramResumeReport::Clear);
+        assert!(
+            !terminal.writes().contains("\x1b]7577;"),
+            "{}",
+            terminal.writes()
+        );
+
+        // With a token: the first report carries the command, a repeated one
+        // is silent, and the clear takes it back.
+        let options = InteractiveModeOptions {
+            program_resume_token: Some("terminal-token".to_owned()),
+            ..Default::default()
+        };
+        let (mode_with_token, terminal, session, _tmp) =
+            mode_harness_file_backed_with(options).await;
+        {
+            let manager = session.session_manager();
+            let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager
+                .append_message(user_message("hello"))
+                .expect("append user");
+        }
+        let ui = &mode_with_token.ui_state;
+        ui.report_program_resume(ProgramResumeReport::IfNone);
+        let writes = terminal.writes();
+        let reports: Vec<&str> = writes
+            .split('\x1b')
+            .filter(|s| s.starts_with("]7577;"))
+            .collect();
+        assert_eq!(reports.len(), 1, "one report: {writes:?}");
+        assert!(reports[0].contains(&format!("pid={}:time=", std::process::id())));
+        // `argv=` carries base64-encoded arguments (`LS1zZXNzaW9uLWRpcg==`
+        // is `--session-dir`; the harness session dir is not the default).
+        assert!(reports[0].contains(":argv=cnBp,"));
+        assert!(reports[0].contains("LS1zZXNzaW9uLWRpcg=="));
+        // `LS1hZ2VudC1kaXI=` is `--agent-dir`: absent with the default dir.
+        assert!(!reports[0].contains("LS1hZ2VudC1kaXI="), "{}", reports[0]);
+        // Unchanged: silent.
+        ui.report_program_resume(ProgramResumeReport::Report);
+        assert_eq!(
+            terminal
+                .writes()
+                .split('\x1b')
+                .filter(|s| s.starts_with("]7577;"))
+                .count(),
+            1
+        );
+        // Report-again after a suspend repeats the command.
+        ui.report_program_resume(ProgramResumeReport::Again);
+        assert_eq!(
+            terminal
+                .writes()
+                .split('\x1b')
+                .filter(|s| s.starts_with("]7577;"))
+                .count(),
+            2
+        );
+        ui.report_program_resume(ProgramResumeReport::Clear);
+        let writes = terminal.writes();
+        let reports: Vec<&str> = writes
+            .split('\x1b')
+            .filter(|s| s.starts_with("]7577;"))
+            .collect();
+        assert_eq!(reports.len(), 3);
+        assert!(reports[2].contains(":clear=1:mac="));
+        // A second clear is silent.
+        ui.report_program_resume(ProgramResumeReport::Clear);
+        assert_eq!(
+            terminal
+                .writes()
+                .split('\x1b')
+                .filter(|s| s.starts_with("]7577;"))
+                .count(),
+            3
+        );
+    }
+
+    /// `--agent-dir` (agent-dir-arg.ts @ fb0fe823): the flag is taken out of
+    /// the arguments, applied as an absolute `RPI_CODING_AGENT_DIR` that wins
+    /// over a pre-set variable, and `uses_default_agent_dir()` flips; the
+    /// resume command then carries `--agent-dir <dir>`.
+    #[test]
+    fn agent_dir_flag_overrides_the_environment_and_joins_the_resume_command() {
+        let _env_guard = lock(&crate::modes::interactive::test_support::TEST_ENV_LOCK);
+        let previous = std::env::var_os(crate::config::ENV_AGENT_DIR);
+        let cwd = std::env::current_dir().expect("cwd");
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: test body runs on one thread; the guard lock keeps
+                // other environment-reading tests out.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var(crate::config::ENV_AGENT_DIR, value),
+                        None => std::env::remove_var(crate::config::ENV_AGENT_DIR),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(previous);
+        // A relative directory is resolved against the process cwd; the
+        // flag wins over the variable.
+        let launch = crate::app::prepare_launch(vec![
+            "--agent-dir".to_owned(),
+            "profiles/work".to_owned(),
+            "--session".to_owned(),
+            "abc".to_owned(),
+        ])
+        .expect("launch");
+        assert_eq!(
+            launch.args,
+            vec!["--session".to_owned(), "abc".to_owned()],
+            "the flag is consumed before parse_args"
+        );
+        let applied = std::env::var_os(crate::config::ENV_AGENT_DIR).expect("applied");
+        assert_eq!(
+            std::path::PathBuf::from(&applied),
+            cwd.join("profiles").join("work"),
+            "absolute, tilde-expanded"
+        );
+        assert!(!crate::config::uses_default_agent_dir());
+        assert_eq!(
+            crate::config::get_agent_dir(),
+            cwd.join("profiles").join("work")
+        );
+        // Error shape: a missing value.
+        assert_eq!(
+            crate::app::prepare_launch(vec!["--agent-dir".to_owned()]).expect_err("error"),
+            "--agent-dir requires a directory"
+        );
     }
 }

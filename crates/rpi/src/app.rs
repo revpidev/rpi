@@ -594,7 +594,58 @@ async fn prepare_initial_message(
 }
 
 /// `main` (main.ts:473-864). Returns the process exit code.
+/// What the binary entry points resolve before the runtime exists
+/// (main.ts:609-619 @ fb0fe823): the arguments without `--agent-dir`, and
+/// the OSC 7577 token the terminal supplied (already removed from the
+/// environment so no child inherits it).
+#[derive(Debug, Default)]
+pub struct Launch {
+    pub args: Vec<String>,
+    pub program_resume_token: Option<String>,
+}
+
+/// `applyAgentDirArg` + `takeProgramResumeToken()` (main.ts:609-619 @
+/// fb0fe823), run on the single-threaded entry path: apply
+/// `--agent-dir <dir>` to `RPI_CODING_AGENT_DIR` (flag wins over the
+/// environment), strip it from the arguments, and take the program-resume
+/// token out of the environment. `Err(message)` is the `--agent-dir`
+/// argument error (exit 1 after `Error: <message>` on stderr).
+pub fn prepare_launch(args: Vec<String>) -> Result<Launch, String> {
+    let (args, agent_dir) = crate::cli::args::take_agent_dir_arg(&args)?;
+    if let Some(agent_dir) = agent_dir.as_deref() {
+        crate::core::environment::set_agent_dir_override(agent_dir);
+    }
+    Ok(Launch {
+        args,
+        program_resume_token: crate::core::environment::take_program_resume_token(),
+    })
+}
+
+/// [`run_app`] over an already prepared [`Launch`] (the binary entry points
+/// call [`prepare_launch`] before creating the runtime, since both
+/// environment writes are single-threaded-startup-only).
+pub async fn run_app_with_launch(launch: Launch) -> i32 {
+    run_app_inner(launch).await
+}
+
+/// The library entry: [`prepare_launch`] followed by [`run_app_with_launch`].
+/// Embedders that need the token applied before the runtime should call the
+/// two steps themselves.
 pub async fn run_app(args: Vec<String>) -> i32 {
+    match prepare_launch(args) {
+        Ok(launch) => run_app_inner(launch).await,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            1
+        }
+    }
+}
+
+async fn run_app_inner(launch: Launch) -> i32 {
+    let Launch {
+        args,
+        program_resume_token,
+    } = launch;
     // main.ts:1004: "pi reads user-authored themes, so it opts into full
     // validation before any theme loads" (eb3e9feed split — the library's
     // default is the lenient cast, which the parity goldens pin; the
@@ -1532,23 +1583,25 @@ pub async fn run_app(args: Vec<String>) -> i32 {
     // non-interactive runs or when runtime errors demand exit-level
     // visibility (the error path itself is unchanged here — errors were
     // already reported above and fail the run).
+    // `runtime.takeUnreportedDiagnostics()` (main.ts:969 @ fb0fe823): the
+    // runtime's diagnostics are taken (and marked reported) so a later
+    // session replacement never repeats an unchanged warning.
+    let runtime_diagnostics = runtime.take_unreported_diagnostics();
     let startup_diagnostics = deduplicate_diagnostics(
         startup_settings_diagnostics
             .iter()
-            .chain(runtime.diagnostics().iter())
+            .chain(runtime_diagnostics.iter())
             .cloned()
             .collect(),
     );
     if app_mode != AppMode::Interactive {
         report_diagnostics(&startup_diagnostics, &mut err);
     }
-    if runtime
-        .diagnostics()
+    if runtime_diagnostics
         .iter()
         .any(|d| d.level == DiagnosticLevel::Error)
     {
-        if runtime
-            .diagnostics()
+        if runtime_diagnostics
             .iter()
             .any(|d| d.message.contains("Failed to load extension"))
         {
@@ -1563,8 +1616,15 @@ pub async fn run_app(args: Vec<String>) -> i32 {
     }
 
     // Captured before the runtime is moved into the interactive mode
-    // (T12-S4b; main.ts:883-885 modelFallbackMessage warning).
-    let runtime_model_fallback_message = runtime.model_fallback_message().map(str::to_string);
+    // (main.ts:1051 @ fb0fe823): the interactive mode only receives the
+    // "no model" message; a fallback while a model is selected rides the
+    // diagnostics (folded into the runtime's list).
+    let runtime_model_fallback_message = runtime
+        .session()
+        .model()
+        .is_none()
+        .then(|| runtime.model_fallback_message().map(str::to_string))
+        .flatten();
 
     match app_mode {
         AppMode::Rpc => {
@@ -1593,6 +1653,8 @@ pub async fn run_app(args: Vec<String>) -> i32 {
                     tui_mode,
                     initial_theme_setting: parsed_owned.use_theme,
                     startup_diagnostics,
+                    program_resume_token,
+                    program_resume_flags: parsed_owned.resume_flags,
                 },
             )
             .await
