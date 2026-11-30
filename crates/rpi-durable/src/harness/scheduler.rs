@@ -276,6 +276,17 @@ pub trait SchedulerService: Send + Sync {
     fn install_submissions(&self, submissions: Arc<Submissions>) {
         let _ = submissions;
     }
+
+    /// Provider session IDs the task runtimes of this Harness used (upstream
+    /// `providerSessionIds`): the Harness releases their process-local
+    /// provider resources when it closes, after its invocations ended. A
+    /// close clears them.
+    fn provider_session_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Forget the provider session IDs after their resources were released.
+    fn clear_provider_session_ids(&self) {}
 }
 
 /// Everything the real scheduler needs from its owning Harness
@@ -610,6 +621,9 @@ struct SchedulerInner {
     /// Live tasks with cancellation intent, the sources of abort cascades
     /// (spec §5.4) (upstream `#intent`).
     intent: Mutex<BTreeSet<TaskId>>,
+    /// Provider session IDs used by each task runtime's Harness (upstream
+    /// `providerSessionIds`), released by the Harness at close.
+    provider_session_ids: Mutex<BTreeSet<String>>,
     full_idle_checks: AtomicU64,
     candidate_visits: AtomicU64,
     invocations: Mutex<BTreeMap<TaskId, Arc<Invocation>>>,
@@ -685,6 +699,7 @@ impl SchedulerInner {
             roots: Mutex::new(BTreeSet::new()),
             drop_queue: Mutex::new(BTreeSet::new()),
             intent: Mutex::new(BTreeSet::new()),
+            provider_session_ids: Mutex::new(BTreeSet::new()),
             full_idle_checks: AtomicU64::new(0),
             candidate_visits: AtomicU64::new(0),
             invocations: Mutex::new(BTreeMap::new()),
@@ -5239,12 +5254,18 @@ impl TaskRuntime for InvocationRuntime {
 
     async fn provider_session_id(&self, context: &Context) -> SessionResult<String> {
         self.ensure_open()?;
-        crate::harness::provider::ensure_provider_session_id(
+        let session_id = crate::harness::provider::ensure_provider_session_id(
             &self.inner.session,
             self.invocation.conversation_id,
             context,
         )
-        .await
+        .await?;
+        // Recorded for the Harness's close: the provider resources this
+        // process holds for the session are released then.
+        if let Ok(mut ids) = self.inner.provider_session_ids.lock() {
+            ids.insert(session_id.clone());
+        }
+        Ok(session_id)
     }
 
     async fn get_task(&self, id: TaskId, context: &Context) -> SessionResult<Option<TaskRecord>> {
@@ -5816,6 +5837,20 @@ impl SchedulerService for TaskScheduler {
 
     fn install_submissions(&self, submissions: Arc<Submissions>) {
         let _ = self.inner.submissions.set(submissions);
+    }
+
+    fn provider_session_ids(&self) -> Vec<String> {
+        self.inner
+            .provider_session_ids
+            .lock()
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_provider_session_ids(&self) {
+        if let Ok(mut ids) = self.inner.provider_session_ids.lock() {
+            ids.clear();
+        }
     }
 }
 

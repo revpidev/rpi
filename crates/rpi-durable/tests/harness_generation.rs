@@ -2671,3 +2671,57 @@ async fn fit_images_extension_fits_tool_result_images_to_the_model_limits() {
     );
     opened.harness.close(&context()).await.expect("close");
 }
+
+/// Upstream `64c96d00d` "clean up provider resources when a harness closes"
+/// (#11961): `Harness.close()` releases the process-local provider resources
+/// of the provider session IDs its task runtimes used, after its invocations
+/// ended, and only those of the closing Harness.
+#[tokio::test]
+async fn closing_a_harness_releases_the_provider_resources_its_tasks_used() {
+    static RELEASED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn record(session: Option<&str>) {
+        RELEASED
+            .lock()
+            .unwrap()
+            .push(session.unwrap_or_default().to_string());
+    }
+    rpi_ai::session_resources::register_session_resource_cleanup(record);
+    RELEASED.lock().unwrap().clear();
+
+    let (models, _, _) = generation_support::test_models_with_recovery_log(vec![
+        Script::Message(text_message("first", StopReason::Stop)),
+        Script::Message(text_message("second", StopReason::Stop)),
+    ]);
+    let opened = open(Vec::new(), None, models).await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "go").await;
+    submission.wait(&context()).await.expect("wait");
+    let provider: rpi_durable::harness::ProviderState = {
+        let value = opened
+            .harness
+            .session()
+            .snapshot(
+                &rpi_durable::harness::PROVIDER_DOC,
+                DocOwner::Conversation(conversation.id()),
+                &context(),
+            )
+            .await
+            .expect("provider doc")
+            .expect("present");
+        serde_json::from_value(serde_json::Value::Object(value)).expect("state")
+    };
+    assert!(
+        RELEASED.lock().unwrap().is_empty(),
+        "nothing is released before close"
+    );
+    opened.harness.close(&context()).await.expect("close");
+    assert_eq!(
+        RELEASED.lock().unwrap().as_slice(),
+        std::slice::from_ref(&provider.session_id),
+        "the Harness's provider session is released at close"
+    );
+    // Releasing again at a second close would be a no-op: the ids are cleared.
+    RELEASED.lock().unwrap().clear();
+    let _ = opened.harness.close(&context()).await;
+    assert!(RELEASED.lock().unwrap().is_empty());
+}

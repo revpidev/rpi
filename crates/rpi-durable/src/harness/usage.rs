@@ -99,6 +99,7 @@ pub fn add_usage(total: &mut Usage, usage: &Usage) {
     total.total_tokens += usage.total_tokens;
     total.cache_write1h = add_optional(total.cache_write1h, usage.cache_write1h);
     total.reasoning = add_optional(total.reasoning, usage.reasoning);
+    total.image_output = add_optional(total.image_output, usage.image_output);
     total.cost.input += usage.cost.input;
     total.cost.output += usage.cost.output;
     total.cost.cache_read += usage.cost.cache_read;

@@ -468,12 +468,35 @@ impl HarnessImpl {
         self.session.commit_with(change, context, None).await
     }
 
-    /// Close the harness: seal admission, join task invocations, close storage.
+    /// Close the harness: seal admission, join task invocations, release the
+    /// provider resources they used, close storage.
     pub async fn close(&self, context: &Context) -> SessionResult<()> {
         self.closed.store(true, Ordering::SeqCst);
         // Stop invocations and write them back as pending before the Session
         // closes, so a close is not a crash.
         self.tasks.join().await?;
+        // Join task invocations before releasing provider resources, so none
+        // close while in use or outlive the Harness (upstream `beforeClose`;
+        // durable `64c96d00d`): a legacy provider WebSocket kept the process
+        // alive after close resolved. Scoped to this Harness, as another live
+        // Harness may own resources registered in the same process.
+        let session_ids = self.tasks.provider_session_ids();
+        if !session_ids.is_empty() {
+            for session_id in &session_ids {
+                if let Err(error) =
+                    rpi_ai::session_resources::cleanup_session_resources(Some(session_id))
+                {
+                    (self.report)(crate::harness::types::Report::new(
+                        crate::harness::types::ReportInfo::new(
+                            crate::harness::types::ReportKind::HostError,
+                        )
+                        .with_callback("models"),
+                        error.to_string(),
+                    ));
+                }
+            }
+            self.tasks.clear_provider_session_ids();
+        }
         self.session.close(context).await
     }
 
