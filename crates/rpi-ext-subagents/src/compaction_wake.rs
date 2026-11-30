@@ -201,7 +201,11 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The run registry is process-global: these tests call `start_run`, so
+    // they serialize on the crate-wide registry mutex (V110-04 round-3
+    // review O-A) instead of a module-private lock, which let terminal
+    // rows leak into `fleet::tests::capture_partitions_active_and_lingering`.
+    use crate::runner::background::tests::REGISTRY_TEST_MUTEX as TEST_LOCK;
 
     thread_local! {
         static STATE: RefCell<(bool, Vec<Value>)> = const { RefCell::new((true, Vec::new())) };
