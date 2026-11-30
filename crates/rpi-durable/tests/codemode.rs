@@ -598,7 +598,7 @@ struct FailingTool;
 
 #[async_trait]
 impl ToolExecute for FailingTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -721,7 +721,7 @@ struct ImageTool;
 
 #[async_trait]
 impl ToolExecute for ImageTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -931,7 +931,7 @@ struct GeneratedImageTool;
 
 #[async_trait]
 impl ToolExecute for GeneratedImageTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -1318,6 +1318,7 @@ impl ToolExecutionApi for PanicApi {
         _ownership: rpi_durable::session::TaskOwnership,
         _background: bool,
         _abandon_on_restart: Option<bool>,
+        _key: Option<String>,
         _context: &Context,
     ) -> Result<TaskId, rpi_durable::session::SessionError> {
         Self::never()

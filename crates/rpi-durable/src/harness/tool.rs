@@ -1,14 +1,20 @@
 //! Built-in tool task (port of `packages/durable/src/harness/tool.ts`
-//! @ `b4afdddf`).
+//! @ `b4afdddf`, with the v1.6.0 parks of durable `473515f9c` @ fb0fe823).
 //!
 //! A tool task resolves the called tool among its phase agent's tools, validates
 //! the arguments, records the intent, executes the tool, and appends the result
-//! entry, all in one `call` handler. The `execute` phase is reached only by
-//! recovery and applies the replay rule.
+//! entry, all in one `call` handler so nothing separates resolution from
+//! settlement. A call that parks runs again in `parked`, which resolves the
+//! tool, records intent, and executes in one handler too. The `execute` phase
+//! is reached only by recovery and applies the replay rule.
 //!
 //! A model-issued call and a nested call (`executeTool()`) share the task: the
 //! input is a tagged union, the nested call's result lives in its caller's
 //! `NestedCallDoc`, and both publish progress in `pi.live`.
+//!
+//! Rust shape notes: upstream's `execute(): Promise<ToolExecutionResult | ToolPark>`
+//! is [`ToolExecute::execute`] returning [`ToolReturned`]; the base parks a
+//! wrapper's api carries (`BASE_PARKS`) live in [`ToolExecutionApi::base_parks`].
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -28,22 +34,24 @@ use crate::documents::{DocDefinition, DocScope, DocToken, define_doc_family};
 use crate::entries::TOOL_RESULT_ENTRY;
 use crate::harness::agent::agent_hooks;
 use crate::harness::live::{
-    LIVE_DOC, LiveState, NestedToolSlot, NestedToolSummary, SlotSnapshot, ToolSlotStatus,
-    clear_progress, remove_nested_slots, tool_slot_mut,
+    FoundSlot, LIVE_DOC, LiveState, NestedToolSlot, NestedToolSummary, SlotSnapshot,
+    ToolSlotStatus, clear_output, clear_progress, find_slot, remove_nested_slots, tool_slot_mut,
 };
+use crate::harness::parks::{ParkCarrier, is_park, park_error};
 use crate::harness::registry::TOOL_TASK_NAME;
 use crate::harness::types::{
-    Agent, ConversationHandle, DiagnosticSeverity, HookHandlers, NextTaskState, OutputLimits,
-    OutputRetain, RegistrySnapshot, RunningTask, SettledTask, TaskCommitFn, TaskDefinition,
-    TaskRuntime, ToolCommitFn, ToolDiagnostic, ToolExecutionApi, ToolExecutionResult, ToolHookCall,
-    ToolRegistration, ToolReplay,
+    Agent, ConversationHandle, DiagnosticSeverity, HookHandlers, NestedToolCall, NextTaskState,
+    OutputLimits, OutputRetain, RegistrySnapshot, RunningTask, SettledTask, TaskCommitFn,
+    TaskDefinition, TaskRuntime, ToolCommitFn, ToolDiagnostic, ToolExecuteError, ToolExecutionApi,
+    ToolExecutionResult, ToolHookCall, ToolPark, ToolRegistration, ToolReplay, ToolReturned,
 };
 use crate::harness::usage::{UsageBucket, record_usage};
 use crate::ids::{ConversationId, EntryId, TaskId};
 use crate::session::{
     DocOwner, EntryDraft, SessionError, SessionResult, TaskCreate, TaskOwnership, Transaction,
 };
-use crate::types::{TaskOutcome, TaskOutcomeError, TaskRecord, TaskState};
+use crate::signals::{SignalState, SignalToken};
+use crate::types::{TaskOutcome, TaskOutcomeError, TaskRecord, TaskState, WakeReason};
 
 /// A model-issued call, read from its assistant entry, or a nested call a
 /// running tool made through `executeTool()`, whose call the input carries
@@ -93,19 +101,55 @@ impl ToolTaskInput {
 
 /// Durable tool checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "camelCase")]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ToolCheckpoint {
     /// Resolution and validation.
     #[serde(rename = "call")]
     Call,
-    /// Durable intent: final arguments and replay policy recorded before execution.
+    /// Durable intent: the final arguments and the replay policy recorded
+    /// before execution, and for a run after a park, why it woke and what it
+    /// parked with. `execute()` runs in the phase that commits it; this phase
+    /// is reached only by recovery.
     #[serde(rename = "execute")]
     Execute {
         /// Final validated arguments.
         arguments: JsonObject,
         /// Replay policy at intent time.
         replay: String,
+        /// Why the run after a park started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake: Option<WakeReason>,
+        /// What the call last parked with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<JsonValue>,
     },
+    /// The call is parked: the `sleeping` or `waiting` state holds this
+    /// checkpoint (spec suspendable §4.2).
+    #[serde(rename = "parked")]
+    Parked {
+        /// Final validated arguments.
+        arguments: JsonObject,
+        /// Replay policy at intent time.
+        replay: String,
+        /// What the call parked with, for the next run's `api.checkpoint`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<JsonValue>,
+    },
+}
+
+impl ToolCheckpoint {
+    /// The final arguments.
+    pub fn arguments(&self) -> Option<&JsonObject> {
+        match self {
+            ToolCheckpoint::Execute { arguments, .. }
+            | ToolCheckpoint::Parked { arguments, .. } => Some(arguments),
+            ToolCheckpoint::Call => None,
+        }
+    }
 }
 
 /// A model-issued call's result is its transcript entry; a nested call's result
@@ -177,10 +221,26 @@ impl<'de> Deserialize<'de> for ToolTaskResult {
     }
 }
 
-/// One nested call of a running tool: its task, and once it ended, its result.
+/// What a key of a running tool names: a nested call, or a task created under
+/// the key (`createTask()` with `key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NestedCallKind {
+    /// A nested call made through `executeTool()`.
+    Nested,
+    /// A task created through `createTask()` with a key.
+    Task,
+}
+
+/// One key of a running tool: a nested call, its task and once it ended its
+/// result, or a task created under the key. A member without `kind`, written
+/// before keyed tasks, is a nested call's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NestedCallState {
+    /// Which of the two the key names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NestedCallKind>,
     /// The nested call's tool task; absent only inside the commit that creates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
@@ -238,20 +298,24 @@ impl TaskDefinition for ToolTask {
     }
 
     fn version(&self) -> u64 {
-        3
+        4
     }
 
     fn initial(&self) -> JsonValue {
         serde_json::json!({ "phase": "call" })
     }
 
+    // Version 1 had only model-issued calls, without `kind`; version 3 added
+    // `unoffered`, absent in version 2 inputs; version 4 added `parked` and the
+    // optional fields of `execute`, absent in older checkpoints, which are kept
+    // as they are.
     fn migrate(
         &self,
         input: JsonValue,
         checkpoint: JsonValue,
         from_version: u64,
     ) -> Option<crate::harness::types::Migration> {
-        if from_version >= 3 {
+        if from_version >= 4 {
             return None;
         }
         let input = if input.get("kind").is_some() {
@@ -292,6 +356,7 @@ impl TaskDefinition for ToolTask {
         }
         match phase {
             "call" => call_phase(&task, runtime, context).await,
+            "parked" => parked_phase(&task, runtime, context).await,
             "execute" => execute_phase(&task, runtime, context).await,
             _ => Ok(()),
         }
@@ -305,13 +370,58 @@ impl TaskDefinition for ToolTask {
     ) -> SessionResult<()> {
         let input = parse_input(&task)?;
         let call = read_call(runtime, &input, context).await?;
+        let checkpoint = parse_checkpoint(task.checkpoint())?;
         // Abandoned after a restart (`TaskOptions.abandonOnRestart`): say
         // whether the call may have run.
         let (code, message) = abort_text(
             task.record.abort_reason.as_deref(),
-            task.checkpoint(),
+            Some(&checkpoint),
             &call.call.name,
         );
+        let tool = tool_for_limits(runtime, &input, &call.call.name, context).await;
+        // External work may be live while no code of the tool runs: parked, or
+        // woken and cut off before it parked again. The scheduler ends an abort
+        // handler cut off `restartLimit` times itself, so `cancel` cannot keep
+        // it from ending.
+        let parked = match &checkpoint {
+            ToolCheckpoint::Parked {
+                arguments,
+                checkpoint,
+                ..
+            } => Some((arguments, checkpoint)),
+            ToolCheckpoint::Execute {
+                wake: Some(_),
+                arguments,
+                checkpoint,
+                ..
+            } => Some((arguments, checkpoint)),
+            _ => None,
+        };
+        if let Some((arguments, checkpoint)) = parked {
+            match tool.as_ref() {
+                Some(tool) => {
+                    cancel(
+                        runtime,
+                        &input,
+                        &call,
+                        tool,
+                        arguments,
+                        checkpoint.clone(),
+                        context,
+                    )
+                    .await?;
+                }
+                None => {
+                    let _ = runtime.report(format!(
+                        "Tool {} is not available: its parked call {} was not cancelled",
+                        call.call.name, call.call.id
+                    ));
+                }
+            }
+        }
+        // The scheduler faults the task without a result when its last abort
+        // attempt is cut off. That attempt skips the hooks, which may be what
+        // cuts it off.
         let allow_hooks = runtime
             .settings()
             .restart_limit
@@ -319,20 +429,12 @@ impl TaskDefinition for ToolTask {
             .is_none_or(|limit| {
                 (task.record.restarts.unwrap_or(0) as u64) < limit.saturating_sub(1)
             });
-        let tool = if allow_hooks {
-            Some(
-                resolve_tool(runtime, &input, &call.call.name, context)
-                    .await
-                    .unwrap_or(None),
-            )
-        } else {
-            None
-        };
+        let hooks = if allow_hooks { Some(tool) } else { None };
         settle_from_slot(
             runtime,
             &input,
             &call,
-            tool,
+            hooks,
             Ending::Aborted,
             (code, &message),
             context,
@@ -341,29 +443,56 @@ impl TaskDefinition for ToolTask {
     }
 }
 
+/// The tool whose output limits bound a hooks' result: the called tool, or
+/// `None` when it, or the agent, fails to resolve, and for an unoffered call,
+/// which never resolves its name (upstream `toolForLimits`).
+async fn tool_for_limits(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    name: &str,
+    context: &Context,
+) -> Option<ToolRegistration> {
+    if is_unoffered(input) {
+        return None;
+    }
+    resolve_tool(runtime, input, name, context)
+        .await
+        .unwrap_or(None)
+}
+
+/// A model-issued call to a tool its request did not offer (spec §8.3).
+fn is_unoffered(input: &ToolTaskInput) -> bool {
+    matches!(
+        input,
+        ToolTaskInput::Model {
+            unoffered: Some(true),
+            ..
+        }
+    )
+}
+
 /// The abort diagnostic: a restart-abandoned call says whether it may have run.
 fn abort_text(
     reason: Option<&str>,
-    checkpoint: Option<&JsonValue>,
+    checkpoint: Option<&ToolCheckpoint>,
     name: &str,
 ) -> (&'static str, String) {
     if reason != Some("restart") {
         return ("aborted", format!("Tool {name} was aborted"));
     }
-    let executed = checkpoint
-        .and_then(|checkpoint| checkpoint.get("phase"))
-        .and_then(JsonValue::as_str)
-        == Some("execute");
-    if executed {
-        (
+    match checkpoint {
+        Some(ToolCheckpoint::Execute { .. }) => (
             "interrupted",
             format!("Tool {name} was interrupted by a restart and may have partially run"),
-        )
-    } else {
-        (
+        ),
+        Some(ToolCheckpoint::Parked { .. }) => (
+            "abandoned",
+            format!("Tool {name} was parked: its caller ended with a restart"),
+        ),
+        _ => (
             "abandoned",
             format!("Tool {name} was not started: its caller ended with a restart"),
-        )
+        ),
     }
 }
 
@@ -571,18 +700,60 @@ async fn call_phase(
             .await;
         }
     };
-    let conversation_id = runtime.conversation_id();
-    let task_id = runtime.task_id();
     let replay = match tool.replay {
         ToolReplay::Safe => "safe",
         ToolReplay::Unsafe => "unsafe",
     }
     .to_string();
-    let intent_args = final_args.clone();
+    commit_intent(
+        runtime,
+        &input,
+        ToolCheckpoint::Execute {
+            arguments: final_args.clone(),
+            replay,
+            wake: None,
+            checkpoint: None,
+        },
+        context,
+    )
+    .await?;
+    run(
+        runtime,
+        &input,
+        &call,
+        &tool,
+        final_args,
+        Resumed::default(),
+        context,
+    )
+    .await
+}
+
+/// What a run of `execute()` starts from after a park: why it woke, and what
+/// the call last parked with.
+#[derive(Debug, Clone, Default)]
+struct Resumed {
+    wake: Option<WakeReason>,
+    checkpoint: Option<JsonValue>,
+}
+
+/// Record intent (upstream `commitIntent`): the slot shows the call `running`
+/// (and a nested call the arguments it runs with), then the `execute`
+/// checkpoint, durable before the tool runs. The Rust port stores the slot
+/// presentation in the same commit as the intent.
+async fn commit_intent(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    intent: ToolCheckpoint,
+    context: &Context,
+) -> SessionResult<()> {
+    let conversation_id = runtime.conversation_id();
+    let task_id = runtime.task_id();
     let input_for_commit = input.clone();
+    let intent_args = intent.arguments().cloned().unwrap_or_default();
     let change: TaskCommitFn = Arc::new(move |tx, _current| {
+        let intent = intent.clone();
         let intent_args = intent_args.clone();
-        let replay = replay.clone();
         let input_for_commit = input_for_commit.clone();
         Box::pin(async move {
             let live = tx
@@ -592,7 +763,9 @@ async fn call_phase(
             if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
                 slot.progress().status = ToolSlotStatus::Running;
                 // A nested slot shows the arguments the call runs with, which
-                // repair, hooks, and coercion may have changed.
+                // repair, hooks, and coercion may have changed. Assigned whole:
+                // an equal value records no change, and a rerun corrects what
+                // an earlier attempt showed.
                 if let ToolTaskInput::Nested { call, .. } = &input_for_commit
                     && !crate::harness::json_equal(
                         &JsonValue::Object(call.arguments.clone()),
@@ -605,16 +778,74 @@ async fn call_phase(
             }
             crate::harness::types::write_state(&live, &state)?;
             Ok(Some(NextTaskState::Running {
-                checkpoint: serde_json::to_value(ToolCheckpoint::Execute {
-                    arguments: intent_args,
-                    replay,
-                })
-                .unwrap_or(JsonValue::Null),
+                checkpoint: serde_json::to_value(intent).unwrap_or(JsonValue::Null),
             }))
         })
     });
-    runtime.commit(change, context).await?;
-    run(runtime, &input, &call, &tool, final_args, context).await
+    runtime.commit(change, context).await
+}
+
+/// Woken from a park (upstream the `parked` phase): resolve the tool again,
+/// record intent with the wake, and run `execute()` again. A tool that no
+/// longer resolves cannot run or clean up; the call ends `failed`, so what it
+/// owns is aborted.
+async fn parked_phase(
+    task: &RunningTask,
+    runtime: &dyn TaskRuntime,
+    context: &Context,
+) -> SessionResult<()> {
+    let checkpoint = parse_checkpoint(task.checkpoint())?;
+    let ToolCheckpoint::Parked {
+        arguments,
+        checkpoint: parked,
+        ..
+    } = checkpoint
+    else {
+        return Ok(());
+    };
+    let resumed = Resumed {
+        wake: task.wake().cloned(),
+        checkpoint: parked.clone(),
+    };
+    // Cut off too often is checked before every phase (`run_phase`).
+    let input = parse_input(task)?;
+    let call = read_call(runtime, &input, context).await?;
+    let tool = resolve_tool(runtime, &input, &call.call.name, context).await?;
+    let Some(tool) = tool else {
+        let message = format!("Tool {} is not available", call.call.name);
+        let _ = runtime.report(format!(
+            "{}: its parked call {} cannot run again",
+            message, call.call.id
+        ));
+        return settle_from_slot(
+            runtime,
+            &input,
+            &call,
+            None,
+            Ending::Failed(message.clone()),
+            ("tool_unavailable", &message),
+            context,
+        )
+        .await;
+    };
+    let replay = match tool.replay {
+        ToolReplay::Safe => "safe",
+        ToolReplay::Unsafe => "unsafe",
+    }
+    .to_string();
+    commit_intent(
+        runtime,
+        &input,
+        ToolCheckpoint::Execute {
+            arguments: arguments.clone(),
+            replay,
+            wake: resumed.wake.clone(),
+            checkpoint: resumed.checkpoint.clone(),
+        },
+        context,
+    )
+    .await?;
+    run(runtime, &input, &call, &tool, arguments, resumed, context).await
 }
 
 async fn execute_phase(
@@ -623,9 +854,18 @@ async fn execute_phase(
     context: &Context,
 ) -> SessionResult<()> {
     let checkpoint = parse_checkpoint(task.checkpoint())?;
-    let (args, replay) = match checkpoint {
-        ToolCheckpoint::Execute { arguments, replay } => (arguments, replay),
-        ToolCheckpoint::Call => return Ok(()),
+    let ToolCheckpoint::Execute {
+        arguments,
+        replay,
+        wake,
+        checkpoint: parked,
+    } = checkpoint
+    else {
+        return Ok(());
+    };
+    let resumed = Resumed {
+        wake: wake.clone(),
+        checkpoint: parked.clone(),
     };
     let input = parse_input(task)?;
     let call = read_call(runtime, &input, context).await?;
@@ -634,10 +874,28 @@ async fn execute_phase(
         && let Some(tool) = &tool
         && tool.replay == ToolReplay::Safe
     {
-        // The rerun reports from scratch; clear what the interrupted attempt
-        // published.
-        clear_slot(runtime, context).await?;
-        return run(runtime, &input, &call, tool, args, context).await;
+        // The rerun reports from scratch: clear what the interrupted attempt
+        // published, and show the slot running with the arguments it runs with
+        // again, as the deferred commit that showed them may have been lost
+        // with the crash. A woken run keeps the details and diagnostics earlier
+        // runs left, as a park does.
+        clear_slot(runtime, resumed.wake.is_some(), &arguments, context).await?;
+        return run(runtime, &input, &call, tool, arguments, resumed, context).await;
+    }
+    // A woken run may have restarted external work that nothing will collect now.
+    if resumed.wake.is_some()
+        && let Some(tool) = &tool
+    {
+        cancel(
+            runtime,
+            &input,
+            &call,
+            tool,
+            &arguments,
+            parked.clone(),
+            context,
+        )
+        .await?;
     }
     let message = format!(
         "Tool {} was interrupted and may have partially run",
@@ -815,104 +1073,109 @@ impl Drop for Admission {
     }
 }
 
-/// Execute with the resolved implementation, then settle its result.
+/// What a run of `execute()` starts from after a park: why it woke, and what
+/// the call last parked with (kept beside [`Resumed`] for the api).
+///
+/// Execute with the resolved implementation, then settle its result or park
+/// the call.
 async fn run(
     runtime: &dyn TaskRuntime,
     input: &ToolTaskInput,
     call: &ToolHookCall,
     tool: &ToolRegistration,
     args: JsonObject,
+    resumed: Resumed,
     context: &Context,
 ) -> SessionResult<()> {
-    let limits = resolve_output_limits(tool.output_limits);
-    let reported = Arc::new(Mutex::new(Reported {
-        output: crate::harness::output::OutputBuffer::new(crate::harness::output::OutputLimits {
-            max_bytes: limits.max_bytes,
-            max_lines: limits.max_lines,
-            retain: limits.retain,
-        }),
-        limits,
-        diagnostics: Vec::new(),
-        details: None,
-    }));
-    let admissions = Arc::new(AdmissionTracker::new());
-    let streams = match input {
-        ToolTaskInput::Model { .. } => true,
-        ToolTaskInput::Nested { progress, .. } => *progress != Some(false),
-    };
-    let progress = publish_progress(runtime, Arc::clone(&reported), streams, context);
-    let resumes = tool.replay == ToolReplay::Safe;
-    let sequence = Arc::new(AtomicUsize::new(0));
-    // Built for this call, so a rerun after recovery gets the conversation's
-    // environment at that time.
-    let env_error: Option<String>;
-    let env: Option<Arc<dyn crate::env::types::ExecutionEnv>>;
-    match runtime.env(context).await {
-        Ok(value) => {
-            env = value;
-            env_error = None;
+    let attempt = start_attempt(runtime, input, call, tool, &resumed, context).await;
+    let mut ending = Ending::Completed;
+    // Execution time of this attempt, for a record without `startedAt`.
+    let mut measured: Option<u64> = None;
+    let returned = match runtime.env(context).await {
+        Ok(env) => {
+            if let Ok(mut slot) = attempt.env.lock() {
+                *slot = env;
+            }
+            let started = std::time::Instant::now();
+            let executed = tool
+                .execute
+                .execute(args.clone(), attempt.api.as_ref(), context)
+                .await;
+            measured = Some(started.elapsed().as_millis() as u64);
+            executed
         }
+        Err(error) => Err(Box::new(error) as ToolExecuteError),
+    };
+    let returned = match returned {
+        Ok(returned) => returned,
         Err(error) => {
             if runtime.signal().is_cancelled() {
-                return Err(error);
+                attempt.admissions.end();
+                let pending = attempt.progress.stop().await;
+                reject_waiters(pending, error.to_string());
+                return Err(SessionError::Aborted);
             }
-            env = None;
-            env_error = Some(error.to_string());
-        }
-    }
-    let api = ToolApi::new(
-        runtime,
-        call.call.id.clone(),
-        Arc::clone(&reported),
-        env,
-        progress.clone(),
-        Arc::clone(&admissions),
-        sequence,
-        resumes,
-    );
-
-    let started = std::time::Instant::now();
-    let mut ending = Ending::Completed;
-    let result = if let Some(message) = env_error {
-        ending = Ending::Failed(format!("Tool {} threw", call.call.name));
-        error_result(&message)
-    } else {
-        match tool.execute.execute(args, &api, context).await {
-            Ok(result) => result,
-            Err(error) => {
-                if runtime.signal().is_cancelled() {
-                    admissions.end();
-                    let pending = progress.stop().await;
-                    reject_waiters(pending, error.to_string());
-                    return Err(SessionError::Aborted);
-                }
-                ending = Ending::Failed(format!("Tool {} threw", call.call.name));
-                runtime.report_info(
-                    crate::harness::types::ReportInfo::new(
-                        crate::harness::types::ReportKind::TaskError,
-                    )
-                    .with_task(crate::harness::types::ReportTask::new(
-                        runtime.task_id(),
-                        TOOL_TASK_NAME,
-                        runtime.conversation_id(),
-                    )),
-                );
-                error_result(&error.to_string())
-            }
+            ending = Ending::Failed(format!("Tool {} threw", call.call.name));
+            // A throw, from `execute()` or from building the environment, ends
+            // the task `failed`, which cancels what the call owned; it no
+            // longer supervises it. The error text is already in the result.
+            runtime.report_info(
+                crate::harness::types::ReportInfo::new(
+                    crate::harness::types::ReportKind::TaskError,
+                )
+                .with_task(crate::harness::types::ReportTask::new(
+                    runtime.task_id(),
+                    TOOL_TASK_NAME,
+                    runtime.conversation_id(),
+                )),
+            );
+            ToolReturned::Result(error_result(&error.to_string()))
         }
     };
-    let duration_ms = started.elapsed().as_millis() as u64;
-    admissions.end();
-    // No admission starts after `ended`; let those underway commit, so
-    // settlement aborts and lists their calls.
-    admissions.drain().await;
-    if let Ok(mut reported) = reported.lock() {
-        reported.output.end();
+    // Details still waiting for a progress commit settle with the next commit,
+    // the park's or the result's.
+    let pending = attempt.end().await;
+    let mut returned = returned;
+    if is_park(&returned) {
+        let ToolReturned::Park(parked) = &returned else {
+            unreachable!("checked park");
+        };
+        let invalid = park(runtime, input, call, tool, &args, parked, &attempt, context).await;
+        match invalid {
+            Ok(None) => {
+                resolve_waiters(pending);
+                return Ok(());
+            }
+            Ok(Some(invalid)) => {
+                returned = ToolReturned::Result(harness_error(
+                    "invalid_park",
+                    &format!(
+                        "Tool {} returned an invalid park: {invalid}",
+                        call.call.name
+                    ),
+                ));
+                ending =
+                    Ending::Failed(format!("Tool {} returned an invalid park", call.call.name));
+            }
+            Err(error) => {
+                reject_waiters(pending, error.to_string());
+                return Err(error);
+            }
+        }
     }
-    // Details still waiting for a progress commit settle with the terminal
-    // commit, the final flush.
-    let pending = progress.stop().await;
-    let settled = final_result(runtime, input, call, Some(tool), result, &reported, context).await;
+    let ToolReturned::Result(result) = returned else {
+        unreachable!("a park was settled above");
+    };
+    let settled = final_result(
+        runtime,
+        input,
+        call,
+        Some(tool),
+        result,
+        &attempt.reported,
+        context,
+    )
+    .await;
     let result = match settled {
         Ok(result) => result,
         Err(error) => {
@@ -933,11 +1196,312 @@ async fn run(
             })
         },
         context,
-        Some(duration_ms),
+        measured,
     )
     .await?;
     resolve_waiters(pending);
     Ok(())
+}
+
+/// One run of the tool's code (`execute()` or `cancel`): its api, what it
+/// reported, and its progress commits (upstream `Attempt`).
+struct Attempt {
+    api: Arc<ToolApi>,
+    reported: Arc<Mutex<Reported>>,
+    progress: crate::harness::output::Progress,
+    admissions: Arc<AdmissionTracker>,
+    /// Built for this run with `HarnessOptions.env`, so a rerun after recovery
+    /// gets the conversation's environment at that time.
+    env: Arc<Mutex<Option<Arc<dyn crate::env::types::ExecutionEnv>>>>,
+}
+
+impl Attempt {
+    /// No admission starts after this; later `begin` calls fail. Let those
+    /// underway commit, so settlement aborts and lists their calls; end the
+    /// output; stop progress and return its waiters.
+    async fn end(&self) -> Vec<crate::harness::output::ProgressWaiter> {
+        self.admissions.end();
+        self.admissions.drain().await;
+        if let Ok(mut reported) = self.reported.lock() {
+            reported.output.end();
+        }
+        // Details still waiting for a progress commit settle with the terminal
+        // commit, the final flush.
+        self.progress.stop().await
+    }
+}
+
+/// Start a run of the tool's code. A woken run adds to the details and
+/// diagnostics earlier runs left in the slot (spec suspendable §4.2), so it
+/// starts from them; a nested call without progress keeps none there.
+async fn start_attempt(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    call: &ToolHookCall,
+    tool: &ToolRegistration,
+    resumed: &Resumed,
+    context: &Context,
+) -> Attempt {
+    let limits = resolve_output_limits(tool.output_limits);
+    let streams = match input {
+        ToolTaskInput::Model { .. } => true,
+        ToolTaskInput::Nested { progress, .. } => *progress != Some(false),
+    };
+    let kept = if resumed.wake.is_some() && streams {
+        read_slot(runtime, context).await.ok().flatten()
+    } else {
+        None
+    };
+    let reported = Arc::new(Mutex::new(Reported {
+        output: crate::harness::output::OutputBuffer::new(crate::harness::output::OutputLimits {
+            max_bytes: limits.max_bytes,
+            max_lines: limits.max_lines,
+            retain: limits.retain,
+        }),
+        limits,
+        diagnostics: kept
+            .as_ref()
+            .and_then(|kept| kept.diagnostics.clone())
+            .unwrap_or_default(),
+        details: kept.as_ref().and_then(|kept| kept.details.clone()),
+    }));
+    let progress = publish_progress(runtime, Arc::clone(&reported), streams, context);
+    let resumes = tool.replay == ToolReplay::Safe;
+    let sequence = Arc::new(AtomicUsize::new(0));
+    let admissions = Arc::new(AdmissionTracker::new());
+    let env: Arc<Mutex<Option<Arc<dyn crate::env::types::ExecutionEnv>>>> =
+        Arc::new(Mutex::new(None));
+    let api = Arc::new(ToolApi {
+        runtime: runtime.handle(),
+        call_id: call.call.id.clone(),
+        resumed: resumed.clone(),
+        base_parks: Arc::new(Mutex::new(Vec::new())),
+        env: Arc::clone(&env),
+        reported: Arc::clone(&reported),
+        progress: progress.clone(),
+        admissions: Arc::clone(&admissions),
+        sequence,
+        resumes,
+        made_nested: AtomicBool::new(false),
+    });
+    Attempt {
+        api,
+        reported,
+        progress,
+        admissions,
+        env,
+    }
+}
+
+/// Park the call (spec suspendable §4.2). One commit persists the details and
+/// diagnostics the attempt reported, shows the slot `sleeping` or `waiting`
+/// without output, and stores the `parked` checkpoint with the park's sleep or
+/// wait; the call's live nested calls keep running. `Ok(Some(reason))` is why
+/// the park is invalid instead. When the commit is refused because the call was
+/// abort-marked meanwhile, `cancel` cleans up what the run started before the
+/// error ends the run.
+#[allow(clippy::too_many_arguments)]
+async fn park(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    call: &ToolHookCall,
+    tool: &ToolRegistration,
+    args: &JsonObject,
+    returned: &ToolPark,
+    attempt: &Attempt,
+    context: &Context,
+) -> SessionResult<Option<String>> {
+    let shape = park_error(tool, returned, attempt.api.as_ref());
+    if let Some(shape) = shape {
+        return Ok(Some(shape));
+    }
+    if let ToolPark::Wait { on, .. } = returned {
+        for id in on {
+            let owner = runtime
+                .get_task(*id, context)
+                .await?
+                .and_then(|record| record.owner);
+            if owner != Some(runtime.task_id()) {
+                return Ok(Some(format!("task {id} is not owned by the call")));
+            }
+        }
+    }
+    let replay = match tool.replay {
+        ToolReplay::Safe => "safe",
+        ToolReplay::Unsafe => "unsafe",
+    }
+    .to_string();
+    let parked = ToolCheckpoint::Parked {
+        arguments: args.clone(),
+        replay,
+        checkpoint: returned.checkpoint().cloned(),
+    };
+    let streams = match input {
+        ToolTaskInput::Model { .. } => true,
+        ToolTaskInput::Nested { progress, .. } => *progress != Some(false),
+    };
+    let (details, diagnostics) = {
+        let guard = attempt
+            .reported
+            .lock()
+            .map_err(|_| SessionError::message("tool state"))?;
+        (guard.details.clone(), guard.diagnostics.clone())
+    };
+    let status = match returned {
+        ToolPark::Sleep { .. } => ToolSlotStatus::Sleeping,
+        ToolPark::Wait { .. } => ToolSlotStatus::Waiting,
+    };
+    let next = match returned {
+        ToolPark::Sleep { until, signals, .. } => NextTaskState::Sleeping {
+            checkpoint: serde_json::to_value(parked.clone()).unwrap_or(JsonValue::Null),
+            until: *until,
+            signals: signals.clone(),
+        },
+        ToolPark::Wait { on, policy, .. } => NextTaskState::Waiting {
+            checkpoint: serde_json::to_value(parked.clone()).unwrap_or(JsonValue::Null),
+            on: on.clone(),
+            policy: *policy,
+        },
+    };
+    let conversation_id = runtime.conversation_id();
+    let task_id = runtime.task_id();
+    let change: TaskCommitFn = Arc::new(move |tx, _current| {
+        let next = next.clone();
+        let details = details.clone();
+        let diagnostics = diagnostics.clone();
+        Box::pin(async move {
+            let live = tx
+                .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
+                .await?;
+            let mut state: LiveState = crate::harness::types::read_state(&live)?;
+            if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
+                let progress = slot.progress();
+                if streams {
+                    if details.is_some() {
+                        progress.details = details.clone();
+                    }
+                    if !diagnostics.is_empty() {
+                        progress.diagnostics = Some(diagnostics.clone());
+                    }
+                }
+                clear_output(progress);
+                progress.status = status;
+            }
+            crate::harness::types::write_state(&live, &state)?;
+            Ok(Some(next))
+        })
+    });
+    match runtime.commit(change, context).await {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            // The sleep or wait broke a rule the commit checks: a deadline, a
+            // used key, a missing task, a wait cycle. A close seals the Session
+            // before it signals the run; an abort mark does not.
+            if !runtime.signal().is_cancelled() && !runtime.close_signal().is_cancelled() {
+                return Ok(Some(error.to_string()));
+            }
+            // Abort-marked meanwhile, unlike a close, which leaves the run to
+            // recovery: the park is not stored, so clean up with its checkpoint
+            // now, in a context only the Harness's close cancels.
+            if !runtime.close_signal().is_cancelled() {
+                let cleanup = crate::chord::context::with_abort_signal(
+                    runtime.close_signal(),
+                    &crate::chord::context::without_abort_signal(context),
+                );
+                let abort_marked = runtime
+                    .get_task(runtime.task_id(), &cleanup)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| record.abort_requested);
+                if abort_marked {
+                    cancel(
+                        runtime,
+                        input,
+                        call,
+                        tool,
+                        args,
+                        returned.checkpoint().cloned(),
+                        &cleanup,
+                    )
+                    .await?;
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Run the tool's `cancel`, if it has one, to clean up the external work of a
+/// call that parked (spec suspendable §4.2): `api.checkpoint` is the last
+/// park's, `api.wake` undefined, and the api starts no nested calls or tasks.
+/// A throw is reported; the call ends either way.
+async fn cancel(
+    runtime: &dyn TaskRuntime,
+    input: &ToolTaskInput,
+    call: &ToolHookCall,
+    tool: &ToolRegistration,
+    args: &JsonObject,
+    checkpoint: Option<JsonValue>,
+    context: &Context,
+) -> SessionResult<()> {
+    let resumed = Resumed {
+        wake: None,
+        checkpoint,
+    };
+    let attempt = start_attempt(runtime, input, call, tool, &resumed, context).await;
+    // No nested call or task starts in a cleanup.
+    attempt.admissions.end();
+    let outcome = match runtime.env(context).await {
+        Ok(env) => {
+            if let Ok(mut slot) = attempt.env.lock() {
+                *slot = env;
+            }
+            tool.execute
+                .cancel(args.clone(), attempt.api.as_ref(), context)
+                .await
+        }
+        Err(error) => Err(Box::new(error) as ToolExecuteError),
+    };
+    if let Err(error) = outcome
+        && !context
+            .abort_signal()
+            .is_some_and(|signal| signal.is_cancelled())
+    {
+        // Only the Harness's close cancels a cleanup.
+        report_tool_error(runtime, tool, error.to_string(), context).await;
+    }
+    for waiter in attempt.end().await {
+        waiter.resolve();
+    }
+    Ok(())
+}
+
+/// Report a failure of the tool's code as an `extension_error`, naming its
+/// extension when the agent resolves (upstream `reportToolError`).
+async fn report_tool_error(
+    runtime: &dyn TaskRuntime,
+    tool: &ToolRegistration,
+    message: String,
+    context: &Context,
+) {
+    let extension = runtime
+        .agent(context)
+        .await
+        .map(|agent| crate::harness::agent::tool_extension(&agent, tool.name()).map(str::to_string))
+        .unwrap_or(None);
+    let mut info =
+        crate::harness::types::ReportInfo::new(crate::harness::types::ReportKind::ExtensionError)
+            .with_task(crate::harness::types::ReportTask::new(
+                runtime.task_id(),
+                TOOL_TASK_NAME,
+                runtime.conversation_id(),
+            ));
+    if let Some(extension) = extension {
+        info = info.with_extension(extension);
+    }
+    runtime.report_info(info);
+    let _ = runtime.report(message);
 }
 
 /// The result with the durable slot's partial output merged in (settling
@@ -1442,34 +2006,31 @@ async fn settle(
     let input = input.clone();
     let call = call.clone();
     let ending = ending.clone();
-    let now = runtime.now()? as i64;
+    let runtime_now = runtime.now()?;
+    let now = runtime_now as i64;
     let build_result = Arc::clone(&build);
-    let change: TaskCommitFn = Arc::new(move |tx, _current| {
+    let change: TaskCommitFn = Arc::new(move |tx, current| {
         let input = input.clone();
         let call = call.clone();
         let ending = ending.clone();
         let build_result = Arc::clone(&build_result);
+        let now = now;
+        let runtime_now = runtime_now;
         Box::pin(async move {
+            // The call's whole span, parks, reruns, and downtime included
+            // (spec suspendable §4.2); a record from before lifecycle times
+            // keeps the last attempt's execution time.
+            let duration_ms = match current.record.started_at {
+                Some(started_at) => Some(((runtime_now - started_at).max(0.0)).round() as u64),
+                None => duration_ms,
+            };
             let live = tx
                 .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
                 .await?;
             let mut state: LiveState = crate::harness::types::read_state(&live)?;
-            let snapshot: Option<SlotSnapshot> = {
-                let found = state.tools.as_ref().and_then(|tools| {
-                    tools
-                        .iter()
-                        .find(|slot| slot.task_id == Some(task_id))
-                        .map(|slot| SlotSnapshot::from(&slot.progress))
-                });
-                match found {
-                    Some(snapshot) => Some(snapshot),
-                    None => state
-                        .nested_tools
-                        .as_ref()
-                        .and_then(|nested| nested.iter().find(|slot| slot.task_id == task_id))
-                        .map(|slot| SlotSnapshot::from(&slot.progress)),
-                }
-            };
+            let snapshot: Option<SlotSnapshot> = find_slot(&mut state, task_id)
+                .as_mut()
+                .map(|found| SlotSnapshot::from(&*found.progress()));
             let result = build_result(snapshot.as_ref());
             let settled = match &input {
                 ToolTaskInput::Nested { parent, key, .. } => {
@@ -1501,14 +2062,13 @@ async fn settle(
                     }
                     nested_state.result = Some(nested.clone());
                     crate::harness::types::write_state(&draft, &nested_state)?;
-                    if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
-                        slot.finish();
-                        if let crate::harness::live::LiveSlot::Nested(slot) = slot {
-                            slot.summary = Some(summary_of(
-                                &nested,
-                                &result.output.clone().unwrap_or_default(),
-                            ));
-                        }
+                    if let Some(FoundSlot::Nested(slot)) = find_slot(&mut state, task_id) {
+                        slot.progress.status = ToolSlotStatus::Done;
+                        clear_progress(&mut slot.progress);
+                        slot.summary = Some(summary_of(
+                            &nested,
+                            &result.output.clone().unwrap_or_default(),
+                        ));
                     }
                     serde_json::json!({ "kind": "nested" })
                 }
@@ -1522,11 +2082,10 @@ async fn settle(
                         duration_ms,
                     )
                     .await?;
-                    if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
-                        slot.finish();
-                        if let crate::harness::live::LiveSlot::Model(slot) = slot {
-                            slot.entry = Some(entry.id);
-                        }
+                    if let Some(FoundSlot::Model(slot)) = find_slot(&mut state, task_id) {
+                        slot.progress.status = ToolSlotStatus::Done;
+                        clear_progress(&mut slot.progress);
+                        slot.entry = Some(entry.id);
                     }
                     let control = match (&result.control, &ending) {
                         (Some(control), Ending::Completed) => {
@@ -1644,10 +2203,13 @@ async fn start_nested_call(
                 .await?;
             let mut state: NestedCallState = crate::harness::types::read_state(&draft)?;
             if let Some(existing) = state.task_id {
-                let input = tx
-                    .task(existing)
-                    .await?
-                    .and_then(|record| serde_json::from_value::<ToolTaskInput>(record.input).ok());
+                let input = if state.kind == Some(NestedCallKind::Task) {
+                    None
+                } else {
+                    tx.task(existing).await?.and_then(|record| {
+                        serde_json::from_value::<ToolTaskInput>(record.input).ok()
+                    })
+                };
                 let same = match &input {
                     Some(ToolTaskInput::Nested { call: prior, .. }) => {
                         prior.name == call.name
@@ -1682,7 +2244,7 @@ async fn start_nested_call(
             let task = tx
                 .create_task(TaskCreate {
                     kind: TOOL_TASK_NAME.to_string(),
-                    version: 2,
+                    version: 4,
                     input: serde_json::to_value(&input).unwrap_or(JsonValue::Null),
                     checkpoint: serde_json::json!({ "phase": "call" }),
                     ownership: TaskOwnership::Task(parent_task),
@@ -1693,6 +2255,7 @@ async fn start_nested_call(
                     links: Vec::new(),
                 })
                 .await?;
+            state.kind = Some(NestedCallKind::Nested);
             state.task_id = Some(task);
             crate::harness::types::write_state(&draft, &state)?;
             let live = tx
@@ -2130,17 +2693,34 @@ async fn read_slot(
         .map(|slot| SlotSnapshot::from(&slot.progress)))
 }
 
-async fn clear_slot(runtime: &dyn TaskRuntime, context: &Context) -> SessionResult<()> {
+async fn clear_slot(
+    runtime: &dyn TaskRuntime,
+    woken: bool,
+    args: &JsonObject,
+    context: &Context,
+) -> SessionResult<()> {
     let conversation_id = runtime.conversation_id();
     let task_id = runtime.task_id();
+    let args = args.clone();
     let change: TaskCommitFn = Arc::new(move |tx, _current| {
+        let args = args.clone();
         Box::pin(async move {
             let live = tx
                 .doc(&LIVE_DOC, DocOwner::Conversation(conversation_id), None)
                 .await?;
             let mut state: LiveState = crate::harness::types::read_state(&live)?;
-            if let Some(mut slot) = tool_slot_mut(&mut state, task_id) {
-                clear_progress(slot.progress());
+            if let Some(mut slot) = find_slot(&mut state, task_id) {
+                // A woken run keeps the details and diagnostics earlier runs
+                // left, as a park does.
+                if woken {
+                    clear_output(slot.progress());
+                } else {
+                    clear_progress(slot.progress());
+                }
+                slot.progress().status = ToolSlotStatus::Running;
+                if let FoundSlot::Nested(nested) = slot {
+                    nested.arguments = args.clone();
+                }
             }
             crate::harness::types::write_state(&live, &state)?;
             Ok(None)
@@ -2202,7 +2782,13 @@ fn check_key(key: &str) -> Result<(), String> {
 struct ToolApi {
     runtime: Arc<dyn TaskRuntime>,
     call_id: String,
-    env: Option<Arc<dyn crate::env::types::ExecutionEnv>>,
+    /// What this run started from after a park.
+    resumed: Resumed,
+    /// The parks the wrapped base returned in this run (`BASE_PARKS`).
+    base_parks: ParkCarrier,
+    /// Built for this call, so a rerun after recovery gets the conversation's
+    /// environment at that time.
+    env: Arc<Mutex<Option<Arc<dyn crate::env::types::ExecutionEnv>>>>,
     reported: Arc<Mutex<Reported>>,
     progress: crate::harness::output::Progress,
     admissions: Arc<AdmissionTracker>,
@@ -2213,36 +2799,25 @@ struct ToolApi {
 }
 
 impl ToolApi {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        runtime: &dyn TaskRuntime,
-        call_id: String,
-        reported: Arc<Mutex<Reported>>,
-        env: Option<Arc<dyn crate::env::types::ExecutionEnv>>,
-        progress: crate::harness::output::Progress,
-        admissions: Arc<AdmissionTracker>,
-        sequence: Arc<AtomicUsize>,
-        resumes: bool,
-    ) -> Self {
-        Self {
-            runtime: runtime.handle(),
-            call_id,
-            env,
-            reported,
-            progress,
-            admissions,
-            sequence,
-            resumes,
-            made_nested: AtomicBool::new(false),
-        }
-    }
-
     fn assert_live(&self) -> Result<(), String> {
         if self.admissions.is_ended() {
             Err(format!("Tool call {} has settled", self.call_id))
         } else {
             Ok(())
         }
+    }
+
+    /// The next position, for a nested call made without a key; after a wake
+    /// a position may mean another call, so a key is required.
+    fn default_key(&self) -> Result<String, SessionError> {
+        if self.resumed.wake.is_some() {
+            return Err(SessionError::message(format!(
+                "Tool call {} needs explicit keys after a wake",
+                self.call_id
+            )));
+        }
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(sequence.to_string())
     }
 }
 
@@ -2260,6 +2835,18 @@ impl ToolExecutionApi for ToolApi {
         &self.call_id
     }
 
+    fn wake(&self) -> Option<&WakeReason> {
+        self.resumed.wake.as_ref()
+    }
+
+    fn checkpoint(&self) -> Option<&JsonValue> {
+        self.resumed.checkpoint.as_ref()
+    }
+
+    fn base_parks(&self) -> Option<Arc<Mutex<Vec<ToolPark>>>> {
+        Some(Arc::clone(&self.base_parks))
+    }
+
     fn registry(&self) -> Arc<dyn RegistrySnapshot> {
         self.runtime.registry()
     }
@@ -2273,7 +2860,17 @@ impl ToolExecutionApi for ToolApi {
     }
 
     fn env(&self) -> Option<Arc<dyn crate::env::types::ExecutionEnv>> {
-        self.env.clone()
+        self.env.lock().ok().and_then(|env| env.clone())
+    }
+
+    async fn read_signal(
+        &self,
+        token: &SignalToken,
+        key: &str,
+        context: &Context,
+    ) -> Result<Option<SignalState>, SessionError> {
+        self.assert_live().map_err(SessionError::message)?;
+        self.runtime.read_signal(token, key, context).await
     }
 
     fn now(&self) -> Result<f64, SessionError> {
@@ -2403,34 +3000,78 @@ impl ToolExecutionApi for ToolApi {
         ownership: TaskOwnership,
         background: bool,
         abandon_on_restart: Option<bool>,
+        key: Option<String>,
         context: &Context,
     ) -> Result<TaskId, SessionError> {
         self.assert_live().map_err(SessionError::message)?;
-        let abandon_on_restart = abandon_on_restart
+        if let Some(key) = &key {
+            check_key(key).map_err(SessionError::message)?;
+        } else if self.resumed.wake.is_some() {
+            return Err(SessionError::message(format!(
+                "Tool call {} needs explicit keys after a wake",
+                self.call_id
+            )));
+        }
+        let child_abandon = abandon_on_restart
             .unwrap_or(matches!(ownership, TaskOwnership::Task(_)) && !self.resumes);
         let conversation_id = self.runtime.conversation_id();
         let kind = definition.name().to_string();
         let version = definition.version();
         let checkpoint = definition.initial();
+        let task_id = self.runtime.task_id();
+        let call_id = self.call_id.clone();
         let change: ToolCommitFn = Arc::new(move |tx| {
             let kind = kind.clone();
             let input = input.clone();
             let checkpoint = checkpoint.clone();
+            let key = key.clone();
+            let call_id = call_id.clone();
             Box::pin(async move {
-                let task = tx
-                    .create_task(TaskCreate {
-                        kind,
-                        version,
-                        input,
-                        checkpoint,
-                        ownership,
-                        conversation_id: Some(conversation_id),
-                        background,
-                        abandon_on_restart,
-                        trace: Default::default(),
-                        links: Vec::new(),
-                    })
+                let create = || TaskCreate {
+                    kind: kind.clone(),
+                    version,
+                    input: input.clone(),
+                    checkpoint: checkpoint.clone(),
+                    ownership,
+                    conversation_id: Some(conversation_id),
+                    background,
+                    abandon_on_restart: child_abandon,
+                    trace: Default::default(),
+                    links: Vec::new(),
+                };
+                let Some(key) = key else {
+                    let task = tx.create_task(create()).await?;
+                    return Ok(JsonValue::from(task.get()));
+                };
+                // Opened, or created empty for a key not used yet.
+                let draft = tx
+                    .doc(
+                        &NESTED_CALL_DOC,
+                        DocOwner::TaskFamily(task_id, key.as_str()),
+                        None,
+                    )
                     .await?;
+                let mut member: NestedCallState = crate::harness::types::read_state(&draft)?;
+                if let Some(existing) = member.task_id {
+                    let record = if member.kind == Some(NestedCallKind::Task) {
+                        tx.task(existing).await?
+                    } else {
+                        None
+                    };
+                    let same = record.as_ref().is_some_and(|record| {
+                        record.kind == kind && crate::harness::json_equal(&record.input, &input)
+                    });
+                    if !same {
+                        return Err(SessionError::message(format!(
+                            "Key {key} of tool call {call_id} was already used for another call or task"
+                        )));
+                    }
+                    return Ok(JsonValue::from(existing.get()));
+                }
+                let task = tx.create_task(create()).await?;
+                member.kind = Some(NestedCallKind::Task);
+                member.task_id = Some(task);
+                crate::harness::types::write_state(&draft, &member)?;
                 Ok(JsonValue::from(task.get()))
             })
         });
@@ -2472,16 +3113,24 @@ impl ToolExecutionApi for ToolApi {
         context: &Context,
         options: crate::harness::types::NestedCallOptions,
     ) -> Result<crate::harness::types::NestedToolExecutionResult, SessionError> {
+        let nested = self.start_tool(name, args, context, options).await?;
+        nested.result(context).await
+    }
+
+    async fn start_tool(
+        &self,
+        name: &str,
+        args: JsonObject,
+        context: &Context,
+        options: crate::harness::types::NestedCallOptions,
+    ) -> Result<NestedToolCall, SessionError> {
         self.assert_live().map_err(SessionError::message)?;
         let key = match &options.key {
             Some(key) => {
                 check_key(key).map_err(SessionError::message)?;
                 key.clone()
             }
-            None => {
-                let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-                sequence.to_string()
-            }
+            None => self.default_key()?,
         };
         context.telemetry().add_link(serde_json::json!({
             "task.id": self.runtime.task_id().get(),
@@ -2510,21 +3159,38 @@ impl ToolExecutionApi for ToolApi {
         .await;
         drop(admission);
         let id = started?;
-        let settled = self.runtime.wait_for_task(id, context).await?;
-        let stored = self
-            .runtime
-            .snapshot(
-                &NESTED_CALL_DOC,
-                DocOwner::TaskFamily(self.runtime.task_id(), key.as_str()),
-                context,
-            )
-            .await?
-            .and_then(|value| value.get("result").cloned())
-            .and_then(|value| {
-                serde_json::from_value::<crate::harness::types::NestedToolExecutionResult>(value)
-                    .ok()
-            });
-        Ok(stored.unwrap_or_else(|| fallback_result(id, name, &settled.record.state)))
+        let runtime = Arc::clone(&self.runtime);
+        let task_id = self.runtime.task_id();
+        let name = name.to_string();
+        Ok(NestedToolCall {
+            task_id: id,
+            result: Arc::new(move |context: &Context| {
+                let runtime = Arc::clone(&runtime);
+                let key = key.clone();
+                let name = name.clone();
+                let context = context.clone();
+                Box::pin(async move {
+                    let settled = runtime.wait_for_task(id, &context).await?;
+                    let stored = runtime
+                        .snapshot(
+                            &NESTED_CALL_DOC,
+                            DocOwner::TaskFamily(task_id, key.as_str()),
+                            &context,
+                        )
+                        .await?
+                        .and_then(|value| value.get("result").cloned())
+                        .and_then(|value| {
+                            serde_json::from_value::<
+                                crate::harness::types::NestedToolExecutionResult,
+                            >(value)
+                            .ok()
+                        });
+                    // A copy the tool may change; a nested call the scheduler
+                    // faulted or orphaned stored none.
+                    Ok(stored.unwrap_or_else(|| fallback_result(id, &name, &settled.record.state)))
+                })
+            }),
+        })
     }
 }
 
@@ -2544,7 +3210,12 @@ mod tests {
         assert_eq!(
             abort_text(
                 Some("restart"),
-                Some(&serde_json::json!({ "phase": "execute" })),
+                Some(&ToolCheckpoint::Execute {
+                    arguments: JsonObject::new(),
+                    replay: "unsafe".to_string(),
+                    wake: None,
+                    checkpoint: None,
+                }),
                 "bash"
             ),
             (
@@ -2553,11 +3224,7 @@ mod tests {
             )
         );
         assert_eq!(
-            abort_text(
-                Some("restart"),
-                Some(&serde_json::json!({ "phase": "call" })),
-                "bash"
-            ),
+            abort_text(Some("restart"), Some(&ToolCheckpoint::Call), "bash"),
             (
                 "abandoned",
                 "Tool bash was not started: its caller ended with a restart".to_string()
@@ -2565,8 +3232,28 @@ mod tests {
         );
         assert_eq!(
             abort_text(
+                Some("restart"),
+                Some(&ToolCheckpoint::Parked {
+                    arguments: JsonObject::new(),
+                    replay: "unsafe".to_string(),
+                    checkpoint: None,
+                }),
+                "bash"
+            ),
+            (
+                "abandoned",
+                "Tool bash was parked: its caller ended with a restart".to_string()
+            )
+        );
+        assert_eq!(
+            abort_text(
                 None,
-                Some(&serde_json::json!({ "phase": "execute" })),
+                Some(&ToolCheckpoint::Execute {
+                    arguments: JsonObject::new(),
+                    replay: "unsafe".to_string(),
+                    wake: None,
+                    checkpoint: None,
+                }),
                 "bash"
             ),
             ("aborted", "Tool bash was aborted".to_string())

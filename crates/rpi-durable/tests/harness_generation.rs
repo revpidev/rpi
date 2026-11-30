@@ -1334,7 +1334,7 @@ struct EchoTool;
 
 #[async_trait]
 impl ToolExecute for EchoTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,
@@ -1809,7 +1809,7 @@ struct ControlledTool {
 
 #[async_trait]
 impl ToolExecute for ControlledTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,
@@ -2096,7 +2096,7 @@ struct BlockingTool {
 
 #[async_trait]
 impl ToolExecute for BlockingTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,
@@ -2515,7 +2515,7 @@ struct PictureTool;
 
 #[async_trait]
 impl ToolExecute for PictureTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,

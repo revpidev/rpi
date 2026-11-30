@@ -28,7 +28,7 @@ struct InnerTool {
 
 #[async_trait]
 impl ToolExecute for InnerTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,

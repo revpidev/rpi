@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -705,6 +706,13 @@ pub trait TaskRuntime: Send + Sync {
     fn handle(&self) -> Arc<dyn TaskRuntime>;
     /// The Harness clock; rejects once the invocation ended.
     fn now(&self) -> SessionResult<f64>;
+    /// Cancelled once the Harness running the task closes, or its Session
+    /// fails, unlike [`TaskRuntime::signal`], which an abort mark aborts too:
+    /// for cleanup a run does after its own abort mark, such as a tool's
+    /// `cancel`. The default never cancels.
+    fn close_signal(&self) -> CancellationToken {
+        CancellationToken::new()
+    }
     /// Forward a non-fatal failure; rejects once the invocation ended.
     fn report(&self, message: String) -> SessionResult<()>;
     /// Forward a fixed-field report about this task.
@@ -899,6 +907,87 @@ pub struct ToolExecutionResult {
     pub control: Option<ToolControl>,
 }
 
+/// What `execute()` returns instead of a result to park the call (spec
+/// suspendable §4; upstream `ToolPark<C>`, tagged by `kind`): kind `sleep`
+/// until `until`, for `signals`, or both; or kind `wait` for tasks the call's
+/// task owns (`on`). The call holds no invocation meanwhile, then runs
+/// `execute()` again with the same arguments, `api.wake` saying why, and
+/// `api.checkpoint` set to `checkpoint`. A park carries no result field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ToolPark {
+    /// Sleep until `until` (when set), or one of `signals` holds a value.
+    Sleep {
+        /// What the next run reads as `api.checkpoint`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<JsonValue>,
+        /// Deadline on the Harness clock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<f64>,
+        /// Signal keys the sleep wakes on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signals: Option<Vec<SignalKey>>,
+    },
+    /// Wait for the owned tasks in `on`.
+    Wait {
+        /// What the next run reads as `api.checkpoint`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<JsonValue>,
+        /// Tasks the call's task owns.
+        on: Vec<TaskId>,
+        /// How the wait reacts to endings (`any` resumes once one is terminal).
+        policy: JoinPolicy,
+    },
+}
+
+impl ToolPark {
+    /// The park's tag (`"sleep"` / `"wait"`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ToolPark::Sleep { .. } => "sleep",
+            ToolPark::Wait { .. } => "wait",
+        }
+    }
+
+    /// The checkpoint the next run reads as `api.checkpoint`.
+    pub fn checkpoint(&self) -> Option<&JsonValue> {
+        match self {
+            ToolPark::Sleep { checkpoint, .. } | ToolPark::Wait { checkpoint, .. } => {
+                checkpoint.as_ref()
+            }
+        }
+    }
+}
+
+/// What a tool's `execute()` returns: a result, or a park (upstream
+/// `ToolExecutionResult | ToolPark`, told apart by `kind`). Code that calls a
+/// tool's `execute()` itself, such as a wrapper or a test, handles parks.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // the result is the common case; boxing it would change every tool
+pub enum ToolReturned {
+    /// The call's result.
+    Result(ToolExecutionResult),
+    /// The call parks; `execute()` runs again once woken.
+    Park(ToolPark),
+}
+
+impl From<ToolExecutionResult> for ToolReturned {
+    fn from(result: ToolExecutionResult) -> Self {
+        ToolReturned::Result(result)
+    }
+}
+
+impl ToolReturned {
+    /// Whether `execute()` returned a park rather than a result.
+    pub fn is_park(&self) -> bool {
+        matches!(self, ToolReturned::Park(_))
+    }
+}
+
 /// Result of a nested call, as `executeTool()` returns it. Programs read
 /// `structured_output`; the output for the model is not kept, and `control`
 /// does not apply.
@@ -947,16 +1036,56 @@ pub enum OutputRetain {
 /// Failure surface of one tool execution.
 pub type ToolExecuteError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Executable tool body (upstream `ToolRegistration.execute`).
+/// Executable tool body (upstream `ToolRegistration.execute`/`cancel`). The
+/// `Any` bound lets the Harness tell a wrapper's composite from a base tool
+/// (see `crate::harness::parks::wrap_composite`).
+///
+/// FORM: upstream's single `execute(): Promise<ToolExecutionResult | ToolPark>`
+/// is split so a tool that never parks implements only
+/// [`ToolExecute::execute_result`], the result-only body, and takes the
+/// default [`ToolExecute::execute`], which returns the union [`ToolReturned`].
+/// A tool that parks overrides `execute` (and may leave `execute_result` at its
+/// default, which the Harness never calls for it). A wrapper built on a base
+/// overrides `execute` and calls the base's `execute`, so a base's park
+/// passes through unchanged.
 #[async_trait]
-pub trait ToolExecute: Send + Sync {
-    /// Execute one call.
+pub trait ToolExecute: Send + Sync + std::any::Any {
+    /// Execute one call: a result, or a park the Harness wakes the call for.
     async fn execute(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,
         context: &Context,
-    ) -> Result<ToolExecutionResult, ToolExecuteError>;
+    ) -> Result<ToolReturned, ToolExecuteError> {
+        Ok(ToolReturned::Result(
+            self.execute_result(args, api, context).await?,
+        ))
+    }
+
+    /// The result-only body of `execute()`: the default `execute` wraps it. A
+    /// tool that parks overrides `execute` and may leave this as its default.
+    async fn execute_result(
+        &self,
+        _args: JsonObject,
+        _api: &dyn ToolExecutionApi,
+        _context: &Context,
+    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+        Err("ToolExecute: neither execute nor execute_result is implemented".into())
+    }
+
+    /// Clean up the external work of a call that parked, when it is aborted
+    /// while no code of the tool runs (spec suspendable §4.2): `api.checkpoint`
+    /// is the last park's, `api.wake` undefined, and it starts no nested calls
+    /// or tasks. May run more than once, so idempotent. A throw is reported
+    /// and the call still ends. The default does nothing.
+    async fn cancel(
+        &self,
+        _args: JsonObject,
+        _api: &dyn ToolExecutionApi,
+        _context: &Context,
+    ) -> Result<(), ToolExecuteError> {
+        Ok(())
+    }
 }
 
 /// Exponential/linear bounds retained for a tool's running output.
@@ -1046,6 +1175,17 @@ pub struct ToolRegistration {
     pub deferred: bool,
     /// Executable body.
     pub execute: Arc<dyn ToolExecute>,
+}
+
+impl ToolRegistration {
+    /// A copy whose `execute` is `execute` (the base's park recorder, or the
+    /// composite marker).
+    pub(crate) fn with_execute(&self, execute: Arc<dyn ToolExecute>) -> Self {
+        Self {
+            execute,
+            ..self.clone()
+        }
+    }
 }
 
 impl std::fmt::Debug for ToolRegistration {
@@ -2472,11 +2612,44 @@ pub struct NestedCallParent {
 #[derive(Debug, Clone, Default)]
 pub struct NestedCallOptions {
     /// Explicit key; by default the call's position among this invocation's
-    /// nested calls (`1`, `2`, ...).
+    /// nested calls (`1`, `2`, ...). After a wake (`api.wake` set) the same
+    /// position may mean another call, so a key is required.
     pub key: Option<String>,
     /// `false`: commit no running output, details, or diagnostics to the
     /// nested call's slot, only its status.
     pub progress: Option<bool>,
+}
+
+/// A nested call started without waiting for it ([`ToolExecutionApi::start_tool`],
+/// upstream `executeTool()` with `wait: false`).
+#[derive(Clone)]
+pub struct NestedToolCall {
+    /// The nested call's tool task, for a park's `wait.on`.
+    pub task_id: TaskId,
+    /// Waits for the stored result once the nested call is terminal.
+    pub result: Arc<
+        dyn Fn(&Context) -> BoxFuture<'static, SessionResult<NestedToolExecutionResult>>
+            + Send
+            + Sync,
+    >,
+}
+
+impl NestedToolCall {
+    /// The stored result once the nested call is terminal; otherwise waits for it.
+    pub async fn result(
+        &self,
+        context: &Context,
+    ) -> Result<NestedToolExecutionResult, SessionError> {
+        (self.result)(context).await
+    }
+}
+
+impl std::fmt::Debug for NestedToolCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NestedToolCall")
+            .field("task_id", &self.task_id)
+            .finish()
+    }
 }
 
 /// Output retained so far by a running tool, as the model will see it.
@@ -2563,12 +2736,39 @@ pub trait ToolExecutionApi: Send + Sync {
     fn conversation_id(&self) -> ConversationId;
     /// Provider call ID.
     fn call_id(&self) -> &str;
+    /// Why this run started after a park; `None` on a fresh call, and in
+    /// `cancel`.
+    fn wake(&self) -> Option<&WakeReason> {
+        None
+    }
+    /// What the call last parked with; `None` on a fresh call or after a park
+    /// without one.
+    fn checkpoint(&self) -> Option<&JsonValue> {
+        None
+    }
+    /// The parks the wrapped base returned in this run, for the Harness's
+    /// wrapper check (`crate::harness::parks`); `None` for an api that
+    /// carries none.
+    fn base_parks(&self) -> Option<Arc<Mutex<Vec<ToolPark>>>> {
+        None
+    }
     /// The tool task's phase snapshot.
     fn registry(&self) -> Arc<dyn RegistrySnapshot>;
     /// The calling conversation's agent.
     async fn agent(&self, context: &Context) -> Result<Agent, SessionError>;
     /// pi-ai model catalog.
     fn models(&self) -> Models;
+    /// A signal key's committed state in this call's task, as `TaskRuntime::read_signal()`.
+    async fn read_signal(
+        &self,
+        _token: &SignalToken,
+        _key: &str,
+        _context: &Context,
+    ) -> Result<Option<SignalState>, SessionError> {
+        Err(SessionError::message(
+            "read_signal is unsupported by this tool api",
+        ))
+    }
     /// Environment built for this call, if any.
     fn env(&self) -> Option<Arc<dyn ExecutionEnv>>;
     /// The Harness clock (`HarnessOptions.now`), for times a rerun after a
@@ -2602,6 +2802,12 @@ pub trait ToolExecutionApi: Send + Sync {
     ) -> Result<JsonValue, SessionError>;
     /// Create a task in one commit. A task-owned child of a tool that is not
     /// replay-safe defaults to `abandonOnRestart`; an explicit value wins.
+    /// With a `key`, validated like a nested call's, the task is recorded
+    /// under it in the same commit, and a later call with the key, in this
+    /// run, a rerun, or a run after a wake, returns that task; another task
+    /// kind, other input, or a key a nested call uses fails. After a wake
+    /// (`wake` set) a key is required.
+    #[allow(clippy::too_many_arguments)]
     async fn create_task(
         &self,
         definition: AnyTask,
@@ -2609,6 +2815,7 @@ pub trait ToolExecutionApi: Send + Sync {
         ownership: TaskOwnership,
         background: bool,
         abandon_on_restart: Option<bool>,
+        key: Option<String>,
         context: &Context,
     ) -> Result<TaskId, SessionError>;
     /// Read a committed task record (upstream `api.getTask`).
@@ -2630,6 +2837,10 @@ pub trait ToolExecutionApi: Send + Sync {
         context: &Context,
     ) -> Result<Option<Arc<dyn ConversationHandle>>, SessionError>;
     /// Run tool `name` as a nested call of this one and wait for its result.
+    /// Awaiting a nested call holds this call's invocation for as long as it
+    /// takes, also while it is parked; a tool that starts calls with
+    /// [`ToolExecutionApi::start_tool`] and parks on their tasks
+    /// (`ToolPark::Wait { on }`) lets the Session go idle instead.
     async fn execute_tool(
         &self,
         name: &str,
@@ -2637,4 +2848,19 @@ pub trait ToolExecutionApi: Send + Sync {
         context: &Context,
         options: NestedCallOptions,
     ) -> Result<NestedToolExecutionResult, SessionError>;
+    /// As `execute_tool`, but returns once the nested call is started or
+    /// found, with a handle to its result (upstream `wait: false`). Rejects
+    /// once `execute()` has returned, when this call is aborted, or when the
+    /// Harness closes.
+    async fn start_tool(
+        &self,
+        _name: &str,
+        _args: JsonObject,
+        _context: &Context,
+        _options: NestedCallOptions,
+    ) -> Result<NestedToolCall, SessionError> {
+        Err(SessionError::message(
+            "start_tool is unsupported by this tool api",
+        ))
+    }
 }

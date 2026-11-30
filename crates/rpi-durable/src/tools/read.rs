@@ -101,7 +101,7 @@ struct ReadTool {
 
 #[async_trait]
 impl ToolExecute for ReadTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

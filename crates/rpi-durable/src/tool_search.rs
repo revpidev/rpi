@@ -69,7 +69,7 @@ struct ToolSearchTool;
 
 #[async_trait]
 impl ToolExecute for ToolSearchTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

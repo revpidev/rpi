@@ -23,7 +23,7 @@ use rpi_durable::env::node::{NodeExecutionEnv, NodeExecutionEnvOptions};
 use rpi_durable::env::types::ExecutionEnv;
 use rpi_durable::harness::{
     Extension, NestedToolExecutionResult, ToolCaller, ToolExecute, ToolExecuteError,
-    ToolExecutionApi, ToolExecutionResult, ToolRegistration, ToolReplay,
+    ToolExecutionApi, ToolExecutionResult, ToolRegistration, ToolReplay, ToolReturned,
 };
 use rpi_durable::ids::TaskId;
 use rpi_durable::session::DocOwner;
@@ -73,7 +73,7 @@ struct ReplayTool {
 
 #[async_trait]
 impl ToolExecute for ReplayTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -181,12 +181,14 @@ struct CountingRead {
 
 #[async_trait]
 impl ToolExecute for CountingRead {
+    // A wrapper: it passes the api to its base unchanged and returns what the
+    // base returned, a park included.
     async fn execute(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,
         context: &Context,
-    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+    ) -> Result<ToolReturned, ToolExecuteError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.execute.execute(args, api, context).await
     }
@@ -852,7 +854,7 @@ struct FirstRunHoldTool {
 
 #[async_trait]
 impl ToolExecute for FirstRunHoldTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,

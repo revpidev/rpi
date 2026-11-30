@@ -22,7 +22,7 @@ struct WriteTool;
 
 #[async_trait]
 impl ToolExecute for WriteTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: crate::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,

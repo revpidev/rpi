@@ -285,7 +285,7 @@ struct ClassifyTool {
 
 #[async_trait]
 impl ToolExecute for ClassifyTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -331,7 +331,7 @@ struct GenerateImagesTool {
 
 #[async_trait]
 impl ToolExecute for GenerateImagesTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

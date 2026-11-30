@@ -304,7 +304,7 @@ struct BashTool {
 
 #[async_trait]
 impl ToolExecute for BashTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -356,7 +356,7 @@ const POWERSHELL_ARGS: [&str; 5] = [
 
 #[async_trait]
 impl ToolExecute for PowerShellTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

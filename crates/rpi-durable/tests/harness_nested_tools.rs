@@ -95,7 +95,7 @@ struct InnerTool {
 
 #[async_trait]
 impl ToolExecute for InnerTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -114,7 +114,7 @@ struct OuterTool;
 
 #[async_trait]
 impl ToolExecute for OuterTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -278,7 +278,7 @@ struct TextTool;
 
 #[async_trait]
 impl ToolExecute for TextTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -290,7 +290,7 @@ impl ToolExecute for TextTool {
 }
 
 #[test]
-fn a_version_one_tool_task_migrates_to_a_model_issued_v3_task() {
+fn a_version_one_tool_task_migrates_to_a_model_issued_v4_task() {
     use rpi_durable::harness::{TaskDefinition, ToolTask};
 
     let task = ToolTask;
@@ -305,7 +305,7 @@ fn a_version_one_tool_task_migrates_to_a_model_issued_v3_task() {
         migrated.input,
         serde_json::json!({ "kind": "model", "assistant": 7, "callId": "c1" })
     );
-    assert_eq!(task.version(), 3);
+    assert_eq!(task.version(), 4);
 }
 
 #[test]
@@ -803,7 +803,7 @@ async fn v1_migration_nested_replay_then_sleep_is_one_chain() {
         1,
         "the journal answered the nested call"
     );
-    assert_eq!(settled.record.version, 3, "the v1 task migrated to v3");
+    assert_eq!(settled.record.version, 4, "the v1 task migrated to v4");
     assert!(matches!(
         settled.record.input,
         JsonValue::Object(ref input) if input.get("kind").and_then(JsonValue::as_str) == Some("model")
@@ -909,7 +909,7 @@ async fn end_to_end_v1_migration_nested_and_sleep() {
     struct Outer;
     #[async_trait]
     impl ToolExecute for Outer {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             api: &dyn ToolExecutionApi,
@@ -1051,7 +1051,7 @@ async fn end_to_end_v1_migration_nested_and_sleep() {
         .wait_for_task(tool_task, &context())
         .await
         .expect("tool task");
-    assert_eq!(tool.record.version, 3, "v1 task migrated");
+    assert_eq!(tool.record.version, 4, "v1 task migrated");
     assert!(matches!(tool.record.state, TaskState::Terminal { .. }));
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let sleep = harness
@@ -1150,7 +1150,7 @@ async fn concurrent_codemode_calls_replay_in_delivery_order() {
 
     #[async_trait]
     impl ToolExecute for GateTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             _api: &dyn ToolExecutionApi,
@@ -1338,7 +1338,7 @@ async fn multiple_out_of_order_replay_waiters_are_rejected() {
     }
     #[async_trait]
     impl ToolExecute for SlowTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             api: &dyn ToolExecutionApi,
@@ -1498,7 +1498,7 @@ async fn assert_crash_window_replay(underway: bool, replay_empty_calls: bool) {
 
     #[async_trait]
     impl ToolExecute for WindowTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             api: &dyn ToolExecutionApi,
@@ -1862,7 +1862,7 @@ struct CreateChildTool {
 
 #[async_trait]
 impl ToolExecute for CreateChildTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         api: &dyn ToolExecutionApi,
@@ -1879,6 +1879,7 @@ impl ToolExecute for CreateChildTool {
                 ownership,
                 false,
                 self.abandon_on_restart,
+                None,
                 context,
             )
             .await?;
@@ -1994,7 +1995,7 @@ async fn deeply_nested_slots_keep_the_direct_parent_call_id() {
     struct LeafTool;
     #[async_trait]
     impl ToolExecute for LeafTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             _api: &dyn ToolExecutionApi,
@@ -2010,7 +2011,7 @@ async fn deeply_nested_slots_keep_the_direct_parent_call_id() {
     }
     #[async_trait]
     impl ToolExecute for MiddleTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             api: &dyn ToolExecutionApi,
@@ -2027,7 +2028,7 @@ async fn deeply_nested_slots_keep_the_direct_parent_call_id() {
     struct OuterTool;
     #[async_trait]
     impl ToolExecute for OuterTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             api: &dyn ToolExecutionApi,
@@ -2099,7 +2100,7 @@ async fn deeply_nested_slots_keep_the_direct_parent_call_id() {
 struct ImageResultTool;
 #[async_trait]
 impl ToolExecute for ImageResultTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -2121,7 +2122,7 @@ impl ToolExecute for ImageResultTool {
 struct MultiResultTool;
 #[async_trait]
 impl ToolExecute for MultiResultTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -2147,7 +2148,7 @@ impl ToolExecute for MultiResultTool {
 struct EmptyResultTool;
 #[async_trait]
 impl ToolExecute for EmptyResultTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,

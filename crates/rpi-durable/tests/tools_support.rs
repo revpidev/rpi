@@ -212,6 +212,7 @@ impl ToolExecutionApi for FakeApi {
         _ownership: rpi_durable::session::TaskOwnership,
         _background: bool,
         _abandon_on_restart: Option<bool>,
+        _key: Option<String>,
         _context: &Context,
     ) -> Result<TaskId, SessionError> {
         unimplemented!("create_task is not used by the tool tests")
@@ -279,7 +280,17 @@ pub async fn run_tool_with_api(
 ) {
     let context = rpi_durable::chord::context::BACKGROUND_CONTEXT.clone();
     let args: JsonObject = args.as_object().cloned().unwrap_or_default();
-    let result = tool.execute.execute(args, &api, &context).await;
+    // A test calls the tool's `execute()` itself, so it handles parks: a
+    // park here is a failure of the fixture, not a result.
+    let result = match tool.execute.execute(args, &api, &context).await {
+        Ok(rpi_durable::harness::ToolReturned::Result(result)) => Ok(result),
+        Ok(rpi_durable::harness::ToolReturned::Park(park)) => Err(format!(
+            "the tool parked ({}) where the fixture expected a result",
+            park.kind()
+        )
+        .into()),
+        Err(error) => Err(error),
+    };
     let output = api.output_text();
     let diagnostics = api.diagnostic_list();
     (result, output, diagnostics)

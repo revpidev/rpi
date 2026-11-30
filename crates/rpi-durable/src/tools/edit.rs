@@ -126,7 +126,7 @@ struct EditTool;
 
 #[async_trait]
 impl ToolExecute for EditTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

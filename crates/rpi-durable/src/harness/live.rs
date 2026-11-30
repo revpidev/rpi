@@ -122,9 +122,26 @@ pub enum ToolSlotStatus {
     Pending,
     /// Running.
     Running,
+    /// Parked in a sleep (spec suspendable §4.2); the slot holds no output.
+    Sleeping,
+    /// Parked on tasks; the slot holds no output.
+    Waiting,
     /// Terminal.
     #[default]
     Done,
+}
+
+impl ToolSlotStatus {
+    /// The serialized status name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolSlotStatus::Pending => "pending",
+            ToolSlotStatus::Running => "running",
+            ToolSlotStatus::Sleeping => "sleeping",
+            ToolSlotStatus::Waiting => "waiting",
+            ToolSlotStatus::Done => "done",
+        }
+    }
 }
 
 /// Durable backoff before the next attempt.
@@ -490,6 +507,39 @@ pub fn remove_compaction_status(live: &DocDraft, task_id: TaskId) -> SessionResu
     write_state(live, &state)
 }
 
+/// The slot of tool task `task_id`, model-issued or nested, mutably, with
+/// whose call it is (upstream `findSlot`).
+pub fn find_slot<'a>(state: &'a mut LiveState, task_id: TaskId) -> Option<FoundSlot<'a>> {
+    tool_slot_mut(state, task_id).map(|slot| match slot {
+        LiveSlot::Model(slot) => FoundSlot::Model(slot),
+        LiveSlot::Nested(slot) => FoundSlot::Nested(slot),
+    })
+}
+
+/// A tool task's slot in `pi.live`, told apart by whose call it is.
+#[derive(Debug)]
+pub enum FoundSlot<'a> {
+    /// A model-issued call's.
+    Model(&'a mut ToolSlot),
+    /// A nested call's.
+    Nested(&'a mut NestedToolSlot),
+}
+
+impl<'a> FoundSlot<'a> {
+    /// Shared running presentation.
+    pub fn progress(&mut self) -> &mut SlotProgress {
+        match self {
+            FoundSlot::Model(slot) => &mut slot.progress,
+            FoundSlot::Nested(slot) => &mut slot.progress,
+        }
+    }
+
+    /// Whether this is a nested call's slot.
+    pub fn is_nested(&self) -> bool {
+        matches!(self, FoundSlot::Nested(_))
+    }
+}
+
 /// The slot of tool task `task_id` in the current round, if the round lists it.
 pub fn tool_slot(live: &DocDraft, task_id: TaskId) -> SessionResult<Option<ToolSlot>> {
     let state: LiveState = read_state(live)?;
@@ -638,11 +688,17 @@ pub fn finish_slot(slot: &mut ToolSlot, entry: Option<EntryId>) {
 /// Remove what a tool published while running; its result entry or a rerun
 /// replaces it.
 pub fn clear_progress(progress: &mut SlotProgress) {
+    clear_output(progress);
+    progress.details = None;
+    progress.diagnostics = None;
+}
+
+/// Remove a slot's running output only: a parked call, and its next run, keep
+/// its details and diagnostics (spec suspendable §4.2).
+pub fn clear_output(progress: &mut SlotProgress) {
     progress.output = None;
     progress.dropped_bytes = None;
     progress.dropped_lines = None;
-    progress.details = None;
-    progress.diagnostics = None;
 }
 
 /// Terminal outcome the scheduler writes itself.

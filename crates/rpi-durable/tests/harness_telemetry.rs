@@ -735,7 +735,7 @@ struct UnusedTool;
 
 #[async_trait]
 impl ToolExecute for UnusedTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: JsonObject,
         _api: &dyn ToolExecutionApi,

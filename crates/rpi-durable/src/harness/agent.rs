@@ -657,6 +657,40 @@ fn upsert<T>(items: &mut Vec<(String, T)>, key: String, value: T) {
     }
 }
 
+/// The extension that provides or wraps the tool named `name` (upstream
+/// `toolExtension`); the last one selected that does.
+pub fn tool_extension<'a>(agent: &'a Agent, name: &str) -> Option<&'a str> {
+    let mut found: Option<&str> = None;
+    for extension in &agent.extensions {
+        let provides = extension.tools.iter().any(|tool| tool.name() == name);
+        let wraps = extension
+            .wraps
+            .iter()
+            .any(|wrap| matches!(wrap, Wrap::Tool { tool, .. } if tool == name));
+        if provides || wraps {
+            found = Some(extension.name.as_str());
+        }
+    }
+    found
+}
+
+/// The extension that provides or wraps the section `key` (upstream
+/// `sectionExtension`); the last one selected that does.
+pub fn section_extension<'a>(agent: &'a Agent, key: &str) -> Option<&'a str> {
+    let mut found: Option<&str> = None;
+    for extension in &agent.extensions {
+        let provides = extension.sections.iter().any(|section| section.key == key);
+        let wraps = extension
+            .wraps
+            .iter()
+            .any(|wrap| matches!(wrap, Wrap::Section { key: section, .. } if section == key));
+        if provides || wraps {
+            found = Some(extension.name.as_str());
+        }
+    }
+    found
+}
+
 fn apply_wrap_tool(
     items: &mut Vec<(String, ToolRegistration)>,
     target: &str,
@@ -667,7 +701,10 @@ fn apply_wrap_tool(
     let Some(index) = items.iter().position(|(name, _)| name == target) else {
         return;
     };
-    let wrapped = wrap(items[index].1.clone());
+    // Wrappers never park: the composite is built over a copy of the base whose
+    // parks are recorded, so a park of the wrapper's own is refused (spec
+    // suspendable §9).
+    let wrapped = crate::harness::parks::wrap_composite(&items[index].1.clone(), wrap);
     if wrapped.name() != target {
         let renamed = wrapped.name().to_string();
         items.remove(index);
@@ -727,7 +764,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolExecute for NoopTool {
-        async fn execute(
+        async fn execute_result(
             &self,
             _args: JsonObject,
             _api: &dyn ToolExecutionApi,

@@ -27,7 +27,7 @@ struct ReportingTool;
 
 #[async_trait]
 impl ToolExecute for ReportingTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,

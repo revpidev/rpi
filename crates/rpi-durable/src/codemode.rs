@@ -1764,7 +1764,7 @@ fn cut(text: &str, max: usize) -> String {
 
 #[async_trait]
 impl ToolExecute for CodemodeTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         args: JsonObject,
         api: &dyn ToolExecutionApi,

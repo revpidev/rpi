@@ -27,6 +27,7 @@ pub mod inbox;
 pub mod json;
 pub mod live;
 pub mod output;
+pub mod parks;
 pub mod prompt;
 pub mod provider;
 pub mod registry;
@@ -79,6 +80,7 @@ pub use live::{
     settle_scheduler_outcome, tool_slot, tool_slot_mut, tool_slot_snapshot,
 };
 pub use output::{OutputBuffer, Progress, bound_output, sanitize_output};
+pub use parks::{ParkCarrier, is_composite, is_park, park_error, wrap_composite};
 pub use prompt::{plan_system_entries, render_sections, replay_sections};
 pub use provider::{PROVIDER_DOC, ProviderState, ensure_provider_session_id};
 pub use registry::{
@@ -92,31 +94,31 @@ pub use scheduler::{
 pub use submissions::{SubmissionHandle, Submissions, admit_submission, is_settled};
 pub use task_graph::{TaskGraph, TaskGraphNode, TaskGraphState, TaskGraphView, TaskGraphWatch};
 pub use tool::{
-    NESTED_CALL_DOC, NestedCallState, ToolCheckpoint, ToolTask, ToolTaskInput, ToolTaskResult,
-    append_tool_result, harness_error,
+    NESTED_CALL_DOC, NestedCallKind, NestedCallState, ToolCheckpoint, ToolTask, ToolTaskInput,
+    ToolTaskResult, append_tool_result, harness_error,
 };
 pub use transcript::{ConversationTranscript, EntryLoader, TranscriptItem, TranscriptView};
 pub use types::{
     AfterFailedRun, Agent, AgentChange, AgentState, AnyTask, AnyTaskDef, BeforeToolResult,
-    BlockedReason, CompactionPolicy, CompactionReason, CompactionResult, ContinueInput,
+    BlockedReason, BoxFuture, CompactionPolicy, CompactionReason, CompactionResult, ContinueInput,
     ContinueSubmissionDraft, Conversation, ConversationAbortOptions, ConversationCreateOptions,
-    ConversationHandle, ConversationInit, DeferredOption, DeferredWindow, EnvFactory, EnvTarget,
-    ExecutionEnv, Extension, ExtensionsChange, ExtensionsEdit, ExtensionsSelection,
-    GenerationHooks, Harness, HarnessInspection, HarnessOptions, HarnessSettings, HookApi,
-    HookHandlers, HookRegistration, InputEntry, InputOnAbort, InputSubmissionDraft, Migration,
-    ModelRef, ModelToolsChange, ModelToolsSelection, ModelsSource, NestedCallOptions,
-    NestedCallParent, NestedToolExecutionResult, NextTaskState, PromptInput, PromptRender,
-    PromptSection, ProviderRequest, QueueMode, Registry, RegistryError, RegistryListener,
-    RegistryReader, RegistrySnapshot, Report, ReportFn, ReportFrom, ReportInfo, ReportKind,
-    ReportTask, RequestMessages, RestartLimit, RetainedOutput, RootOptions, RunEndReason,
-    RunEndTask, RunEndTasks, RunSummary, RunningTask, Scheduling, SetTimer, Settings,
+    ConversationHandle, ConversationInit, DeferredOption, DeferredWindow, DiagnosticSeverity,
+    EnvFactory, EnvTarget, ExecutionEnv, Extension, ExtensionsChange, ExtensionsEdit,
+    ExtensionsSelection, GenerationHooks, Harness, HarnessInspection, HarnessOptions,
+    HarnessSettings, HookApi, HookHandlers, HookRegistration, InputEntry, InputOnAbort,
+    InputSubmissionDraft, Migration, ModelRef, ModelToolsChange, ModelToolsSelection, ModelsSource,
+    NestedCallOptions, NestedCallParent, NestedToolCall, NestedToolExecutionResult, NextTaskState,
+    PromptInput, PromptRender, PromptSection, ProviderRequest, QueueMode, Registry, RegistryError,
+    RegistryListener, RegistryReader, RegistrySnapshot, Report, ReportFn, ReportFrom, ReportInfo,
+    ReportKind, ReportTask, RequestMessages, RestartLimit, RetainedOutput, RootOptions,
+    RunEndReason, RunEndTask, RunEndTasks, RunSummary, RunningTask, Scheduling, SetTimer, Settings,
     SettingsSource, SettledSubmissionRecord, SettledTask, Submission, SubmissionAbort,
     SubmissionAbortResult, SubmissionDraft, TaskAbort, TaskCommitFn, TaskDefinition,
     TaskInspection, TaskInspectionState, TaskRuntime, TimerDisarm, TimerOptions, ToolCaller,
     ToolCommitFn, ToolControl, ToolDiagnostic, ToolExecute, ToolExecuteError, ToolExecutionApi,
-    ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolRegistration, ToolReplay,
-    ToolsChange, ToolsSelection, UserInput, Wake, WakeFn, WhenBusy, WhenIdle, Wrap,
-    WriteSubmissionDraft,
+    ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolPark, ToolRegistration,
+    ToolReplay, ToolReturned, ToolsChange, ToolsSelection, UserInput, Wake, WakeFn, WhenBusy,
+    WhenIdle, Wrap, WriteSubmissionDraft,
 };
 pub use usage::{USAGE_DOC, UsageBucket, UsageState, add_usage, add_usage_state, record_usage};
 pub use util::{WaitError, WaitFuture, Waiters, closed_error, scan_all};

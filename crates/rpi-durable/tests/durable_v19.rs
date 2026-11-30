@@ -410,7 +410,7 @@ struct BlockingTool {
 
 #[async_trait]
 impl ToolExecute for BlockingTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         api: &dyn ToolExecutionApi,
@@ -1278,7 +1278,7 @@ struct CountingExecute(Arc<AtomicUsize>);
 
 #[async_trait]
 impl ToolExecute for CountingExecute {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         _api: &dyn ToolExecutionApi,
@@ -1373,7 +1373,7 @@ struct CancellableTool;
 
 #[async_trait]
 impl ToolExecute for CancellableTool {
-    async fn execute(
+    async fn execute_result(
         &self,
         _args: rpi_durable::chord::json::JsonObject,
         _api: &dyn ToolExecutionApi,
