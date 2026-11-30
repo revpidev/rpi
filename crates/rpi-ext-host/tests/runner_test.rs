@@ -2288,6 +2288,95 @@ async fn runner_invalidate_unsubscribes_extension_event_bus_subscription() {
     );
 }
 
+/// V110-02 FR-G R1 (ADR-0051; rpi-docs v0.1.10 extensions design §2.3,
+/// R110-S18): the `task:subagent:lifecycle` channel of the `pi.events` bus is
+/// the additive host surface the rpi-subagents extension emits its foreground
+/// run phases on and other extensions subscribe to. The channel is
+/// host-owned (`EVENT_TASK_SUBAGENT_LIFECYCLE`), lives outside the `pi.on()`
+/// overload table, and the bus delivers a `started` payload from one
+/// extension's tool execution to another extension's handler on the same
+/// runtime.
+#[tokio::test]
+async fn task_subagent_lifecycle_channel_delivers_across_extensions() {
+    assert_eq!(
+        ext::EVENT_TASK_SUBAGENT_LIFECYCLE,
+        "task:subagent:lifecycle"
+    );
+    assert!(
+        !ext::ALL_EVENTS.contains(&ext::EVENT_TASK_SUBAGENT_LIFECYCLE),
+        "the bus channel is not a pi.on() ABI event"
+    );
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    let host = host_with(vec![
+        inline_ext("observer", move |api| {
+            let sink = sink.clone();
+            let _unsub = api
+                .events()
+                .on(
+                    ext::EVENT_TASK_SUBAGENT_LIFECYCLE,
+                    Arc::new(move |data| {
+                        sink.lock().unwrap().push(data);
+                    }),
+                )
+                .expect("events.on while active");
+            std::mem::forget(_unsub);
+        }),
+        inline_ext("subagents", |api| {
+            api.register_tool(ext::ToolDefinition {
+                name: "emit_lifecycle".to_owned(),
+                label: "emit_lifecycle".to_owned(),
+                description: "Emits a lifecycle phase on the bus".to_owned(),
+                prompt_snippet: None,
+                prompt_guidelines: None,
+                parameters: json!({"type": "object"}),
+                constrained_sampling: None,
+                render_shell: None,
+                prepare_arguments: None,
+                execution_mode: None,
+                execute: Arc::new(|_req, _ctx| {
+                    Box::pin(async { Ok(rpi_agent::types::AgentToolResult::default()) })
+                }),
+                render_call: None,
+                render_result: None,
+                exposure: Default::default(),
+                namespace: None,
+                annotations: None,
+                output_schema: None,
+                default_active: None,
+                prepare_loadout: None,
+                reaches_tools: None,
+            })
+            .expect("register emit_lifecycle");
+        }),
+    ])
+    .await;
+
+    // The subagents extension's run code emits through its own `pi.events`;
+    // the bus is the runtime's, so the observer's handler runs synchronously.
+    host.event_bus().emit(
+        ext::EVENT_TASK_SUBAGENT_LIFECYCLE,
+        json!({
+            "type": "task:subagent:lifecycle",
+            "phase": "started",
+            "runId": "run-1",
+            "agent": "reviewer",
+            "description": "review the parser"
+        }),
+    );
+    let received = received.lock().unwrap().clone();
+    assert_eq!(received.len(), 1, "{received:?}");
+    assert_eq!(received[0]["type"], "task:subagent:lifecycle");
+    assert_eq!(received[0]["phase"], "started");
+    assert_eq!(received[0]["runId"], "run-1");
+    assert_eq!(received[0]["agent"], "reviewer");
+    assert_eq!(received[0]["description"], "review the parser");
+    assert!(
+        received[0].get("prompt").is_none() && received[0].get("task").is_none(),
+        "the lifecycle payload never carries the prompt: {received:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // emitCacheWarmingDecision (#9668, c596d09d9; runner.ts:921-941)
 // ---------------------------------------------------------------------------

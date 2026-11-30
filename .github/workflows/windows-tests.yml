@@ -11,10 +11,15 @@ name: windows-tests
 # directory, trampoline launch) and both PowerShell installer suites under
 # PowerShell 7 and Windows PowerShell 5.1.
 #
-# `rpi-durable` is excluded from clippy and check: the experimental
-# durable crate never compiled on Windows (`node_watch.rs` uses the
-# unstable `MetadataExt::file_index`, tracked as a known issue in
-# rpi-docs plan/v0.1.9/known-issues.md) and is not on the default CLI path.
+# `rpi-durable` is excluded from the workspace clippy and check: the
+# experimental durable crate never compiled on Windows (`node_watch.rs` used
+# the unstable `MetadataExt::file_index`, KI-02 in rpi-docs
+# plan/v0.1.10/known-issues.md) and is not on the default CLI path. V110-02
+# replaced the call with a stable `GetFileInformationByHandle` shim whose
+# module type-checks for the Windows target on Linux
+# (`bash scripts/probe-windows-identity.sh`); the dedicated `rpi-durable`
+# step below is the first full compile of the crate on Windows and the
+# maintainer verification KI-02 asks for.
 #
 # Trigger: workflow_dispatch only (ADR-0042). It builds nothing for
 # distribution and uploads only logs; it never tags, packages or publishes.
@@ -54,6 +59,13 @@ jobs:
 
       - name: Check every target (locked)
         run: cargo check --workspace --exclude rpi-durable --all-targets --locked 2>&1 | Tee-Object -FilePath check.log; exit $LASTEXITCODE
+        shell: pwsh
+
+      # KI-02 (V110-02 FR-F R10): the durable crate's Windows compile. The
+      # identity shim is probed on Linux; this is the whole-crate check on a
+      # real Windows toolchain. Failure here means KI-02 stays open.
+      - name: Check rpi-durable on Windows (KI-02)
+        run: cargo check -p rpi-durable --lib --locked 2>&1 | Tee-Object -FilePath check-durable.log; exit $LASTEXITCODE
         shell: pwsh
 
       # The native-plugin fixture is the non-system DLL the loaded-library

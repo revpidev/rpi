@@ -147,6 +147,18 @@ pub const ALL_EVENTS: [&str; 43] = [
     EVENT_MODE_CHANGE,
 ];
 
+/// `task:subagent:lifecycle` (V110-02 FR-G R1; ADR-0051): the named
+/// channel of the `pi.events` extension bus on which the rpi-subagents
+/// extension reports foreground subagent runs — `{ type, phase:
+/// "started"|"completed"|"failed"|"aborted", runId, agent, description }`,
+/// never the task prompt (rpi-docs v0.1.10 extensions design §2.3, R110-S18).
+/// Additive: the bus is channel-agnostic, so the channel needs no ABI event
+/// slot and is deliberately NOT part of [`ALL_EVENTS`] (the `pi.on()`
+/// overload table keeps its 43 entries). Emission and wiring land with
+/// V110-04; this constant is the host-owned name other extensions subscribe
+/// to.
+pub const EVENT_TASK_SUBAGENT_LIFECYCLE: &str = "task:subagent:lifecycle";
+
 /// `session_before_*` events carry a `{ cancel?: boolean }` result and
 /// short-circuit on `cancel: true` (runner.ts:138-147, 779-786).
 pub fn is_session_before_event(event_type: &str) -> bool {

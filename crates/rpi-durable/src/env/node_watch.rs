@@ -466,12 +466,13 @@ impl Worker {
                 {
                     // Identity only: an ancestor's own timestamps change with
                     // every unrelated sibling.
+                    let (dev, ino) = identity_of(Path::new(&ancestor), &metadata);
                     snapshot.insert(
                         ancestor,
                         Entry {
                             kind,
-                            dev: dev_of(&metadata),
-                            ino: ino_of(&metadata),
+                            dev,
+                            ino,
                             size: 0,
                             mtime_ms: 0,
                             hash: None,
@@ -489,12 +490,13 @@ impl Worker {
             };
             if let Some(kind) = kind_of(&stats) {
                 let hash = self.hash_if_needed(&target.path, &stats).await;
+                let (dev, ino) = identity_of(Path::new(&target.path), &stats);
                 snapshot.insert(
                     target.path.clone(),
                     Entry {
                         kind,
-                        dev: dev_of(&stats),
-                        ino: ino_of(&stats),
+                        dev,
+                        ino,
                         size: if kind == EntryKind::Directory {
                             0
                         } else {
@@ -615,12 +617,13 @@ impl Worker {
                     // listing by another target.
                     if !snapshot.contains_key(&path) {
                         let hash = self.hash_if_needed(&path, &metadata).await;
+                        let (dev, ino) = identity_of(Path::new(&path), &metadata);
                         snapshot.insert(
                             path.clone(),
                             Entry {
                                 kind,
-                                dev: dev_of(&metadata),
-                                ino: ino_of(&metadata),
+                                dev,
+                                ino,
                                 size: if kind == EntryKind::Directory {
                                     0
                                 } else {
@@ -884,38 +887,127 @@ fn kind_of(metadata: &std::fs::Metadata) -> Option<EntryKind> {
     }
 }
 
+/// `(dev, ino)` identity of the entry at `path`, as `metadata` saw it
+/// (`dev` / `ino` on Unix). Directories and ancestors are compared by
+/// identity only, so a replaced directory is told from the one a watcher
+/// was installed on.
 #[cfg(unix)]
-fn dev_of(metadata: &std::fs::Metadata) -> u64 {
+fn identity_of(path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
+    let _ = path;
     use std::os::unix::fs::MetadataExt;
-    metadata.dev()
+    (metadata.dev(), metadata.ino())
 }
 
+/// Windows identity (KI-02, V110-02 FR-F R10): the volume serial number and
+/// the file index from `GetFileInformationByHandle` — the same pair Node's
+/// `fs.Stat` reports as `dev`/`ino` through libuv. The previous
+/// `MetadataExt::file_index()` call is nightly-only (`windows_by_handle`),
+/// which kept `rpi-durable` from compiling for Windows targets at all; this
+/// replacement uses only stable `std` (`OpenOptionsExt::access_mode`/
+/// `custom_flags`, `AsRawHandle`) plus one self-declared kernel32 import.
+/// Opening with `FILE_READ_ATTRIBUTES` only and `FILE_FLAG_BACKUP_SEMANTICS`
+/// (directories) | `FILE_FLAG_OPEN_REPARSE_POINT` (a link's own identity,
+/// matching the `symlink_metadata` the caller holds) needs no read access to
+/// the content; a failure falls back to `(0, 0)`, which `same_entry` still
+/// tells apart by size/mtime/hash.
 #[cfg(windows)]
-fn dev_of(_metadata: &std::fs::Metadata) -> u64 {
-    0
+fn identity_of(path: &Path, _metadata: &std::fs::Metadata) -> (u64, u64) {
+    windows_identity::file_identity(path).unwrap_or((0, 0))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn dev_of(_metadata: &std::fs::Metadata) -> u64 {
-    0
+fn identity_of(_path: &Path, _metadata: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
-#[cfg(unix)]
-fn ino_of(metadata: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    metadata.ino()
-}
-
+// BEGIN windows_identity (self-contained; extracted verbatim by the
+// cross-target compile probe in scripts/probe-windows-identity.sh)
 #[cfg(windows)]
-fn ino_of(metadata: &std::fs::Metadata) -> u64 {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_index().unwrap_or(0)
-}
+mod windows_identity {
+    //! File identity on Windows through `GetFileInformationByHandle`, with
+    //! stable `std` only (no `windows-sys`, no nightly `MetadataExt`).
 
-#[cfg(not(any(unix, windows)))]
-fn ino_of(_metadata: &std::fs::Metadata) -> u64 {
-    0
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FILETIME {
+        dwLowDateTime: u32,
+        dwHighDateTime: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct BY_HANDLE_FILE_INFORMATION {
+        dwFileAttributes: u32,
+        ftCreationTime: FILETIME,
+        ftLastAccessTime: FILETIME,
+        ftLastWriteTime: FILETIME,
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            hFile: *mut c_void,
+            lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> i32;
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    /// `(volume serial number, file index)` of the entry at `path`, opened
+    /// without following a reparse point so a link reports its own identity.
+    pub(super) fn file_identity(path: &Path) -> Option<(u64, u64)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION {
+            dwFileAttributes: 0,
+            ftCreationTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            ftLastAccessTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            ftLastWriteTime: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            dwVolumeSerialNumber: 0,
+            nFileSizeHigh: 0,
+            nFileSizeLow: 0,
+            nNumberOfLinks: 0,
+            nFileIndexHigh: 0,
+            nFileIndexLow: 0,
+        };
+        // SAFETY: `file` is an open handle valid for the call's duration and
+        // `info` is a valid, writable, correctly sized out-buffer.
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, &mut info) != 0
+        };
+        if !ok {
+            return None;
+        }
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some((u64::from(info.dwVolumeSerialNumber), file_index))
+    }
 }
+// END windows_identity
 
 fn mtime_ms_of(metadata: &std::fs::Metadata) -> u64 {
     metadata
