@@ -137,36 +137,48 @@ struct ParsedQuestion {
     question: Option<String>,
 }
 
-/// Parse the render-side view of `args.questions`. `None` = no usable
-/// array at all (missing / not an array / empty) → the caller falls back
-/// to the bare title node.
-fn parse_questions(args: &Value) -> Option<Vec<ParsedQuestion>> {
-    let items = args.get("questions")?.as_array()?;
-    if items.is_empty() {
-        return None;
-    }
-    Some(
-        items
-            .iter()
-            .map(|item| {
-                let object = item.as_object();
-                let string_field = |key: &str| {
-                    object
-                        .and_then(|object| object.get(key))
-                        .and_then(Value::as_str)
-                        // JS truthiness: an empty string is falsy and does
-                        // not contribute (the schema requires non-empty
-                        // anyway; a partial stream may still carry one).
-                        .filter(|text| !text.is_empty())
-                        .map(sanitize_inline)
-                };
-                ParsedQuestion {
-                    header: string_field("header"),
-                    question: string_field("question"),
-                }
-            })
-            .collect(),
-    )
+/// The questions as the session recorded them — `recordedQuestions`
+/// (transcript.ts:31-44 @ a410e921, v2.16.0; R110-TE55, #353/#339): a
+/// provider may send `questions` as a JSON string, which the tool decodes
+/// before it runs, but a replayed session hands the renderers the raw
+/// recorded arguments, so they are decoded again here with the tool's own
+/// decoder. A shape that is still not an array draws as no questions, and an
+/// element that is not a question keeps its slot (answers point at
+/// questions by index) with an empty header, so a malformed transcript can
+/// never throw out of the render path.
+fn recorded_questions(args: &Value) -> Vec<ParsedQuestion> {
+    let prepared = crate::tool::normalize::prepare_question_arguments(args.clone());
+    let Some(items) = prepared.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| {
+            let object = item.as_object();
+            let string_field = |key: &str| {
+                object
+                    .and_then(|object| object.get(key))
+                    .and_then(Value::as_str)
+                    .map(sanitize_inline)
+            };
+            ParsedQuestion {
+                header: string_field("header"),
+                question: string_field("question"),
+            }
+        })
+        .collect()
+}
+
+/// `WidthLines.render` (transcript.ts:48-56 @ a410e921, R110-TE54, #348):
+/// every receipt line is clamped to the width — the host stops the whole
+/// TUI on a line wider than the terminal, so no receipt branch may hand it
+/// one (a single token wider than the bound survives `wrap_text_with_ansi`
+/// unwrapped).
+fn clamp_lines(lines: Vec<String>, width: usize) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| truncate_line(&line, width))
+        .collect()
 }
 
 /// Collapse line terminators/tabs to spaces and replace the remaining
@@ -407,14 +419,12 @@ fn answer_for(answers: &[Value], index: usize) -> Option<&Value> {
 /// headers joined with ` · `, truncated to one line.
 pub fn render_call(args: &Value, context: &Value, theme: &dyn RenderTheme, i18n: &I18n) -> Value {
     let _ = i18n;
-    let headers: Vec<String> = parse_questions(args)
-        .map(|questions| {
-            questions
-                .into_iter()
-                .filter_map(|question| question.header)
-                .collect()
-        })
-        .unwrap_or_default();
+    // JS truthiness: an empty header is falsy and does not contribute.
+    let headers: Vec<String> = recorded_questions(args)
+        .into_iter()
+        .filter_map(|question| question.header)
+        .filter(|header| !header.is_empty())
+        .collect();
     let title = theme.fg("toolTitle", &theme.bold("Ask"));
     let text = if headers.is_empty() {
         title
@@ -511,8 +521,12 @@ pub fn render_result(
             .and_then(|d| d.get("error"))
             .is_some_and(|e| !e.is_null())
     {
+        // R110-TE54: the failure line is clamped to the width too.
         let reason = first_text_line(result);
-        vec![theme.fg("error", &format!("✗ {reason}"))]
+        vec![truncate_line(
+            &theme.fg("error", &format!("✗ {reason}")),
+            width,
+        )]
     } else {
         let Some(details) = details else {
             return json!({
@@ -524,15 +538,18 @@ pub fn render_result(
             return json!({
                 "type": "text",
                 "props": {
-                    "text": theme.fg(
-                        "dim",
-                        &format!("✗ {}", i18n.t("transcript.no_answer", "no answer"))
+                    "text": truncate_line(
+                        &theme.fg(
+                            "dim",
+                            &format!("✗ {}", i18n.t("transcript.no_answer", "no answer"))
+                        ),
+                        width,
                     )
                 }
             });
         }
         let args = context.get("args").cloned().unwrap_or(Value::Null);
-        let questions = parse_questions(&args).unwrap_or_default();
+        let questions = recorded_questions(&args);
         if questions.len() > 1 {
             table_lines(details, &questions, theme, i18n, expanded, width)
         } else {
@@ -548,6 +565,7 @@ pub fn render_result(
             )
         }
     };
+    let lines = clamp_lines(lines, width);
     json!({
         "type": "text",
         "props": { "text": lines.join("\n") }
@@ -698,6 +716,203 @@ mod tests {
         let text = strip_ansi(text_of(&tree));
         assert!(text.ends_with('…'), "{text}");
         assert!(rpi_tui::utils::visible_width(&text) <= 12, "{text}");
+    }
+
+    // ===== V110-04 R110-TE54: never wider than the terminal (#348) =====
+
+    fn width_of(line: &str) -> usize {
+        rpi_tui::utils::visible_width(&strip_ansi(line))
+    }
+
+    /// Upstream transcript.test.ts "truncates a tool error's first line to
+    /// the terminal width": the reported crash — a 132-column receipt in a
+    /// 129-column terminal.
+    #[test]
+    fn result_error_line_truncates_to_the_terminal_width() {
+        let message = "Invalid arguments for tool \"ask_user_question\": Unexpected non-whitespace character after JSON at position 502 (line 1 column 503)";
+        let tree = render_result(
+            &json!({ "content": [{ "type": "text", "text": message }] }),
+            &json!({}),
+            &json!({ "isError": true, "terminalWidth": 129 }),
+            &IdentityRenderTheme,
+            &en(),
+        );
+        let text = text_of(&tree);
+        assert!(!text.contains('\n'), "one line: {text}");
+        assert!(width_of(text) <= 129, "{text}");
+        let plain = strip_ansi(text);
+        assert!(
+            plain.starts_with("✗ Invalid arguments") && plain.ends_with('…'),
+            "{plain}"
+        );
+    }
+
+    /// Upstream transcript.test.ts "keeps every receipt branch within a
+    /// narrow terminal": every branch at widths 1/4/12/40.
+    #[test]
+    fn result_every_branch_stays_within_a_narrow_terminal() {
+        let args = json!({"questions": [
+            {"question": "Which format?", "header": "Format", "options": [{"label": "TOML"}]},
+            {"question": "Which header?", "header": "A much longer header", "options": [{"label": "x"}]}
+        ]});
+        let one = json!({"questions": [{"question": "Which format?", "header": "Format", "options": [{"label": "TOML"}]}]});
+        let answered = details(json!([{
+            "questionIndex": 0, "question": "Which format?", "kind": "option",
+            "answer": "TOML", "notes": "a note"
+        }]));
+        let mut declined = details(json!([]));
+        declined["cancelled"] = json!(true);
+        let mut errored = details(json!([]));
+        errored["cancelled"] = json!(true);
+        errored["error"] = json!("no_ui");
+        let mut receipts: Vec<Box<dyn Fn(u64) -> String>> = Vec::new();
+        for (args, result_value, expanded) in [
+            (args.clone(), result(answered.clone(), ""), true),
+            (one.clone(), result(answered.clone(), ""), false),
+            (args.clone(), result(declined.clone(), ""), false),
+            (
+                args.clone(),
+                result(errored.clone(), &"x".repeat(300)),
+                false,
+            ),
+            (args.clone(), json!({ "content": [] }), false),
+        ] {
+            receipts.push(Box::new(move |w| {
+                text_of(&render_result(
+                    &result_value,
+                    &json!({}),
+                    &json!({ "args": args.clone(), "expanded": expanded, "terminalWidth": w, "isError": false }),
+                    &IdentityRenderTheme,
+                    &en(),
+                ))
+                .to_string()
+            }));
+        }
+        receipts.push(Box::new(move |w| {
+            text_of(&render_call(
+                &args,
+                &context(false, w),
+                &IdentityRenderTheme,
+                &en(),
+            ))
+            .to_string()
+        }));
+        for w in [1u64, 4, 12, 40] {
+            for receipt in &receipts {
+                for line in receipt(w).split('\n') {
+                    assert!(width_of(line) <= w as usize, "width {w}: {line:?}");
+                }
+            }
+        }
+    }
+
+    // ===== V110-04 R110-TE55: recorded arguments a provider double-encoded (#353) =====
+
+    fn recorded_lines(questions: Value, answers: Value) -> String {
+        text_of(&render_result(
+            &result(details(answers), ""),
+            &json!({}),
+            &json!({ "args": { "questions": questions }, "expanded": false, "terminalWidth": 100, "isError": false }),
+            &IdentityRenderTheme,
+            &en(),
+        ))
+        .to_string()
+    }
+
+    #[test]
+    fn call_and_receipt_decode_a_stringified_questions_array() {
+        let encoded = json!(serde_json::to_string(&json!([
+            {"question": "Which transport?", "header": "Transport", "options": [{"label": "http"}]},
+            {"question": "Which types?", "header": "Types", "options": [{"label": "ts"}]}
+        ]))
+        .unwrap());
+        let tree = render_call(
+            &json!({ "questions": encoded }),
+            &context(false, 100),
+            &IdentityRenderTheme,
+            &en(),
+        );
+        assert_eq!(text_of(&tree), "Ask Transport · Types");
+        let answers = json!([
+            {"questionIndex": 0, "kind": "option", "answer": "Run API"},
+            {"questionIndex": 1, "kind": "option", "answer": "claude"}
+        ]);
+        assert_eq!(
+            recorded_lines(encoded, answers.clone()),
+            "  Transport  Run API\n  Types      claude"
+        );
+        // Stringified one by one.
+        let each = json!([
+            serde_json::to_string(&json!({"question": "Which transport?", "header": "Transport", "options": [{"label": "http"}]})).unwrap(),
+            serde_json::to_string(&json!({"question": "Which types?", "header": "Types", "options": [{"label": "ts"}]})).unwrap()
+        ]);
+        assert_eq!(
+            recorded_lines(each, answers.clone()),
+            "  Transport  Run API\n  Types      claude"
+        );
+    }
+
+    /// Upstream transcript.test.ts "draws %s as no questions instead of
+    /// throwing" (truncated string / object / null / number) and "keeps each
+    /// answer on its own row when some recorded questions are malformed".
+    #[test]
+    fn malformed_recorded_questions_draw_as_no_questions() {
+        let answers = json!([
+            {"questionIndex": 0, "kind": "option", "answer": "Run API"},
+            {"questionIndex": 1, "kind": "option", "answer": "claude"}
+        ]);
+        for questions in [
+            json!("[{\"header\":\"Transport\""),
+            json!({ "0": { "header": "Transport" } }),
+            Value::Null,
+            json!(3),
+        ] {
+            let tree = render_call(
+                &json!({ "questions": questions }),
+                &context(false, 100),
+                &IdentityRenderTheme,
+                &en(),
+            );
+            assert_eq!(text_of(&tree), "Ask", "{questions}");
+            assert_eq!(recorded_lines(questions, answers.clone()), "✓ Run API");
+        }
+        // Mixed: a null and a header-less element keep their slots.
+        let mixed = json!([
+            null,
+            { "question": "No header?" },
+            {"question": "Which types?", "header": "Types", "options": [{"label": "ts"}]}
+        ]);
+        let tree = render_call(
+            &json!({ "questions": mixed }),
+            &context(false, 100),
+            &IdentityRenderTheme,
+            &en(),
+        );
+        assert_eq!(text_of(&tree), "Ask Types");
+        assert_eq!(
+            recorded_lines(
+                mixed,
+                json!([
+                    {"questionIndex": 1, "kind": "option", "answer": "Run API"},
+                    {"questionIndex": 2, "kind": "option", "answer": "claude"}
+                ])
+            ),
+            "         not answered\n         Run API\n  Types  claude"
+        );
+        // Arguments that are not an object at all.
+        let odd = json!("not arguments");
+        let tree = render_call(&odd, &context(false, 100), &IdentityRenderTheme, &en());
+        assert_eq!(text_of(&tree), "Ask");
+        assert_eq!(
+            text_of(&render_result(
+                &result(details(answers), ""),
+                &json!({}),
+                &json!({ "args": odd, "expanded": false, "terminalWidth": 100, "isError": false }),
+                &IdentityRenderTheme,
+                &en()
+            )),
+            "✓ Run API"
+        );
     }
 
     // ===== renderResult failure / declined / empty (transcript.ts:40-61) =====

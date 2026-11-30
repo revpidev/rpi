@@ -1916,6 +1916,10 @@ pub(crate) struct InteractiveUi {
     pub(crate) component_registry: component_registry::ComponentRegistry,
     extension_overlays: Mutex<HashMap<u64, (OverlayHandle, bool)>>,
     next_extension_overlay_id: AtomicU64,
+    /// V110-04 R110-TE59: the extension event bus, handed over by the
+    /// answer-channel install hook; widgets that asked for heading clicks
+    /// emit [`rpi_ext_host::api::EVENT_WIDGET_HEADING_CLICK`] here.
+    pub(crate) extension_event_bus: Mutex<Option<rpi_ext_host::api::EventBus>>,
 
     /// The built-in startup header (only when not quiet), for the
     /// tools-expanded linkage (interactive-mode.ts:3812-3824).
@@ -2121,8 +2125,13 @@ pub(crate) struct UiMountPoint {
 }
 
 /// Live [`component_registry::OverlayControl`] over an rpi-tui overlay
-/// handle.
-struct TuiOverlayControl(OverlayHandle);
+/// handle. An overlay registered with a blocked status (V110-04 R110-TE56)
+/// closes through the host's extension-overlay table so the OSC 7501 report
+/// is cleared exactly once with the overlay.
+struct TuiOverlayControl {
+    handle: OverlayHandle,
+    extension_overlay: Option<(Weak<InteractiveUi>, u64)>,
+}
 
 impl UiMountPoint {
     pub(crate) fn new(ui: &Arc<InteractiveUi>) -> Self {
@@ -2134,15 +2143,21 @@ impl UiMountPoint {
 
 impl component_registry::OverlayControl for TuiOverlayControl {
     fn set_hidden(&self, hidden: bool) {
-        self.0.set_hidden(hidden);
+        self.handle.set_hidden(hidden);
     }
 
     fn focus(&self) {
-        self.0.focus();
+        self.handle.focus();
     }
 
     fn hide(&self) {
-        self.0.hide();
+        if let Some((ui, id)) = &self.extension_overlay
+            && let Some(ui) = ui.upgrade()
+        {
+            ui.close_extension_overlay(*id);
+            return;
+        }
+        self.handle.hide();
     }
 }
 
@@ -2151,10 +2166,21 @@ impl component_registry::ComponentMountPoint for UiMountPoint {
         &self,
         entry: SharedComponent,
         options: rpi_tui::tui::OverlayOptions,
+        blocked: Option<BlockedStatus>,
     ) -> Option<Arc<dyn component_registry::OverlayControl>> {
         self.ui.upgrade().map(|ui| {
             let handle = ui.ui.show_overlay(entry, Some(options));
-            Arc::new(TuiOverlayControl(handle)) as Arc<dyn component_registry::OverlayControl>
+            let extension_overlay = match blocked {
+                Some(blocked) => {
+                    let id = ui.register_extension_overlay(handle.clone(), Some(blocked));
+                    Some((Arc::downgrade(&ui), id))
+                }
+                None => None,
+            };
+            Arc::new(TuiOverlayControl {
+                handle,
+                extension_overlay,
+            }) as Arc<dyn component_registry::OverlayControl>
         })
     }
 
@@ -2163,6 +2189,14 @@ impl component_registry::ComponentMountPoint for UiMountPoint {
             // ADR-0024 editor-region components are inline-only mounts: they
             // must not enter the dialog stack or count for `ui.hasOverlay`.
             ui.show_inline_selector(entry);
+        }
+    }
+
+    fn set_inline_blocked(&self, mount_id: u64, blocked: Option<BlockedStatus>) {
+        if let Some(ui) = self.ui.upgrade() {
+            // R110-TE56: own source key per mount — a collapse (hidden) or a
+            // covering host dialog leaves it untouched; unmount clears once.
+            ui.set_program_status_blocked(&format!("extension-mount:{mount_id}"), blocked);
         }
     }
 
@@ -6916,6 +6950,7 @@ impl InteractiveMode {
             extension_ui_bridge: Mutex::new(None),
             component_registry: component_registry::ComponentRegistry::new(),
             extension_overlays: Mutex::new(HashMap::new()),
+            extension_event_bus: Mutex::new(None),
             next_extension_overlay_id: AtomicU64::new(1),
             changelog_markdown: Mutex::new(None),
             extension_changelog_updates: Mutex::new(Vec::new()),
@@ -9006,6 +9041,185 @@ mod tests {
 
     fn chat_children(ui: &InteractiveUi) -> usize {
         lock(&ui.chat_container).children.len()
+    }
+
+    /// V110-04 R110-TE59 (rpiv-mono v2.16.0 #323): a lines widget pushed
+    /// with `onHeadingClick` reports a plain left click on its first row on
+    /// the extension bus as `rpi:widget:heading-click` `{key}` and handles
+    /// the event; task rows, modified clicks, drags, wheels and press/release
+    /// are left to the transcript (not handled, no report). A widget pushed
+    /// without the flag never reports.
+    #[tokio::test]
+    async fn widget_heading_click_is_reported_on_the_extension_bus() {
+        use rpi_ext_host::api::UiBridge;
+        use rpi_ext_host::api::{EventBus, ExtensionWidgetOptions, WidgetContent, WidgetPlacement};
+        use rpi_tui::tui::{
+            TuiMouseButton, TuiMouseEvent, TuiMouseEventType, TuiMouseHandlerResult,
+        };
+        let (mut mode, _terminal, _session) = mode_harness().await;
+        let bus = EventBus::new();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        let _ = bus.on(
+            rpi_ext_host::api::EVENT_WIDGET_HEADING_CLICK,
+            Arc::new(move |data: serde_json::Value| sink.lock().unwrap().push(data)),
+        );
+        *lock(&mode.ui_state.extension_event_bus) = Some(bus);
+        let bridge = ui_bridge::InteractiveUiBridge::new(&mode.ui_state);
+        bridge.set_widget(
+            "ext-click",
+            Some(WidgetContent::Lines(vec![
+                "Heading".to_owned(),
+                "├─ task".to_owned(),
+            ])),
+            Some(ExtensionWidgetOptions {
+                placement: Some(WidgetPlacement::AboveEditor),
+                on_heading_click: true,
+            }),
+        );
+        bridge.set_widget(
+            "ext-plain",
+            Some(WidgetContent::Lines(vec!["Plain".to_owned()])),
+            Some(ExtensionWidgetOptions {
+                placement: Some(WidgetPlacement::AboveEditor),
+                on_heading_click: false,
+            }),
+        );
+        let event = |event_type, button, y: isize, shift: bool| TuiMouseEvent {
+            event_type,
+            button,
+            x: 0,
+            y,
+            screen_x: 0,
+            screen_y: 0,
+            width: 20,
+            height: 2,
+            shift,
+            alt: false,
+            ctrl: false,
+            wheel_delta: None,
+            click_count: None,
+        };
+        {
+            let mut container = lock(&mode.ui_state.widgets_above);
+            // The harness carries its own built-in widget above the editor;
+            // locate ours by their rendered first row.
+            let index_of = |needle: &str| {
+                container
+                    .children
+                    .iter()
+                    .position(|child| child.render(80).first().is_some_and(|l| l.contains(needle)))
+                    .unwrap_or_else(|| panic!("widget {needle} mounted"))
+            };
+            let click_widget = index_of("Heading");
+            let plain_widget = index_of("Plain");
+            assert_ne!(click_widget, plain_widget);
+            let click = container.children[click_widget].handle_mouse(&event(
+                TuiMouseEventType::Click,
+                TuiMouseButton::Left,
+                0,
+                false,
+            ));
+            match click {
+                Some(TuiMouseHandlerResult::Event(result)) if result.handled => {}
+                _ => panic!("heading click must be handled"),
+            }
+            // Task row / modified / non-click / other button: not handled.
+            for unhandled in [
+                event(TuiMouseEventType::Click, TuiMouseButton::Left, 1, false),
+                event(TuiMouseEventType::Click, TuiMouseButton::Left, 0, true),
+                event(TuiMouseEventType::Drag, TuiMouseButton::Left, 0, false),
+                event(TuiMouseEventType::Wheel, TuiMouseButton::None, 0, false),
+                event(TuiMouseEventType::Press, TuiMouseButton::Left, 0, false),
+                event(TuiMouseEventType::Release, TuiMouseButton::Left, 0, false),
+                event(TuiMouseEventType::Click, TuiMouseButton::Right, 0, false),
+            ] {
+                assert!(
+                    container.children[click_widget]
+                        .handle_mouse(&unhandled)
+                        .is_none(),
+                    "{unhandled:?}"
+                );
+            }
+            // The plain widget never reports, whatever the click.
+            assert!(
+                container.children[plain_widget]
+                    .handle_mouse(&event(
+                        TuiMouseEventType::Click,
+                        TuiMouseButton::Left,
+                        0,
+                        false
+                    ))
+                    .is_none()
+            );
+        }
+        let reports = reports.lock().unwrap().clone();
+        assert_eq!(reports, vec![serde_json::json!({ "key": "ext-click" })]);
+        mode.shutdown().await;
+    }
+
+    /// V110-04 R110-TE56 (rpiv-mono v2.16.0 #345/#350; Pi `CustomOptions
+    /// .blocked`): a component mounted through the live surface with
+    /// `options.blocked` reports OSC 7501 `blocked` with the given kind and
+    /// message while it is mounted — collapsed (hidden) included — and the
+    /// report clears exactly once on unmount; a host dialog opened meanwhile
+    /// does not lose it.
+    #[tokio::test]
+    async fn mounted_component_reports_blocked_program_status_until_unmount() {
+        use rpi_ext_host::interactive_ui::{MountBlockedKind, MountBlockedStatus, MountOptions};
+        let (mut mode, _terminal, _session) = mode_harness().await;
+        let mount = Arc::new(UiMountPoint::new(&mode.ui_state));
+        let handle = mode
+            .ui_state
+            .component_registry
+            .mount(
+                "ext-blocked-test",
+                MountOptions {
+                    overlay: false,
+                    blocked: Some(MountBlockedStatus {
+                        kind: MountBlockedKind::Question,
+                        message: "Waiting for your answer".to_string(),
+                    }),
+                    ..MountOptions::default()
+                },
+                mount,
+            )
+            .expect("mount through the live surface");
+        let status = lock(&mode.ui_state.program_status).current_status_for_test();
+        assert_eq!(
+            status.state,
+            rpi_tui::program_status::ProgramStatusState::Blocked
+        );
+        assert_eq!(
+            status.kind,
+            Some(rpi_tui::program_status::ProgramStatusKind::Question)
+        );
+        assert_eq!(status.message.as_deref(), Some("Waiting for your answer"));
+        // Collapsed: still blocked.
+        mode.ui_state
+            .component_registry
+            .set_hidden("ext-blocked-test", handle, true)
+            .expect("hide");
+        let status = lock(&mode.ui_state.program_status).current_status_for_test();
+        assert_eq!(
+            status.state,
+            rpi_tui::program_status::ProgramStatusState::Blocked
+        );
+        mode.ui_state
+            .component_registry
+            .set_hidden("ext-blocked-test", handle, false)
+            .expect("show");
+        // Unmount: cleared exactly once.
+        mode.ui_state
+            .component_registry
+            .dispose("ext-blocked-test", handle)
+            .expect("dispose");
+        let status = lock(&mode.ui_state.program_status).current_status_for_test();
+        assert_ne!(
+            status.state,
+            rpi_tui::program_status::ProgramStatusState::Blocked
+        );
+        mode.shutdown().await;
     }
 
     /// V14-23 C3 (R-U1.5 / design §3.6): mode shutdown delivers
@@ -14627,6 +14841,7 @@ mod tests {
         let ui = &mode.ui_state;
         let below = Some(ExtensionWidgetOptions {
             placement: Some(WidgetPlacement::BelowEditor),
+            on_heading_click: false,
         });
 
         let rendered = |ui: &Arc<InteractiveUi>| {
@@ -15118,6 +15333,7 @@ mod tests {
             let below_placement = i % 2 == 0;
             let options = below_placement.then_some(ExtensionWidgetOptions {
                 placement: Some(WidgetPlacement::BelowEditor),
+                on_heading_click: false,
             });
             bridge.set_widget(
                 "w",
@@ -15295,6 +15511,7 @@ mod tests {
             Some(WidgetContent::Lines(vec!["A-seed".to_owned()])),
             Some(ExtensionWidgetOptions {
                 placement: Some(WidgetPlacement::BelowEditor),
+                on_heading_click: false,
             }),
         );
         bridge.set_widget(
@@ -15313,6 +15530,7 @@ mod tests {
                         let below = (i + phase).is_multiple_of(2);
                         let options = below.then_some(ExtensionWidgetOptions {
                             placement: Some(WidgetPlacement::BelowEditor),
+                            on_heading_click: false,
                         });
                         bridge.set_widget(
                             key,
@@ -15344,6 +15562,7 @@ mod tests {
             Some(WidgetContent::Lines(vec!["B-final".to_owned()])),
             Some(ExtensionWidgetOptions {
                 placement: Some(WidgetPlacement::BelowEditor),
+                on_heading_click: false,
             }),
         );
 

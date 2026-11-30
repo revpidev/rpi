@@ -1011,13 +1011,30 @@ pub enum WidgetPlacement {
     BelowEditor,
 }
 
-/// `ExtensionWidgetOptions` (types.ts:106-109).
+/// `ExtensionWidgetOptions` (types.ts:106-109). V110-04 R110-TE59 adds the
+/// additive `onHeadingClick` (rpiv-mono v2.16.0 #323): the host reports a
+/// plain left click on the widget's first rendered row as
+/// [`EVENT_WIDGET_HEADING_CLICK`] on the extension event bus, so a widget
+/// can toggle itself without synthesizing keys. Old hosts ignore the field
+/// and the widget keeps its keyboard-only behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionWidgetOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<WidgetPlacement>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_heading_click: bool,
 }
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// V110-04 R110-TE59: the bus channel a widget heading click is reported
+/// on — `{ key }` names the `setWidget` key. The extension subscribes with
+/// `events.on` (events capability); the host emits only for widgets that
+/// asked for it through [`ExtensionWidgetOptions::on_heading_click`].
+pub const EVENT_WIDGET_HEADING_CLICK: &str = "rpi:widget:heading-click";
 
 /// `setWidget` content (types.ts:169-174): plain lines, or a declarative
 /// component tree where upstream takes a component factory.

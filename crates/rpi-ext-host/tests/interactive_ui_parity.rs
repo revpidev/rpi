@@ -270,6 +270,10 @@ fn interactive_ui_parity_mount_options() {
         max_frame_bytes: 4096,
         label: Some("ask_user_question".to_owned()),
         answerable: None,
+        blocked: Some(native::MountBlockedStatus {
+            kind: native::MountBlockedKind::Question,
+            message: "Waiting for your answer".to_owned(),
+        }),
     };
     let wasm_full = wasm::MountOptions {
         overlay: false,
@@ -294,9 +298,34 @@ fn interactive_ui_parity_mount_options() {
         max_frame_bytes: 4096,
         label: Some("ask_user_question".to_owned()),
         answerable: None,
+        blocked: Some(wasm::MountBlockedStatus {
+            kind: wasm::MountBlockedKind::Question,
+            message: "Waiting for your answer".to_owned(),
+        }),
     };
     let json = assert_same_json!(native_full, wasm_full);
     assert_cross_parse!(json.as_str(), native::MountOptions, wasm::MountOptions);
+    // V110-04 R110-TE56: the additive blocked status serializes on both
+    // carriers as `{kind, message}` with the OSC 7501 kind token, and an
+    // old-host payload without it still parses (field absent → `None`).
+    assert!(
+        json.contains(r#""blocked":{"kind":"question","message":"Waiting for your answer"}"#),
+        "{json}"
+    );
+    let legacy =
+        r#"{"overlay":false,"tickMs":0,"keysWhenHidden":[],"cursor":true,"maxFrameBytes":1048576}"#;
+    assert!(
+        serde_json::from_str::<native::MountOptions>(legacy)
+            .unwrap()
+            .blocked
+            .is_none()
+    );
+    assert!(
+        serde_json::from_str::<wasm::MountOptions>(legacy)
+            .unwrap()
+            .blocked
+            .is_none()
+    );
 }
 
 #[test]

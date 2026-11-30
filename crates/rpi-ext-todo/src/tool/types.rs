@@ -169,9 +169,11 @@ pub fn todo_params_schema() -> Value {
         "type": "object",
         "required": ["action"],
         "properties": {
+            // V110-04 R110-TE60 (#320): the required action is described.
             "action": {
                 "type": "string",
-                "enum": ["create", "update", "list", "get", "delete", "clear"]
+                "enum": ["create", "update", "list", "get", "delete", "clear"],
+                "description": "Required in every call — the operation to perform: create (one task by subject, or several with tasks[]), update (change an existing task by id), list, get (one task by id), delete (tombstone by id), clear (reset all)."
             },
             "subject": {
                 "type": "string",

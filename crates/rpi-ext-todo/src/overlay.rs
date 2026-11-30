@@ -75,6 +75,9 @@ fn push_widget(host: &dyn HostCall, lines: Option<&[String]>) -> Result<(), crat
             "key": WIDGET_KEY,
             "content": lines.map(|lines| Value::Array(lines.iter().map(|line| json!(line)).collect())),
             "placement": "aboveEditor",
+            // V110-04 R110-TE59 (#323): a plain left click on the heading
+            // row toggles the panel (hosts without the route ignore this).
+            "onHeadingClick": true,
         }),
     )
     .map(|_| ())
@@ -214,6 +217,13 @@ impl TodoOverlay {
         i18n: &I18n,
         width: usize,
     ) -> Vec<String> {
+        // V110-04 R110-TE58 (#344, `renderWidget` todo-overlay.ts:163-166 @
+        // v2.16.0): 0 turns the overlay off. Like the collapsed view, return
+        // before the completed-display tracking — a task that is never
+        // shown must not be queued for hide.
+        if crate::config::get_max_widget_lines() == 0 {
+            return Vec::new();
+        }
         let snapshot = self.get_snapshot();
         let overlay_tasks = self.select_overlay_tasks(&snapshot);
         if overlay_tasks.is_empty() {
@@ -346,9 +356,12 @@ impl TodoOverlay {
         if !self.ui_bound {
             return;
         }
+        // V110-04 R110-TE58 (#344): `maxWidgetLines: 0` turns the overlay off
+        // — nothing to show, so a registered widget is removed.
+        let overlay_off = crate::config::get_max_widget_lines() == 0;
         let snapshot = self.get_snapshot();
         let visible = self.select_overlay_tasks(&snapshot);
-        if visible.is_empty() {
+        if overlay_off || visible.is_empty() {
             if self.widget_registered {
                 if let Err(error) = push_widget(host, None) {
                     tracing::warn!(%error, "rpi-todo: widget removal rejected");
@@ -386,10 +399,10 @@ impl TodoOverlay {
     /// Move tasks displayed in previous turns into the hidden set
     /// (upstream `hideCompletedTasksFromPreviousTurn`, fired on
     /// `agent_start`). No-op when nothing is pending hide; otherwise the
-    /// migration re-renders — the re-assembled line set re-sends while the
-    /// widget stays registered (an emptied panel renders `[]`, exactly
-    /// like upstream's `render()` → `[]` under a still-registered widget;
-    /// the unregister only happens on the NEXT `update()`).
+    /// migration goes through `update()` — not a bare re-render: when the
+    /// hidden rows were the last visible lines the widget is removed at
+    /// once instead of painting an empty frame (V110-04 R110-TE60, #326 —
+    /// upstream `this.update()`).
     pub fn hide_completed_tasks_from_previous_turn(&mut self, host: &dyn HostCall, i18n: &I18n) {
         if self.completed_pending_hide.is_empty() {
             return;
@@ -402,7 +415,7 @@ impl TodoOverlay {
             // factory has been instantiated.
             return;
         }
-        self.send_lines(host, i18n, RENDER_WIDTH_UNBOUNDED, false);
+        self.update(host, i18n);
     }
 
     /// Toggle the collapsed two-line form (upstream `toggleCollapse`).
@@ -560,13 +573,6 @@ impl TodoOverlay {
             .map(|line| strip_reset(line))
             .collect()
     }
-
-    /// Assemble + return the unbounded line set (no push) — used by the
-    /// empty-panel assertion.
-    #[cfg(test)]
-    pub(crate) fn send_and_capture(&mut self, host: &dyn HostCall, i18n: &I18n) -> Vec<String> {
-        self.render_widget_lines(host, i18n, RENDER_WIDTH_UNBOUNDED)
-    }
 }
 
 /// Strip the reset suffixes (test seam shared with the mock assertions).
@@ -602,6 +608,8 @@ mod tests {
         tools_expanded: Option<bool>,
         theme: Value,
         widgets: std::sync::Mutex<Vec<Option<Vec<String>>>>,
+        /// V110-04 R110-TE59: the `onHeadingClick` flag of the last push.
+        heading_click: std::sync::Mutex<Option<bool>>,
     }
 
     impl MockHost {
@@ -610,6 +618,7 @@ mod tests {
                 tools_expanded: None,
                 theme: json!({}),
                 widgets: std::sync::Mutex::new(Vec::new()),
+                heading_click: std::sync::Mutex::new(None),
             }
         }
 
@@ -652,6 +661,11 @@ mod tests {
                 }
                 "ctx.hasUI" => Ok(json!(true)),
                 "ui.setWidget" => {
+                    *self
+                        .heading_click
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) =
+                        _args.get("onHeadingClick").and_then(Value::as_bool);
                     let lines = _args.get("content").and_then(Value::as_array).map(|items| {
                         items
                             .iter()
@@ -841,19 +855,122 @@ mod tests {
         // Repeated renders keep showing it (displayed-once tracking is
         // idempotent).
         assert!(overlay.test_render(&host, &i18n, 200)[1].contains("done"));
-        // agent_start migration → the panel renders an empty line set
-        // under the still-registered widget (the unregister only happens
-        // on the NEXT update(), upstream `render()` → `[]` shape).
+        // agent_start migration (V110-04 R110-TE60, #326): the hidden rows
+        // were the last visible lines, so the widget is removed at once
+        // instead of painting an empty frame (upstream `this.update()`).
+        let pushes_before = host.push_count();
         overlay.hide_completed_tasks_from_previous_turn(&host, &i18n);
-        assert_eq!(
-            overlay.send_and_capture(&host, &i18n),
-            Vec::<String>::new(),
-            "emptied panel renders an empty line set"
+        assert!(!overlay.is_registered(), "unregistered immediately");
+        assert_eq!(host.push_count(), pushes_before + 1, "exactly one removal");
+        assert_eq!(host.widgets().last(), Some(&None));
+        // A further update is a no-op (nothing registered to remove).
+        overlay.update(&host, &i18n);
+        assert_eq!(host.push_count(), pushes_before + 1);
+    }
+
+    /// V110-04 R110-TE60 (#326; upstream todo.completed-lifecycle.test.ts):
+    /// when other visible rows remain, hiding the completed rows re-renders
+    /// in place and the widget stays registered.
+    #[test]
+    fn hiding_completed_rows_keeps_the_widget_when_other_rows_remain() {
+        let _guard = serialized();
+        crate::__reset_state();
+        seed(&[
+            json!({"action": "create", "subject": "done"}),
+            json!({"action": "create", "subject": "still here"}),
+            json!({"action": "update", "id": 1, "status": "completed"}),
+        ]);
+        let host = MockHost::new();
+        let mut overlay = overlay_with(&host);
+        let i18n = I18n::for_locale("en");
+        assert!(
+            overlay
+                .test_render(&host, &i18n, 200)
+                .iter()
+                .any(|l| l.contains("done"))
         );
-        // And the following update() unregisters.
+        overlay.hide_completed_tasks_from_previous_turn(&host, &i18n);
+        assert!(overlay.is_registered());
+        let last = host.last_lines().expect("re-rendered lines");
+        assert!(last.iter().any(|l| l.contains("still here")), "{last:?}");
+        assert!(!last.iter().any(|l| l.contains("done")), "{last:?}");
+    }
+
+    /// V110-04 R110-TE58 (#344; upstream todo-overlay.render.test.ts
+    /// "`maxWidgetLines: 0` turns the overlay off"): with 0 the render is
+    /// empty (and never queues completed tasks for hide), `update()` removes
+    /// a registered widget, and a positive budget restores it on the next
+    /// refresh — the tool and `/todos` are unaffected.
+    #[test]
+    fn max_widget_lines_zero_turns_the_overlay_off() {
+        let _guard = serialized();
+        crate::__reset_state();
+        crate::config::set_test_config(Some(json!({"maxWidgetLines": 12})));
+        seed(&[
+            json!({"action": "create", "subject": "done"}),
+            json!({"action": "update", "id": 1, "status": "completed"}),
+        ]);
+        let host = MockHost::new();
+        let mut overlay = overlay_with(&host);
+        let i18n = I18n::for_locale("en");
+        assert!(overlay.is_registered());
+        assert!(overlay.test_render(&host, &i18n, 200)[1].contains("done"));
+        // 0 → off: the next redraw removes the widget.
+        crate::config::set_test_config(Some(json!({"maxWidgetLines": 0})));
+        let pushes_before = host.push_count();
+        assert_eq!(overlay.test_render(&host, &i18n, 200), Vec::<String>::new());
         overlay.update(&host, &i18n);
         assert!(!overlay.is_registered());
         assert_eq!(host.widgets().last(), Some(&None));
+        assert_eq!(host.push_count(), pushes_before + 1);
+        // Nothing was queued for hide while off (a task never shown must
+        // not be hidden) — back on, the completed row still shows.
+        crate::config::set_test_config(Some(json!({"maxWidgetLines": 3})));
+        overlay.update(&host, &i18n);
+        assert!(overlay.is_registered());
+        assert!(
+            host.last_lines()
+                .is_some_and(|lines| lines.iter().any(|l| l.contains("done")))
+        );
+        // The tool itself keeps working while off (the list action answers
+        // with a non-error envelope).
+        let listed = crate::tool::execute(&SeedHost, &json!({"action": "list"}));
+        assert!(listed["details"]["error"].is_null(), "{listed}");
+        assert_eq!(
+            listed["details"]["tasks"].as_array().map(Vec::len),
+            Some(1),
+            "the seeded task is still listed: {listed}"
+        );
+        crate::config::set_test_config(Some(json!({})));
+    }
+
+    /// V110-04 R110-TE59 (#323): the widget mount asks the host for heading
+    /// clicks on every push (the toggle itself is the collapse shortcut
+    /// path, driven by the host's bus report).
+    #[test]
+    fn widget_asks_for_heading_clicks() {
+        let _guard = serialized();
+        crate::__reset_state();
+        seed(&[json!({"action": "create", "subject": "a"})]);
+        let host = MockHost::new();
+        let mut overlay = overlay_with(&host);
+        let i18n = I18n::for_locale("en");
+        assert_eq!(
+            *host.heading_click.lock().unwrap(),
+            Some(true),
+            "every setWidget push carries onHeadingClick"
+        );
+        assert!(!overlay.is_collapsed());
+        overlay.toggle_collapse(&host, &i18n);
+        assert!(
+            overlay.is_collapsed(),
+            "the toggle the click handler drives"
+        );
+        let collapsed = overlay.test_render(&host, &i18n, 200).join("\n");
+        assert!(collapsed.contains("to expand"), "{collapsed}");
+        overlay.toggle_collapse(&host, &i18n);
+        assert!(!overlay.is_collapsed());
+        assert_eq!(*host.heading_click.lock().unwrap(), Some(true));
     }
 
     // ------------------------------------------------------------------

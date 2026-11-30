@@ -256,11 +256,19 @@ pub fn set_test_config(config: Option<Value>) {
 // ---------------------------------------------------------------------------
 
 /// Content-row budget for the overlay, read fresh on every call
-/// (per-render — no restart). A non-number or a value below the floor of
-/// 3 falls back to the default; no ceiling.
+/// (per-render — no restart). Mirrors warp's `getHeartbeatMs`: `0` turns
+/// the overlay off (V110-04 R110-TE58, #344, config.ts:37-42 @ v2.16.0); a
+/// non-number or any other value below the floor of 3 falls back to the
+/// default; no ceiling.
 pub fn get_max_widget_lines() -> usize {
-    let lines = load_config().get("maxWidgetLines").cloned();
+    resolve_max_widget_lines(load_config().get("maxWidgetLines").cloned())
+}
+
+/// `getMaxWidgetLines` (config.ts:37-42 @ v2.16.0): `0` is the off sentinel
+/// (`=== 0`, so `0.0`/`"0"` do not count); otherwise the floor applies.
+fn resolve_max_widget_lines(lines: Option<Value>) -> usize {
     match lines {
+        Some(Value::Number(number)) if number.is_i64() && number.as_i64() == Some(0) => 0,
         Some(Value::Number(number))
             if number
                 .as_i64()
@@ -476,9 +484,29 @@ mod tests {
         );
     }
 
+    /// V110-04 R110-TE58 (#344; upstream config.test.ts "`maxWidgetLines: 0`
+    /// turns the overlay off"): `0` is the off sentinel, `0.0`/`"0"`/other
+    /// sub-floor values fall back to the default.
+    #[test]
+    fn max_widget_lines_zero_turns_the_overlay_off() {
+        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": 0 }))));
+        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
+        // JS `-0 === 0` is true: negative zero is the off sentinel too.
+        let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": -0 }))));
+        assert_eq!(get_max_widget_lines_from(xdg.as_deref(), &home), 0);
+        for not_zero in [json!(0.0), json!("0")] {
+            let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": not_zero }))));
+            assert_eq!(
+                get_max_widget_lines_from(xdg.as_deref(), &home),
+                DEFAULT_MAX_WIDGET_LINES,
+                "{not_zero}"
+            );
+        }
+    }
+
     #[test]
     fn max_widget_lines_returns_the_default_for_values_below_the_floor() {
-        for bad in [2, 1, 0, -5] {
+        for bad in [2, 1, -5] {
             let (home, xdg) = scratch(Some((None, &json!({ "maxWidgetLines": bad }))));
             assert_eq!(
                 get_max_widget_lines_from(xdg.as_deref(), &home),
@@ -517,17 +545,7 @@ mod tests {
     /// Explicit-input seam for the budget (production reads the process
     /// environment; tests inject home/xdg).
     fn get_max_widget_lines_from(xdg: Option<&str>, home: &Path) -> usize {
-        let lines = load_config_from(xdg, home).get("maxWidgetLines").cloned();
-        match lines {
-            Some(Value::Number(number))
-                if number
-                    .as_i64()
-                    .is_some_and(|value| value >= MIN_WIDGET_LINES) =>
-            {
-                number.as_i64().unwrap_or(DEFAULT_MAX_WIDGET_LINES as i64) as usize
-            }
-            _ => DEFAULT_MAX_WIDGET_LINES,
-        }
+        resolve_max_widget_lines(load_config_from(xdg, home).get("maxWidgetLines").cloned())
     }
 
     // ------------------------------------------------------------------

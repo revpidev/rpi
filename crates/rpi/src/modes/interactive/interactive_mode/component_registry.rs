@@ -31,13 +31,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::modes::interactive::program_status::BlockedStatus;
 use rpi_ext_host::interactive_ui::{
     CURSOR_MARKER, ComponentCursor, ComponentEvent, ComponentFrame, ComponentHandle,
     DEFAULT_MAX_FRAME_ROWS, DEFAULT_MAX_LINE_BYTES, DisposeReason, InteractiveUiError,
-    MountOptions, OverlayAnchor as WireAnchor, OverlayOptions as WireOverlay,
+    MountBlockedKind, MountOptions, OverlayAnchor as WireAnchor, OverlayOptions as WireOverlay,
     SizeValue as WireSize,
 };
 use rpi_tui::keys::matches_key;
+use rpi_tui::program_status::ProgramStatusKind;
 use rpi_tui::tui::{
     Component, Focusable, OverlayAnchor, OverlayMargin, OverlayMarginSpec, OverlayOptions,
     SharedComponent, SizeValue, TuiInputListener, TuiInputListenerResult,
@@ -95,14 +97,21 @@ pub(crate) trait OverlayControl: Send + Sync {
 /// `UiMountPoint` (`interactive_mode.rs`) and by a fake in tests (R-U12.2).
 pub(crate) trait ComponentMountPoint: Send + Sync {
     /// Mount `entry` as an overlay; returns the control surface (`None` only
-    /// when the mount surface is already gone).
+    /// when the mount surface is already gone). `blocked` (V110-04 R110-TE56)
+    /// is the OSC 7501 status the overlay reports until it is hidden.
     fn mount_overlay(
         &self,
         entry: SharedComponent,
         options: OverlayOptions,
+        blocked: Option<BlockedStatus>,
     ) -> Option<Arc<dyn OverlayControl>>;
     /// Mount `entry` into the editor region (show_selector semantics).
     fn show_editor_region(&self, entry: SharedComponent);
+    /// V110-04 R110-TE56: report (or clear) the blocked program status of an
+    /// inline mount while it is mounted — under its own source key, so a
+    /// collapse (hidden) or a covering host dialog keeps it blocked and the
+    /// clear on unmount is exactly once. `None` clears.
+    fn set_inline_blocked(&self, mount_id: u64, blocked: Option<BlockedStatus>);
     /// Restore the editor when `entry` still owns the region.
     fn hide_editor_region(&self, entry: &SharedComponent);
     /// Request a redraw.
@@ -133,6 +142,9 @@ pub(crate) struct MountState {
     handle: ComponentHandle,
     owner: String,
     options: MountOptions,
+    /// V110-04 R110-TE56: the blocked program status of this mount, resolved
+    /// from `options.blocked` once at mount.
+    blocked: Option<BlockedStatus>,
     frame: Arc<FrameBuffer>,
     entry: Mutex<Option<SharedComponent>>,
     overlay: Mutex<Option<Arc<dyn OverlayControl>>>,
@@ -177,10 +189,21 @@ impl MountState {
         diagnostics: Arc<Mutex<VecDeque<ComponentDiagnostic>>>,
         dispose_grace: Duration,
     ) -> Self {
+        // V110-04 R110-TE56: the mount's blocked program status (OSC 7501),
+        // reported while it waits for the user and cleared with it.
+        let blocked = options.blocked.as_ref().map(|blocked| BlockedStatus {
+            kind: match blocked.kind {
+                MountBlockedKind::Permission => ProgramStatusKind::Permission,
+                MountBlockedKind::Question => ProgramStatusKind::Question,
+                MountBlockedKind::Auth => ProgramStatusKind::Auth,
+            },
+            message: blocked.message.clone(),
+        });
         Self {
             handle,
             owner: owner.to_owned(),
             options,
+            blocked,
             frame,
             entry: Mutex::new(None),
             overlay: Mutex::new(None),
@@ -734,6 +757,10 @@ impl MountState {
                 {
                     self.mount.hide_editor_region(&entry);
                 }
+                // R110-TE56: the inline mount's blocked report clears with it.
+                if self.blocked.is_some() {
+                    self.mount.set_inline_blocked(self.handle.0, None);
+                }
             }
         }
         if let Some(value) = done {
@@ -1264,10 +1291,13 @@ impl ComponentRegistry {
         }
 
         let dialog_depth = self.dialog_depth.load(Ordering::SeqCst);
+        let blocked = state.blocked.clone();
         if options.overlay {
             let terminal_width = mount.terminal_size().0;
             let geometry = overlay_options(options.overlay_options.as_ref(), terminal_width);
-            if let Some(overlay) = mount.mount_overlay(Arc::clone(&entry), geometry) {
+            if let Some(overlay) =
+                mount.mount_overlay(Arc::clone(&entry), geometry, blocked.clone())
+            {
                 *state
                     .overlay
                     .lock()
@@ -1275,6 +1305,13 @@ impl ComponentRegistry {
             }
         } else if dialog_depth == 0 {
             mount.show_editor_region(Arc::clone(&entry));
+        }
+        // R110-TE56: an inline mount reports its blocked status under its
+        // own source (an overlay registers it with its overlay id instead).
+        if !options.overlay
+            && let Some(blocked) = blocked.clone()
+        {
+            mount.set_inline_blocked(handle.0, Some(blocked));
         }
         state.dialog_depth.store(dialog_depth, Ordering::SeqCst);
         if let Some(sink) = self
@@ -1632,6 +1669,12 @@ mod interactive_component {
     struct FakeMountPoint {
         overlays: Mutex<Vec<OverlayRecord>>,
         overlay_states: Mutex<Vec<Arc<FakeOverlayState>>>,
+        /// V110-04 R110-TE56: the last blocked status each surface was asked
+        /// to report (`None` = none).
+        overlay_blocked: Mutex<Option<Option<BlockedStatus>>>,
+        /// R110-04 R110-TE56: inline mounts' blocked reports by mount id
+        /// (the last set value; `None` = cleared).
+        inline_blocked: Mutex<HashMap<u64, Option<BlockedStatus>>>,
         editor: Mutex<Option<SharedComponent>>,
         editor_shows: AtomicUsize,
         editor_hides: AtomicUsize,
@@ -1681,7 +1724,9 @@ mod interactive_component {
             &self,
             _entry: SharedComponent,
             options: OverlayOptions,
+            blocked: Option<BlockedStatus>,
         ) -> Option<Arc<dyn OverlayControl>> {
+            *self.overlay_blocked.lock().unwrap() = Some(blocked);
             self.overlays
                 .lock()
                 .unwrap()
@@ -1695,6 +1740,13 @@ mod interactive_component {
         fn show_editor_region(&self, entry: SharedComponent) {
             self.editor_shows.fetch_add(1, Ordering::SeqCst);
             *self.editor.lock().unwrap() = Some(entry);
+        }
+
+        fn set_inline_blocked(&self, mount_id: u64, blocked: Option<BlockedStatus>) {
+            self.inline_blocked
+                .lock()
+                .unwrap()
+                .insert(mount_id, blocked);
         }
 
         fn hide_editor_region(&self, entry: &SharedComponent) {
@@ -2062,6 +2114,7 @@ mod interactive_component {
             max_frame_bytes: 1024,
             label: Some("ask_user_question".to_owned()),
             answerable: None,
+            blocked: None,
         };
         let handle = mount_overlay(&registry, &mount, options);
         let records = mount.overlays.lock().unwrap().clone();
@@ -2087,6 +2140,84 @@ mod interactive_component {
         input_entry(&registry, "a");
         assert!(drain_events(&registry, handle).is_empty());
         registry.dispose("ext", handle).expect("dispose");
+    }
+
+    /// V110-04 R110-TE56 (rpiv-mono v2.16.0 #345/#350): a mount that carries
+    /// `options.blocked` reports it through the mount surface — an inline
+    /// mount under its own source from mount to unmount (exactly once, and
+    /// only when it asked for one), an overlay mount through the overlay
+    /// registration — and clears it on unmount.
+    #[test]
+    fn mount_reports_its_blocked_status_and_clears_it_on_unmount() {
+        let registry = ComponentRegistry::new();
+        let mount = Arc::new(FakeMountPoint::with_size(80, 24));
+        let blocked = Some(rpi_ext_host::interactive_ui::MountBlockedStatus {
+            kind: MountBlockedKind::Question,
+            message: "Waiting for your answer".to_string(),
+        });
+        let inline = MountOptions {
+            overlay: false,
+            blocked: blocked.clone(),
+            ..MountOptions::default()
+        };
+        let handle = mount_overlay(&registry, &mount, inline);
+        assert_eq!(
+            mount.inline_blocked.lock().unwrap().get(&handle.0),
+            Some(&Some(BlockedStatus {
+                kind: ProgramStatusKind::Question,
+                message: "Waiting for your answer".to_string()
+            }))
+        );
+        // Hiding (collapse) keeps the report: nothing is cleared.
+        registry.set_hidden("ext", handle, true).expect("hide");
+        assert_eq!(
+            mount.inline_blocked.lock().unwrap().get(&handle.0),
+            Some(&Some(BlockedStatus {
+                kind: ProgramStatusKind::Question,
+                message: "Waiting for your answer".to_string()
+            }))
+        );
+        registry.dispose("ext", handle).expect("dispose");
+        assert_eq!(
+            mount.inline_blocked.lock().unwrap().get(&handle.0),
+            Some(&None)
+        );
+        // A plain mount never reports.
+        let plain = mount_overlay(
+            &registry,
+            &mount,
+            MountOptions {
+                overlay: false,
+                ..MountOptions::default()
+            },
+        );
+        assert!(!mount.inline_blocked.lock().unwrap().contains_key(&plain.0));
+        registry.dispose("ext", plain).expect("dispose");
+        // An overlay mount hands its blocked status to the overlay surface.
+        let overlay = mount_overlay(
+            &registry,
+            &mount,
+            MountOptions {
+                overlay: true,
+                blocked,
+                ..MountOptions::default()
+            },
+        );
+        assert_eq!(
+            mount.overlay_blocked.lock().unwrap().clone(),
+            Some(Some(BlockedStatus {
+                kind: ProgramStatusKind::Question,
+                message: "Waiting for your answer".to_string()
+            }))
+        );
+        assert!(
+            !mount
+                .inline_blocked
+                .lock()
+                .unwrap()
+                .contains_key(&overlay.0)
+        );
+        registry.dispose("ext", overlay).expect("dispose");
     }
 
     #[test]

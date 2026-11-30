@@ -292,6 +292,14 @@ fn install_with_key(calls: RpiHostCalls, cookie: PluginCookie, collapse_key: Str
             return error_envelope("init", error);
         }
     }
+    // V110-04 R110-TE59: heading-row clicks on the widget arrive on the
+    // extension event bus (hosts without the route never emit it).
+    if let Err(error) = host.call(
+        "events.on",
+        json!({ "channel": rpi_ext_host::api::EVENT_WIDGET_HEADING_CLICK }),
+    ) {
+        return error_envelope("init", error);
+    }
     store_channel(cookie, host);
     tracing::info!("rpi-todo installed");
     json!({"ok": true})
@@ -339,6 +347,25 @@ fn dispatch_message(cookie: PluginCookie, message: &Value) -> Value {
             let event = message.get("event").and_then(Value::as_str).unwrap_or("");
             let payload = message.get("payload").cloned().unwrap_or(Value::Null);
             handle_event(&host, event, &payload);
+            Value::Null
+        }
+        // V110-04 R110-TE59: the host reports a heading-row click on the
+        // widget (only when the mount asked for it) — toggle the panel.
+        Some("bus")
+            if message.get("channel").and_then(Value::as_str)
+                == Some(rpi_ext_host::api::EVENT_WIDGET_HEADING_CLICK) =>
+        {
+            if message
+                .get("data")
+                .and_then(|data| data.get("key"))
+                .and_then(Value::as_str)
+                == Some(overlay::WIDGET_KEY)
+            {
+                let mut controller = overlay_controller()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                controller.handle_shortcut(&host, current_i18n());
+            }
             Value::Null
         }
         _ => Value::Null,
@@ -478,8 +505,16 @@ fn handle_event(host: &dyn HostCall, event: &str, payload: &Value) {
             }
         }
         // Completed-task fade-out migration (upstream
-        // `todoOverlay?.hideCompletedTasksFromPreviousTurn()`).
+        // `todoOverlay?.hideCompletedTasksFromPreviousTurn()`). V110-04
+        // R110-TE60 (#326): only the foreground session's own run hides
+        // rows — a child session's `agent_start` must not hide rows the
+        // foreground has not moved past (an unknown/empty sid is the
+        // foreground, as in the stale-ctx precedent above).
         "agent_start" => {
+            let sid = sid_of(host);
+            if !sid.is_empty() && sid != store().active_render_session() {
+                return;
+            }
             let mut controller = overlay_controller()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
@@ -704,6 +739,164 @@ mod tests {
     // ------------------------------------------------------------------
     // sid_of (FR-G)
     // ------------------------------------------------------------------
+
+    /// Scripted native host for the bus-dispatch test: a UI-bearing parent
+    /// session with one pending task, recording `on`/`events.on`
+    /// subscriptions.
+    extern "C" fn heading_click_host(_cookie: PluginCookie, request: RVec<u8>) -> RVec<u8> {
+        let parsed: Value = serde_json::from_slice(&request[..]).unwrap_or(Value::Null);
+        let method = parsed.get("call").and_then(Value::as_str).unwrap_or("");
+        let ok = match method {
+            "ctx.hasUI" => json!(true),
+            "ctx.sessionFile" => json!({"path": null, "id": "parent"}),
+            "ctx.sessionToolResults" | "ctx.sessionEntries" => json!([]),
+            "ui.theme" => json!({}),
+            _ => Value::Null,
+        };
+        RVec::from(serde_json::to_vec(&json!({ "ok": ok })).unwrap_or_default())
+    }
+
+    /// V110-04 R110-TE59 (#323; upstream todo-overlay.mouse.test.ts): the
+    /// install subscribes to the heading-click bus channel, a report naming
+    /// this widget toggles the collapse and a report for another key is
+    /// ignored.
+    #[test]
+    fn heading_click_report_toggles_the_overlay() {
+        let _guard = serialized();
+        __reset_state();
+        let calls = RpiHostCalls {
+            call: heading_click_host,
+        };
+        let cookie = 0xc11c as PluginCookie;
+        let receipt = install_for_test(calls, cookie);
+        assert_eq!(receipt, json!({"ok": true}), "{receipt}");
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "event", "event": "session_start", "payload": {"type": "session_start"}}),
+        );
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "toolExecute", "toolName": "todo", "params": {"action": "create", "subject": "a"}}),
+        );
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "event", "event": "tool_execution_end",
+                    "payload": {"toolName": "todo", "isError": false}}),
+        );
+        let is_collapsed = || {
+            overlay_controller()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .overlay()
+                .is_some_and(|overlay| overlay.is_collapsed())
+        };
+        assert!(!is_collapsed(), "starts expanded");
+        // Another widget's click: no toggle.
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "bus", "channel": "rpi:widget:heading-click", "data": {"key": "other"}}),
+        );
+        assert!(!is_collapsed());
+        // This widget's heading click: collapsed, then expanded again.
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "bus", "channel": "rpi:widget:heading-click", "data": {"key": "rpi-todos"}}),
+        );
+        assert!(
+            is_collapsed(),
+            "the heading click toggles the collapse like the shortcut"
+        );
+        dispatch_for_test(
+            cookie,
+            &json!({"kind": "bus", "channel": "rpi:widget:heading-click", "data": {"key": "rpi-todos"}}),
+        );
+        assert!(!is_collapsed(), "and back");
+    }
+
+    /// The lines of the last `ui.setWidget` push recorded by `host`
+    /// (`None` = the widget was removed).
+    fn last_widget_lines(host: &MockHost) -> Option<Vec<String>> {
+        host.recorded("ui.setWidget").last().and_then(|args| {
+            args.get("content").and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+        })
+    }
+
+    /// V110-04 R110-TE60 (#326; upstream todo.completed-lifecycle.test.ts):
+    /// a child session's `agent_start` does not hide the foreground's
+    /// completed rows; the foreground's own run hides them.
+    #[test]
+    fn child_agent_start_does_not_hide_foreground_completions() {
+        let _guard = serialized();
+        __reset_state();
+        let parent = MockHost::with_results(
+            "parent",
+            vec![todo_result(json!({
+                "action": "create", "params": {},
+                "tasks": [{"id": 1, "subject": "fg done", "status": "completed"}],
+                "nextId": 2
+            }))],
+        );
+        handle_event(&parent, "session_start", &json!({"type": "session_start"}));
+        assert_eq!(store().active_render_session(), "parent");
+        let shown = last_widget_lines(&parent).expect("widget pushed");
+        assert!(
+            shown.iter().any(|line| line.contains("fg done")),
+            "{shown:?}"
+        );
+        // A child session starts a run: the foreground row stays.
+        let child = MockHost::with_results("child", vec![]);
+        handle_event(&child, "agent_start", &json!({}));
+        {
+            let mut controller = overlay_controller()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            controller.update_todo_overlay(&parent, current_i18n(), false);
+        }
+        let shown = last_widget_lines(&parent).expect("widget kept");
+        assert!(
+            shown.iter().any(|line| line.contains("fg done")),
+            "child run must not hide the foreground row: {shown:?}"
+        );
+        // The foreground's own run hides it (the row was the last line, so
+        // the widget is removed at once).
+        let pushes_before = parent.recorded("ui.setWidget").len();
+        handle_event(&parent, "agent_start", &json!({}));
+        assert!(
+            last_widget_lines(&parent).is_none(),
+            "foreground run hides the row and removes the empty widget"
+        );
+        assert_eq!(parent.recorded("ui.setWidget").len(), pushes_before + 1);
+    }
+
+    /// V110-04 R110-TE60 (#320): the `action` parameter carries the
+    /// upstream description (todo.register.test.ts `/^Required in every call/`).
+    #[test]
+    fn action_parameter_is_described() {
+        let schema = crate::tool::types::todo_params_schema();
+        let action = &schema["properties"]["action"];
+        assert_eq!(action["type"], "string");
+        assert_eq!(action["required"], Value::Null);
+        assert!(
+            schema["required"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!("action")))
+        );
+        let description = action["description"].as_str().expect("described");
+        assert!(
+            description.starts_with("Required in every call — the operation to perform: create"),
+            "{description}"
+        );
+        assert!(description.contains("clear (reset all)."), "{description}");
+        for verb in ["create", "update", "list", "get", "delete", "clear"] {
+            assert!(description.contains(verb), "{verb}: {description}");
+        }
+    }
 
     #[test]
     fn sid_of_returns_the_session_file_id() {

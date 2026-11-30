@@ -244,6 +244,14 @@ impl InteractiveUiBridge {
         // FR-A R1: build the component (theme baking) before any container
         // lock — the build is millisecond-grade and must not extend a
         // critical section.
+        // V110-04 R110-TE59 (rpiv-mono v2.16.0 #323): a widget that asked
+        // for heading clicks reports a plain left click on its first row on
+        // the extension bus; the extension toggles itself.
+        let heading_click = options.is_some_and(|options| options.on_heading_click);
+        let heading_bus = heading_click
+            .then(|| lock(&ui.extension_event_bus).clone())
+            .flatten();
+        let heading_key = heading_click.then(|| key.to_owned());
         let built = content.map(|content| match content {
             WidgetContent::Lines(lines) => {
                 let mut column = rpi_tui::components::r#box::Box::new(0, 0, None);
@@ -269,7 +277,39 @@ impl InteractiveUiBridge {
                         )));
                     }
                 }
-                Box::new(column)
+                let boxed: Box<dyn rpi_tui::tui::Component> =
+                    match (heading_bus.clone(), heading_key.clone()) {
+                        (Some(bus), Some(key)) => {
+                            Box::new(rpi_tui::components::mouse_region::MouseRegion::new(
+                                super::shared_component_from_boxed(Box::new(column)),
+                                Box::new(move |event: &rpi_tui::tui::TuiMouseEvent| {
+                                    // Only an unmodified left click on the heading row
+                                    // (row 0) counts; task rows, modified clicks,
+                                    // drags, wheels and press/release stay with the
+                                    // transcript's selection, scrolling and bindings.
+                                    if event.event_type != rpi_tui::tui::TuiMouseEventType::Click
+                                        || event.button != rpi_tui::tui::TuiMouseButton::Left
+                                        || event.shift
+                                        || event.alt
+                                        || event.ctrl
+                                        || event.y != 0
+                                    {
+                                        return None;
+                                    }
+                                    bus.emit(
+                                        rpi_ext_host::api::EVENT_WIDGET_HEADING_CLICK,
+                                        serde_json::json!({ "key": key }),
+                                    );
+                                    Some(rpi_tui::tui::TuiMouseEventResult {
+                                        handled: true,
+                                        ..Default::default()
+                                    })
+                                }),
+                            ))
+                        }
+                        _ => Box::new(column),
+                    };
+                boxed
             }
             WidgetContent::Component(tree) => {
                 component_from_tree(tree, &Arc::clone(&lock(&ui.theme)))

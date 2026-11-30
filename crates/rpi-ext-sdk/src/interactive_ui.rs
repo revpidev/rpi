@@ -292,6 +292,55 @@ pub struct MountOptions {
     /// the field (the typed path is unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answerable: Option<AnswerableOptions>,
+    /// V110-04 R110-TE56 (rpiv-mono v2.16.0 #345/#350; Pi `CustomOptions
+    /// .blocked`): the blocked program status (OSC 7501) the mount reports
+    /// while it waits for the user — `kind` (`question` by default,
+    /// `permission`, `auth`) and a localized `message` that never carries
+    /// the question or answer text. Additive: old hosts ignore the field and
+    /// report nothing for the mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<MountBlockedStatus>,
+}
+
+/// V110-04 R110-TE56: the blocked status a mounted component reports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountBlockedStatus {
+    /// What the mount waits for (the OSC 7501 `kind`).
+    pub kind: MountBlockedKind,
+    /// The localized "waiting" message.
+    pub message: String,
+}
+
+/// `ProgramStatus["kind"]` for a mounted component: `question` (the default
+/// a questionnaire reports), `permission`, `auth`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountBlockedKind {
+    Permission,
+    #[default]
+    Question,
+    Auth,
+}
+
+impl MountBlockedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MountBlockedKind::Permission => "permission",
+            MountBlockedKind::Question => "question",
+            MountBlockedKind::Auth => "auth",
+        }
+    }
+
+    /// Parse the `kind` token; `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "permission" => Some(MountBlockedKind::Permission),
+            "question" => Some(MountBlockedKind::Question),
+            "auth" => Some(MountBlockedKind::Auth),
+            _ => None,
+        }
+    }
 }
 
 /// ADR-0043: which questionnaire an inbound answer may target.
@@ -313,6 +362,7 @@ impl Default for MountOptions {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             label: None,
             answerable: None,
+            blocked: None,
         }
     }
 }

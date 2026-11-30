@@ -28,7 +28,8 @@ use std::collections::VecDeque;
 
 use rpi_ext_host::interactive_ui::{
     Component, ComponentCursor, ComponentEvent, ComponentFrame, DisposeReason, DoneValue,
-    HostCall as AbiHostCall, InteractiveUiError, MountOptions, edit_external, mount_component,
+    HostCall as AbiHostCall, InteractiveUiError, MountBlockedKind, MountBlockedStatus,
+    MountOptions, edit_external, mount_component,
     poll_component, render_component, set_component_hidden,
 };
 use serde_json::{Value, json};
@@ -596,13 +597,22 @@ pub fn inline_row_budget(rows: usize) -> usize {
 /// transcript scrolling. v2.15.0 (#313): `ui.hasOverlay` `{visible,capturing}`
 /// (ADR-0041) selects the stacked overlay only when a capturing overlay is
 /// visible; a non-capturing HUD keeps the inline slot. `answerable` carries
-/// the dispatch's `toolCallId` (ADR-0043).
+/// the dispatch's `toolCallId` (ADR-0043). v2.16.0 (#345/#350, R110-TE56):
+/// `blocked` reports OSC 7501 `blocked` with kind `question` and the
+/// localized "Waiting for your answer" while the questionnaire is open — on
+/// the inline and the overlay path alike, collapsed or covered included; the
+/// message never carries a question or answer.
 pub fn mount_options(
     collapse_key: &str,
     capturing_overlay: bool,
     tool_call_id: Option<&str>,
+    i18n: &I18n,
 ) -> MountOptions {
     MountOptions {
+        blocked: Some(MountBlockedStatus {
+            kind: MountBlockedKind::Question,
+            message: blocked_message(i18n).to_string(),
+        }),
         // #313: only an overlay that takes the keys (e.g. /btw) forces the
         // stacked overlay fallback; a non-capturing HUD keeps the inline slot.
         overlay: capturing_overlay,
@@ -623,6 +633,12 @@ pub fn mount_options(
         }),
         ..MountOptions::default()
     }
+}
+
+/// `blockedMessage()` (ask-user-question.ts:70-72 @ a410e921): the
+/// localized blocked status text (never a question or answer).
+pub fn blocked_message(i18n: &I18n) -> &str {
+    i18n.t("status.blocked", "Waiting for your answer")
 }
 
 /// `COLLAPSE_NOTICE` — the one-time guidance emitted on the first hide
@@ -729,6 +745,7 @@ pub fn run_with_prompt(
         &collapse_key,
         capturing_overlay,
         crate::current_tool_call_id().as_deref(),
+        i18n,
     );
     let adapter = AbiHostAdapter { host };
     let handle = mount_component(&adapter, &options)?;
@@ -1081,7 +1098,7 @@ mod tests {
         assert!(component.state.collapsed);
         let _ = component.take_host_effects();
         // The only key the host routes while hidden is the collapse key.
-        let options = mount_options("ctrl+]", false, None);
+        let options = mount_options("ctrl+]", false, None, &I18n::for_locale("en"));
         assert_eq!(options.keys_when_hidden, vec!["ctrl+]"]);
         assert!(!options.keys_when_hidden.iter().any(|key| key == "escape"));
         // Esc on the visible collapsed fallback row cancels (upstream parity).
@@ -1453,9 +1470,47 @@ mod tests {
         assert_eq!(done["answers"][0]["answer"], "A");
     }
 
+    /// V110-04 R110-TE56 (#345/#350; upstream ask-user-question
+    /// .presentation.test.ts "reports the blocked status in the active
+    /// locale" / "never carries the question or header text"): the mount
+    /// options carry the `question` blocked status with the localized
+    /// message on the inline and the overlay path; `collapseKey:"off"` too.
+    #[test]
+    fn mount_options_carry_the_blocked_status_in_the_active_locale() {
+        let en = I18n::for_locale("en");
+        let uk = I18n::for_locale("uk");
+        let zh = I18n::for_locale("zh");
+        let options = mount_options("ctrl+]", false, None, &en);
+        let blocked = options.blocked.as_ref().expect("blocked status");
+        assert_eq!(blocked.kind, MountBlockedKind::Question);
+        assert_eq!(blocked.message, "Waiting for your answer");
+        let uk_table: serde_json::Value =
+            serde_json::from_str(include_str!("../../locales/uk.json")).unwrap();
+        assert_eq!(
+            blocked_message(&uk),
+            uk_table["status.blocked"].as_str().unwrap()
+        );
+        assert_eq!(blocked_message(&zh), "等待你的回答");
+        assert_ne!(blocked_message(&en), blocked_message(&zh));
+        let stacked = mount_options("ctrl+]", true, Some("call-1"), &uk);
+        assert_eq!(
+            stacked.blocked.as_ref().map(|b| b.message.as_str()),
+            Some(blocked_message(&uk))
+        );
+        let no_collapse = mount_options("off", false, None, &en);
+        assert_eq!(
+            no_collapse.blocked.as_ref().map(|b| b.message.as_str()),
+            Some("Waiting for your answer")
+        );
+        for text in [blocked_message(&en), blocked_message(&zh)] {
+            assert!(!text.contains('?'), "{text}");
+            assert!(!text.to_lowercase().contains("storage"), "{text}");
+        }
+    }
+
     #[test]
     fn mount_options_carry_inline_presentation_and_collapse_channel() {
-        let options = mount_options("ctrl+]", false, None);
+        let options = mount_options("ctrl+]", false, None, &I18n::for_locale("en"));
         assert!(!options.overlay, "v2.13.0: inline editor-slot mount");
         assert!(options.overlay_options.is_none());
         assert_eq!(options.tick_ms, 0);
@@ -1463,7 +1518,7 @@ mod tests {
         assert!(options.cursor);
         assert_eq!(options.label.as_deref(), Some("ask_user_question"));
         // #313: a capturing overlay switches to the stacked overlay mount.
-        let stacked = mount_options("ctrl+]", true, Some("call-1"));
+        let stacked = mount_options("ctrl+]", true, Some("call-1"), &I18n::for_locale("en"));
         assert_eq!(
             stacked.answerable.as_ref().map(|a| a.tool_call_id.as_str()),
             Some("call-1")
@@ -1471,7 +1526,7 @@ mod tests {
         assert!(stacked.overlay);
         assert!(stacked.overlay_options.is_none());
         assert!(
-            mount_options("off", false, None)
+            mount_options("off", false, None, &I18n::for_locale("en"))
                 .keys_when_hidden
                 .is_empty()
         );

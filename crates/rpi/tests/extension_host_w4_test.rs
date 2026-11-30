@@ -233,6 +233,7 @@ async fn w4_rpc_fire_and_forget_frames() {
         Some(WidgetContent::Lines(vec!["l1".to_owned(), "l2".to_owned()])),
         Some(rpi_ext_host::api::ExtensionWidgetOptions {
             placement: Some(rpi_ext_host::api::WidgetPlacement::BelowEditor),
+            on_heading_click: false,
         }),
     );
     let frame = rig.next_frame().await;

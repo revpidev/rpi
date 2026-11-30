@@ -61,6 +61,8 @@ pub(crate) fn install_tui(bus: &EventBus, ui: Weak<InteractiveUi>) {
     // verdict; the registry owns the sink so close/dispose paths can call it
     // without knowing the bus.
     if let Some(ui) = ui.upgrade() {
+        // V110-04 R110-TE59: widgets report heading clicks on this bus.
+        *super::lock(&ui.extension_event_bus) = Some(bus.clone());
         let verdict_bus = bus.clone();
         ui.component_registry
             .set_answer_verdict_sink(std::sync::Arc::new(

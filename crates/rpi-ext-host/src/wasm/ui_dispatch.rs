@@ -367,10 +367,19 @@ pub(crate) fn dispatch(state: &mut HostState, method: &str, args: Value) -> Call
                 Some("aboveEditor") => Some(WidgetPlacement::AboveEditor),
                 _ => None,
             };
+            // V110-04 R110-TE59: `onHeadingClick` (additive; absent/false
+            // keeps the keyboard-only widget).
+            let on_heading_click = args
+                .get("onHeadingClick")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             ui.set_widget(
                 str_arg(&args, "key").unwrap_or_default(),
                 widget_content(&args),
-                placement.map(|p| ExtensionWidgetOptions { placement: Some(p) }),
+                (placement.is_some() || on_heading_click).then_some(ExtensionWidgetOptions {
+                    placement,
+                    on_heading_click,
+                }),
             );
             Ok(Value::Null)
         }
