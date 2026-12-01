@@ -5,9 +5,13 @@
 //! separately so a blocked terminal cannot masquerade as layout/paint cost.
 //!
 //! Every frame record also carries the five R1.2 counter keys of V110-00
-//! ([`COUNT_FIELDS`]). The v0.1.9 renderer does not produce them, so they are
-//! `null` until the owning task starts reporting ([`FrameCounts`]); the
-//! judgment script tells "not yet instrumented" apart from a measured zero.
+//! ([`COUNT_FIELDS`]). A key the running build does not report stays `null`
+//! and the judgment script tells "not yet instrumented" apart from a
+//! measured zero. V110-05 reports `active_block_lines`, `parse_line_calls`
+//! and `highlight_fallbacks` through the accumulating [`note_parse_lines`] /
+//! [`note_highlight_fallback`] / [`note_active_block_lines`] (a frame writes
+//! all three once any of them fired); `rewrapped_lines` and
+//! `materialized_line_bytes` belong to V110-06 ([`note_counts`]).
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -48,6 +52,38 @@ fn log_path() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// Whether frames are recorded: a log path is configured, or (tests only)
+/// [`enable_probe_for_test`] forced the probe on without a file.
+fn probe_enabled() -> bool {
+    if log_path().is_some() {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        FORCE_PROBE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe switch: record frames without a log file.
+    static FORCE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only capture of the last recorded frame event.
+    static LAST_FRAME_EVENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Test-only: force the probe on for the current thread without a log file
+/// and reset the captured events.
+#[cfg(test)]
+pub(crate) fn enable_probe_for_test() {
+    FORCE_PROBE.with(|flag| flag.set(true));
+    LAST_FRAME_EVENT.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// The R1.2 counter keys of each frame record, in report order (design §5.5).
 /// `active_block_lines`, `parse_line_calls` and `highlight_fallbacks` are
 /// filled by V110-05; `rewrapped_lines` and `materialized_line_bytes` by
@@ -75,6 +111,52 @@ pub struct FrameCounts {
     pub rewrapped_lines: Option<u64>,
     /// Bytes of rendered lines deep-copied by this frame.
     pub materialized_line_bytes: Option<u64>,
+}
+
+/// V110-05 highlighter activity accumulated over one frame by
+/// [`note_parse_lines`], [`note_highlight_fallback`] and
+/// [`note_active_block_lines`]. Several Markdown components may render in one
+/// frame, so the counters add up and the active block line count keeps the
+/// largest claim; the three R1.2 fields are written as measured values only
+/// when at least one note happened, and stay `null` otherwise.
+#[derive(Debug, Default, Clone, Copy)]
+struct HighlightActivity {
+    parse_line_calls: u64,
+    highlight_fallbacks: u64,
+    active_block_lines: Option<u64>,
+    touched: bool,
+}
+
+/// Report syntect `parse_line` calls of the frame being rendered (V110-05).
+pub fn note_parse_lines(count: u64) {
+    with_frame(|frame, _| {
+        frame.highlight.parse_line_calls += count;
+        frame.highlight.touched = true;
+    });
+}
+
+/// Report one whole-block highlight fallback of the frame being rendered
+/// (V110-05 R1.2: zero on append-path frames).
+pub fn note_highlight_fallback() {
+    with_frame(|frame, _| {
+        frame.highlight.highlight_fallbacks += 1;
+        frame.highlight.touched = true;
+    });
+}
+
+/// Report the complete line count of the active code block the streaming
+/// highlighter served in this frame (V110-05; the judgment script compares
+/// it with its own bundle-side derivation).
+pub fn note_active_block_lines(lines: u64) {
+    with_frame(|frame, _| {
+        frame.highlight.active_block_lines = Some(
+            frame
+                .highlight
+                .active_block_lines
+                .map_or(lines, |previous| previous.max(lines)),
+        );
+        frame.highlight.touched = true;
+    });
 }
 
 fn count_fields(counts: &FrameCounts) -> serde_json::Map<String, serde_json::Value> {
@@ -115,8 +197,11 @@ struct FrameTiming {
     /// Render schedule state when the frame started (V19-06 backpressure
     /// report): tier and latest-wins counters.
     backpressure: Option<RenderScheduleStats>,
-    /// R1.2 counters of the frame (V110-00 schema; reported by V110-05/06).
+    /// R1.2 counters of the frame (V110-00 schema; the replace API is
+    /// reserved for V110-06's `rewrapped_lines`/`materialized_line_bytes`).
     counts: FrameCounts,
+    /// V110-05 highlighter activity (see [`HighlightActivity`]).
+    highlight: HighlightActivity,
 }
 
 impl FrameTiming {
@@ -132,6 +217,7 @@ impl FrameTiming {
             output_hash: None,
             backpressure: None,
             counts: FrameCounts::default(),
+            highlight: HighlightActivity::default(),
         }
     }
 }
@@ -163,7 +249,7 @@ pub struct FrameProbe {
 
 impl FrameProbe {
     pub fn new(mode: &'static str) -> Self {
-        if log_path().is_none() {
+        if !probe_enabled() {
             return Self { active: false };
         }
         let active = ACTIVE_FRAME.with(|slot| {
@@ -251,10 +337,9 @@ fn record(frame: FrameTiming) {
     let write_compute = frame.write_compute.unwrap_or_default();
     let pure_compute = layout + paint + write_compute;
     let mut recorder = recorder().lock().unwrap_or_else(|error| error.into_inner());
-    if recorder.file.is_none() {
-        let Some(path) = log_path() else {
-            return;
-        };
+    if recorder.file.is_none()
+        && let Some(path) = log_path()
+    {
         recorder.file = File::create(path).ok();
     }
     recorder.sequence += 1;
@@ -292,7 +377,25 @@ fn record(frame: FrameTiming) {
     });
     if let Some(object) = event.as_object_mut() {
         object.extend(count_fields(&frame.counts));
+        if frame.highlight.touched {
+            // V110-05 fields are accumulated across every renderer of the
+            // frame; a measured frame writes all three, never a coerced zero.
+            object.insert(
+                "active_block_lines".to_owned(),
+                serde_json::json!(frame.highlight.active_block_lines),
+            );
+            object.insert(
+                "parse_line_calls".to_owned(),
+                serde_json::json!(frame.highlight.parse_line_calls),
+            );
+            object.insert(
+                "highlight_fallbacks".to_owned(),
+                serde_json::json!(frame.highlight.highlight_fallbacks),
+            );
+        }
     }
+    #[cfg(test)]
+    LAST_FRAME_EVENT.with(|slot| *slot.borrow_mut() = Some(event.to_string()));
     let Some(file) = recorder.file.as_mut() else {
         return;
     };
@@ -340,5 +443,50 @@ mod tests {
         assert_eq!(measured["highlight_fallbacks"], serde_json::json!(0));
         assert_eq!(measured["rewrapped_lines"], serde_json::json!(0));
         assert_eq!(measured["materialized_line_bytes"], serde_json::json!(2048));
+    }
+
+    #[test]
+    fn highlight_activity_accumulates_across_renderers_of_one_frame() {
+        // V110-05: parse calls and fallbacks add up over every Markdown of the
+        // frame, the active block keeps the largest claim, and a frame with
+        // no highlighter note leaves the three fields `null` (never 0).
+        enable_probe_for_test();
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let none: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(none["parse_line_calls"], serde_json::Value::Null);
+        let probe = FrameProbe::new("regular");
+        note_active_block_lines(12);
+        note_parse_lines(2);
+        note_active_block_lines(7);
+        note_parse_lines(1);
+        note_highlight_fallback();
+        note_highlight_fallback();
+        drop(probe);
+        let value =
+            serde_json::from_str::<serde_json::Value>(&last_frame_event().expect("frame event"))
+                .unwrap();
+        assert_eq!(value["active_block_lines"], serde_json::json!(12));
+        assert_eq!(value["parse_line_calls"], serde_json::json!(3));
+        assert_eq!(value["highlight_fallbacks"], serde_json::json!(2));
+        assert_eq!(value["rewrapped_lines"], serde_json::Value::Null);
+        let probe = FrameProbe::new("regular");
+        note_active_block_lines(0);
+        drop(probe);
+        let value =
+            serde_json::from_str::<serde_json::Value>(&last_frame_event().expect("frame event"))
+                .unwrap();
+        assert_eq!(
+            value["parse_line_calls"],
+            serde_json::json!(0),
+            "a measured frame writes 0, not null"
+        );
+        assert_eq!(value["active_block_lines"], serde_json::json!(0));
+    }
+
+    /// Last recorded frame event (test-only capture hook of `record`).
+    fn last_frame_event() -> Option<String> {
+        LAST_FRAME_EVENT.with(|slot| slot.borrow().clone())
     }
 }

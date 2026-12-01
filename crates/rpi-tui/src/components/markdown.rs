@@ -103,6 +103,40 @@ pub type ThemeTextFn = Box<dyn Fn(&str) -> String + Send + Sync>;
 /// Highlight callback (upstream `(code: string, lang?: string) => string[]`).
 pub type HighlightFn = Box<dyn Fn(&str, Option<&str>) -> Vec<String> + Send + Sync>;
 
+/// Resumable highlighter of the active (still streaming) code block
+/// (V110-05 R3.1, ADR-0052 decision 1 — rpi-owned [VARIANT]; upstream
+/// re-highlights the whole block every frame). The Markdown renderer offers
+/// one instance to the active block's code block on every frame; the
+/// implementation keeps syntect state after the last complete line and only
+/// parses what was appended. `None` factory (`MarkdownTheme::streaming_highlighter`)
+/// keeps the whole-block `highlight_code` path unchanged.
+///
+/// Invariant: `highlight(code, lang)` returns exactly the lines
+/// `highlight_code(code_without_trailing_newline, lang)` would return for
+/// the same theme, on every path — including after a fallback.
+pub trait StreamingCodeHighlighter: Send {
+    /// Highlight `code` in `lang`, returning one styled line per line of
+    /// input (the `highlight_code` shape). `code` is the block's literal; a
+    /// trailing `\n` marks the last line as complete (the renderer strips
+    /// it before calling `highlight_code`, so the result equals
+    /// `highlight_code(code_without_trailing_newline)` exactly).
+    /// Implementations must parse only the appended lines when `code`
+    /// extends the previously committed prefix and must produce
+    /// byte-identical output either way.
+    fn highlight(&mut self, code: &str, lang: Option<&str>) -> Arc<[String]>;
+    /// Whether the last [`highlight`](Self::highlight) call discarded an
+    /// existing committed state (key or prefix mismatch) and re-ran the
+    /// whole block. A first call on a fresh instance is not a fallback.
+    fn fell_back(&self) -> bool;
+}
+
+/// Factory of per-active-block [`StreamingCodeHighlighter`] instances
+/// (`MarkdownTheme::streaming_highlighter`). A new instance is created each
+/// time a block becomes the active code block, so no state outlives the
+/// block it belongs to (V110-05 R1.5.4).
+pub type StreamingHighlighterFactory =
+    Box<dyn Fn() -> Box<dyn StreamingCodeHighlighter> + Send + Sync>;
+
 /// Default text styling for markdown content (upstream `DefaultTextStyle`,
 /// markdown.ts:59-72). Applied to all text unless overridden by markdown
 /// formatting. Background color is applied at the padding stage, not here.
@@ -137,6 +171,10 @@ pub struct MarkdownTheme {
     pub strikethrough: ThemeTextFn,
     pub underline: ThemeTextFn,
     pub highlight_code: Option<HighlightFn>,
+    /// V110-05 R3.1: incremental highlighter for the active code block.
+    /// `None` (identity theme, snapshots, third-party themes) → whole-block
+    /// `highlight_code` path as before (V19-04).
+    pub streaming_highlighter: Option<StreamingHighlighterFactory>,
     /// Prefix applied to each rendered code block line (default: "  ").
     pub code_block_indent: Option<String>,
 }
@@ -162,6 +200,7 @@ impl MarkdownTheme {
             strikethrough: Box::new(identity),
             underline: Box::new(identity),
             highlight_code: None,
+            streaming_highlighter: None,
             code_block_indent: None,
         }
     }
@@ -319,6 +358,24 @@ struct HighlightKey {
 
 type BlockMap = HashMap<String, Arc<RenderedBlock>>;
 
+/// The active block's streaming highlighter and its owner (V110-05).
+struct StreamingHighlight {
+    state: Box<dyn StreamingCodeHighlighter>,
+    /// Byte offset of the owning code block's node in the normalized source;
+    /// `None` until a code block claims a fresh instance.
+    owner: Option<usize>,
+}
+
+/// Per-block hand-off slot filled by `render_block` (V110-05).
+struct BlockHighlightState {
+    streaming: Option<StreamingHighlight>,
+    /// Whether the block being rendered is the last top-level block — the
+    /// only place a streaming state may be created or rebuilt.
+    is_last_block: bool,
+    /// Set when a code block of this block used the streaming state.
+    claimed: bool,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Counts `render_block` calls (V19-04 R3.2.2: stable top-level blocks
@@ -344,6 +401,26 @@ pub struct Markdown {
     /// Highlighted code of the block currently being rendered (upstream
     /// `blockHighlightedCode`). Set only while `render_block` runs.
     block_highlighted_code: RefCell<Option<HashMap<HighlightKey, Arc<[String]>>>>,
+    /// V110-05 R3.1: the streaming highlighter of the active code block,
+    /// together with the identity (byte offset of its node in the normalized
+    /// source) of the code block that owns it. At most one exists per
+    /// component; it is released when the block closes, when a non-prefix
+    /// `set_text` replaces the text, on `invalidate()` and with the component
+    /// (R1.5.4: stable blocks never keep parser state). `None` unless the
+    /// theme provides a factory.
+    streaming_highlight: RefCell<Option<StreamingHighlight>>,
+    /// Per-block hand-off slot (like `block_highlighted_code`): while
+    /// `render_block` runs it carries the streaming highlighter and whether
+    /// the block is the document's last one; `render_token`'s code branch
+    /// claims it for the owning code block.
+    block_highlight_state: RefCell<Option<BlockHighlightState>>,
+    /// V110-05: the source set with [`Markdown::set_text`] was trimmed of a
+    /// trailing newline by its owner (upstream `text.trim()` on assistant
+    /// text, assistant-message.ts:100-103). The last line of the last block
+    /// is then complete in the message even though this component's text
+    /// does not end with `\n`; the streaming highlighter commits it in the
+    /// frame it completes and the probe reports the message-level count.
+    source_trailing_newline_trimmed: Cell<bool>,
     /// Monotonic content revision for [`Component::cache_revision`].
     revision: Cell<u64>,
     /// Process-unique instance id (V19-06).
@@ -1372,6 +1449,48 @@ fn fence_marker(raw: &str) -> Option<char> {
     }
 }
 
+/// V110-05: whether a fenced code block's source slice ends with its closing
+/// fence (CommonMark: same marker, at least the opener's length, spaces
+/// only around it). A closed block can no longer grow, so the streaming
+/// highlighter is released after serving it.
+fn code_block_is_closed(raw: &str) -> bool {
+    let Some(marker) = fence_marker(raw) else {
+        return false;
+    };
+    let marker_len = raw.bytes().take_while(|&b| b == marker as u8).count();
+    let Some(last_line) = raw.rsplit('\n').next() else {
+        return false;
+    };
+    let last_line = last_line.trim();
+    last_line.len() >= marker_len && last_line.chars().all(|c| c == marker)
+}
+
+/// V110-05 probe: complete (newline-terminated) content lines of a code
+/// block, matching the judgment script's bundle-side derivation
+/// (`judge.py::_split_fences`): every line between the fences counts except
+/// the still-open last line of the source. `trimmed_newline` marks a last
+/// line whose newline the component owner trimmed off the source.
+fn active_code_block_lines(
+    source: &str,
+    index: &LineIndex,
+    sp: Sourcepos,
+    fenced: bool,
+    closed: bool,
+    trimmed_newline: bool,
+) -> u64 {
+    let raw = node_slice(source, index, sp);
+    let end = index.byte_offset_of(sp.end.line, sp.end.column);
+    let terminated = source.as_bytes().get(end + 1) == Some(&b'\n') || (trimmed_newline && !closed);
+    let lines = raw.split('\n').count() as u64;
+    if fenced {
+        // opener + content (+ closing fence); the unterminated last line of
+        // an open block is the open line.
+        lines.saturating_sub(1 + u64::from(closed) + u64::from(!closed && !terminated))
+    } else {
+        lines.saturating_sub(u64::from(!terminated))
+    }
+}
+
 /// marked's `lang` normalization: `lang.trim().replace(/\\([\p{P}\p{S}])/gu,
 /// "$1")` (marked 18 `fences` tokenizer). comrak's `info` is the raw info
 /// string; unescape punctuation so the border line matches upstream.
@@ -1583,6 +1702,9 @@ impl Markdown {
             previous_blocks: RefCell::new(BlockMap::new()),
             previous_blocks_render_latex: Cell::new(None),
             block_highlighted_code: RefCell::new(None),
+            streaming_highlight: RefCell::new(None),
+            block_highlight_state: RefCell::new(None),
+            source_trailing_newline_trimmed: Cell::new(false),
             revision: Cell::new(0),
             instance_id: crate::tui::next_cache_instance_id(),
             last_external_revision: Cell::new(0),
@@ -1598,6 +1720,14 @@ impl Markdown {
         let text: String = text.into();
         if text == *self.text {
             return;
+        }
+        // V110-05: a non-append rewrite (Mermaid/transform switch, slot
+        // reuse for another message) discards the active block's streaming
+        // state together with the block generation it belonged to; the next
+        // active code block cold-starts a fresh one instead of paying a
+        // counted fallback.
+        if !text.starts_with(self.text.as_ref()) {
+            *self.streaming_highlight.get_mut() = None;
         }
         if let Some(cache) = self.cache.get_mut().take() {
             if cache.render_latex == self.options.render_latex {
@@ -1615,6 +1745,24 @@ impl Markdown {
 
     fn bump_revision(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    /// V110-05: whether this component currently holds a streaming highlighter
+    /// for an active code block (diagnostics and lifecycle tests; R1.5.4 —
+    /// stable blocks never hold one).
+    pub fn has_streaming_highlight_state(&self) -> bool {
+        self.streaming_highlight.borrow().is_some()
+    }
+
+    /// V110-05: record that the owner trimmed a trailing newline off the
+    /// source before [`set_text`](Self::set_text) (upstream `text.trim()` on
+    /// assistant text). Only the last block's last line is affected: it is
+    /// complete in the message, so the streaming highlighter commits it in
+    /// the frame it completes instead of one frame later. Rendering is not
+    /// affected — the highlighter's result never carries the trailing empty
+    /// element either way.
+    pub fn set_source_trailing_newline_trimmed(&mut self, trimmed: bool) {
+        self.source_trailing_newline_trimmed.set(trimmed);
     }
 
     /// Shared render output (V19-04 R1.4.6.2): internal/layout consumers can
@@ -1734,7 +1882,18 @@ impl Markdown {
 
         let mut block_map: BlockMap = BlockMap::new();
         let mut content_lines: Vec<String> = Vec::new();
+        // V110-05: the active block's streaming highlighter travels with the
+        // render (it cannot be borrowed across `render_block`, which takes
+        // `&self`). Each re-rendered block may claim it through the
+        // `block_highlight_state` slot; when the last block was re-rendered
+        // and no code block claimed the state (the stream moved on to a
+        // paragraph, a Mermaid transform moved the block), it is released.
+        let mut streaming = self.streaming_highlight.borrow_mut().take();
+        let last_position = top_blocks.len().checked_sub(1);
+        let mut last_block_rendered = false;
+        let mut claimed_by_last_block = false;
         for (position, block) in top_blocks.iter().enumerate() {
+            let is_last_block = Some(position) == last_position;
             let next_type = top_blocks.get(position + 1).map(Block::token_type);
             let raw = block_raw(block, normalized_text, &line_index);
             let mut reused = if reuse_blocks {
@@ -1761,6 +1920,11 @@ impl Markdown {
                         highlighted_code: HashMap::new(),
                     },
                 };
+                *self.block_highlight_state.borrow_mut() = Some(BlockHighlightState {
+                    streaming: streaming.take(),
+                    is_last_block,
+                    claimed: false,
+                });
                 self.render_block(
                     block,
                     normalized_text,
@@ -1771,6 +1935,13 @@ impl Markdown {
                     &default_context,
                     &mut rendered,
                 );
+                if let Some(slot) = self.block_highlight_state.borrow_mut().take() {
+                    streaming = slot.streaming;
+                    if is_last_block {
+                        last_block_rendered = true;
+                        claimed_by_last_block = slot.claimed;
+                    }
+                }
                 reused = Some(Arc::new(rendered));
             }
             let rendered = reused.expect("block is either reused or rendered");
@@ -1779,6 +1950,10 @@ impl Markdown {
             }
             content_lines.extend(rendered.lines.iter().cloned());
         }
+        if last_block_rendered && !claimed_by_last_block {
+            streaming = None;
+        }
+        *self.streaming_highlight.borrow_mut() = streaming;
 
         // Top/bottom padding (empty lines).
         let bg_fn = self
@@ -1898,6 +2073,88 @@ impl Markdown {
         rendered.lines = Arc::from(lines);
         rendered.width = width;
         rendered.next_token_type = next_token_type;
+    }
+
+    /// V110-05 R3.1: route a code block through the active block's streaming
+    /// highlighter. `code` is the fenced literal (its trailing newline tells
+    /// the highlighter that the last line is complete) or the de-indented
+    /// text; the returned lines are exactly `highlight_code(code_text, lang)`.
+    /// Returns `None` when the block keeps the whole-block path:
+    /// the theme has no factory, this render offers no state, the state
+    /// belongs to another code block, or the block is closed while no state
+    /// exists (a closed block is served from `highlighted_code`). Otherwise
+    /// the state highlights the block, the probe receives the block's complete
+    /// line count, and a closed block releases the state while keeping its
+    /// final lines in `highlighted_code` for the V19-04 reuse (R1.5.4).
+    fn highlight_streaming(
+        &self,
+        token: &Node<'_>,
+        source: &str,
+        index: &LineIndex,
+        code: &str,
+        lang: Option<&str>,
+        fenced: bool,
+    ) -> Option<Arc<[String]>> {
+        self.theme.streaming_highlighter.as_ref()?;
+        let sourcepos = token.data.borrow().sourcepos;
+        let owner = node_start_offset(source, index, token);
+        let closed = fenced && code_block_is_closed(node_slice(source, index, sourcepos));
+        let mut slot = self.block_highlight_state.borrow_mut();
+        let slot = slot.as_mut()?;
+        // A trailing newline the owner trimmed off makes the last line of the
+        // last block complete in the message; a literal that already ends
+        // with `\n` (closed block) needs no addition, and an empty literal
+        // has no content line at all (the trimmed newline closed the fence
+        // line, not a line of the block).
+        let trimmed_newline = slot.is_last_block
+            && self.source_trailing_newline_trimmed.get()
+            && !code.is_empty()
+            && !code.ends_with('\n');
+        let code_with_newline;
+        let code = if trimmed_newline {
+            code_with_newline = format!("{code}\n");
+            code_with_newline.as_str()
+        } else {
+            code
+        };
+        if slot.streaming.is_none() {
+            if !slot.is_last_block || closed {
+                return None;
+            }
+            let factory = self.theme.streaming_highlighter.as_ref()?;
+            slot.streaming = Some(StreamingHighlight {
+                state: factory(),
+                owner: None,
+            });
+        }
+        let streaming = slot.streaming.as_mut()?;
+        if streaming.owner.is_some_and(|known| known != owner) {
+            return None;
+        }
+        streaming.owner = Some(owner);
+        let lines = streaming.state.highlight(code, lang);
+        slot.claimed = true;
+        crate::benchmark::note_active_block_lines(active_code_block_lines(
+            source,
+            index,
+            sourcepos,
+            fenced,
+            closed,
+            trimmed_newline,
+        ));
+        if closed {
+            // The stream cannot append to this block any more: drop the
+            // parser state with the highlighter and keep only the result.
+            drop(slot.streaming.take());
+            let key = HighlightKey {
+                language: lang.map(str::to_string),
+                code: code.strip_suffix('\n').unwrap_or(code).to_string(),
+            };
+            if let Some(cache) = self.block_highlighted_code.borrow_mut().as_mut() {
+                cache.insert(key, Arc::clone(&lines));
+            }
+        }
+        Some(lines)
     }
 
     /// `applyDefaultStyle` (markdown.ts:250-277): base styling for all text.
@@ -2640,38 +2897,58 @@ impl Markdown {
                     remove_code_indent(node_slice(source, index, token.data.borrow().sourcepos))
                 };
                 if let Some(highlight_code) = &self.theme.highlight_code {
-                    // Reuse the block's highlighted code across resizes and
-                    // spacing changes (upstream `blockHighlightedCode`,
-                    // markdown.ts @ 0f21a3319). The block cache lives for
-                    // one theme/grammar generation; `invalidate()` clears it.
-                    let key = HighlightKey {
-                        language: if lang.is_empty() {
-                            None
-                        } else {
-                            Some(lang.clone())
-                        },
-                        code: code_text.clone(),
-                    };
-                    let mut highlighted = self.block_highlighted_code.borrow_mut();
-                    let highlighted_lines = if let Some(cache) = highlighted.as_mut() {
-                        if let Some(cached) = cache.get(&key) {
-                            Arc::clone(cached)
-                        } else {
-                            let lines: Arc<[String]> = highlight_code(
-                                &code_text,
-                                if lang.is_empty() { None } else { Some(&lang) },
-                            )
-                            .into();
-                            cache.insert(key, Arc::clone(&lines));
-                            lines
-                        }
+                    let lang_opt = if lang.is_empty() {
+                        None
                     } else {
-                        highlight_code(&code_text, if lang.is_empty() { None } else { Some(&lang) })
-                            .into()
+                        Some(lang.as_str())
                     };
-                    drop(highlighted);
-                    for highlighted_line in highlighted_lines.iter() {
-                        lines.push(format!("{indent}{highlighted_line}"));
+                    // V110-05 R3.1: the active (last, still open) code block
+                    // goes through the streaming highlighter first; every
+                    // other code block keeps the V19-04 whole-block path. The
+                    // highlighter sees the fenced literal with its trailing
+                    // newline, so the last line is committed in the frame it
+                    // completes (one parse per line instead of open + closed);
+                    // its result already matches `highlight_code(code_text)`.
+                    let streaming_code = if code_block.fenced {
+                        code_block.literal.as_str()
+                    } else {
+                        code_text.as_str()
+                    };
+                    let mut highlighted_lines = self.highlight_streaming(
+                        token,
+                        source,
+                        index,
+                        streaming_code,
+                        lang_opt,
+                        code_block.fenced,
+                    );
+                    if highlighted_lines.is_none() {
+                        // Reuse the block's highlighted code across resizes and
+                        // spacing changes (upstream `blockHighlightedCode`,
+                        // markdown.ts @ 0f21a3319). The block cache lives for
+                        // one theme/grammar generation; `invalidate()` clears it.
+                        let key = HighlightKey {
+                            language: lang_opt.map(str::to_string),
+                            code: code_text.clone(),
+                        };
+                        let mut highlighted = self.block_highlighted_code.borrow_mut();
+                        highlighted_lines = if let Some(cache) = highlighted.as_mut() {
+                            if let Some(cached) = cache.get(&key) {
+                                Some(Arc::clone(cached))
+                            } else {
+                                let lines: Arc<[String]> =
+                                    highlight_code(&code_text, lang_opt).into();
+                                cache.insert(key, Arc::clone(&lines));
+                                Some(lines)
+                            }
+                        } else {
+                            Some(highlight_code(&code_text, lang_opt).into())
+                        };
+                    }
+                    if let Some(highlighted_lines) = highlighted_lines {
+                        for highlighted_line in highlighted_lines.iter() {
+                            lines.push(format!("{indent}{highlighted_line}"));
+                        }
                     }
                 } else {
                     for code_line in code_text.split('\n') {
@@ -3263,6 +3540,8 @@ impl Component for Markdown {
         self.previous_blocks.get_mut().clear();
         self.previous_blocks_render_latex.set(None);
         *self.block_highlighted_code.get_mut() = None;
+        // V110-05: the streaming state belongs to the dropped generation.
+        *self.streaming_highlight.get_mut() = None;
         *self.default_style_prefix.get_mut() = None;
         self.bump_revision();
     }
@@ -3526,6 +3805,7 @@ mod tests {
             strikethrough: style("9", "29"),
             underline: style("4", "24"),
             highlight_code: None,
+            streaming_highlighter: None,
             code_block_indent: None,
         })
     }
@@ -5724,5 +6004,437 @@ $$");
             0,
             "an unchanged slot must keep its frame and block caches"
         );
+    }
+
+    // ── V110-05: streaming highlighter of the active code block ─────────────
+
+    /// Whole-block function shared by the theme hook and the test double.
+    type WholeBlockFn = Arc<dyn Fn(&str, Option<&str>) -> Vec<String> + Send + Sync>;
+
+    /// Shared record of a [`RecordingStreaming`] test double.
+    #[derive(Default)]
+    struct StreamingRecord {
+        /// (lang, code) of every `highlight` call, in order.
+        calls: std::sync::Mutex<Vec<(Option<String>, String)>>,
+        dropped: std::sync::atomic::AtomicBool,
+        fallbacks: std::sync::atomic::AtomicUsize,
+    }
+
+    /// `StreamingCodeHighlighter` test double: records every call, delegates
+    /// to the same whole-block function as the theme's `highlight_code`, and
+    /// reports its own `Drop`.
+    struct RecordingStreaming {
+        record: Arc<StreamingRecord>,
+        whole_block: WholeBlockFn,
+    }
+
+    impl Drop for RecordingStreaming {
+        fn drop(&mut self) {
+            self.record
+                .dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StreamingCodeHighlighter for RecordingStreaming {
+        fn highlight(&mut self, code: &str, lang: Option<&str>) -> Arc<[String]> {
+            self.record
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((lang.map(str::to_string), code.to_string()));
+            // The trait contract: a trailing newline marks the last line
+            // complete and is not part of the rendered lines.
+            let body = code.strip_suffix('\n').unwrap_or(code);
+            (self.whole_block)(body, lang).into()
+        }
+
+        fn fell_back(&self) -> bool {
+            self.record
+                .fallbacks
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+        }
+    }
+
+    /// Theme with a recording `highlight_code` and a recording streaming
+    /// highlighter factory (V110-05 wiring tests).
+    fn streaming_markdown(calls: &HighlightCalls, record: &Arc<StreamingRecord>) -> Markdown {
+        let whole_block: WholeBlockFn = Arc::new(|code: &str, _lang: Option<&str>| {
+            code.split('\n').map(|line| format!("HL({line})")).collect()
+        });
+        let mut theme = MarkdownTheme::identity();
+        theme.highlight_code = Some(Box::new({
+            let calls = Arc::clone(calls);
+            let whole_block = Arc::clone(&whole_block);
+            move |code: &str, lang: Option<&str>| {
+                calls
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((lang.map(str::to_string), code.to_string()));
+                whole_block(code, lang)
+            }
+        }));
+        theme.streaming_highlighter = Some(Box::new({
+            let record = Arc::clone(record);
+            let whole_block = Arc::clone(&whole_block);
+            move || {
+                Box::new(RecordingStreaming {
+                    record: Arc::clone(&record),
+                    whole_block: Arc::clone(&whole_block),
+                })
+            }
+        }));
+        Markdown::new("", 0, 0, Arc::new(theme), None, None)
+    }
+
+    fn streaming_calls(record: &StreamingRecord) -> Vec<(Option<String>, String)> {
+        record
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[test]
+    fn active_code_block_streams_through_the_state_and_releases_on_close() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+
+        markdown.set_text("```rust\nfn");
+        let frame = plain(&markdown, 80);
+        assert_eq!(
+            streaming_calls(&record),
+            vec![(Some("rust".into()), "fn".into())]
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the active block must not run the whole-block path"
+        );
+        assert!(markdown.has_streaming_highlight_state());
+
+        markdown.set_text("```rust\nfn main() {}\n");
+        let frame2 = plain(&markdown, 80);
+        assert_eq!(streaming_calls(&record).len(), 2);
+        // The fenced literal keeps its trailing newline: the last line is
+        // complete in the frame the newline arrives.
+        assert_eq!(streaming_calls(&record)[1].1, "fn main() {}\n");
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(frame2.iter().any(|line| line.contains("HL(fn main() {})")));
+
+        // The closing fence completes the block: the state serves this last
+        // frame, then is dropped; the final lines stay cached for V19-04.
+        markdown.set_text("```rust\nfn main() {}\n```\n");
+        let frame3 = plain(&markdown, 80);
+        assert_eq!(streaming_calls(&record).len(), 3);
+        assert!(
+            !markdown.has_streaming_highlight_state(),
+            "closed block releases the state"
+        );
+        assert!(record.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the closing frame is still incremental"
+        );
+
+        // A resize of the closed block is served from `highlighted_code`.
+        let frame4 = plain(&markdown, 40);
+        assert_eq!(calls.lock().unwrap().len(), 0);
+        assert_eq!(streaming_calls(&record).len(), 3);
+        assert!(!markdown.has_streaming_highlight_state());
+        assert!(frame4.iter().any(|line| line.contains("HL(fn main() {})")));
+        assert!(frame3.iter().any(|line| line.contains("HL(fn main() {})")));
+        assert!(frame.iter().any(|line| line.contains("HL(fn)")));
+    }
+
+    #[test]
+    fn streaming_output_is_byte_identical_to_the_whole_block_path() {
+        // Every frame of the streamed document equals the same document
+        // rendered by a theme without a streaming highlighter.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut streaming = streaming_markdown(&calls, &record);
+        let mut whole = counting_markdown(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let frames = [
+            "```rust\n",
+            "```rust\nfn",
+            "```rust\nfn main() {",
+            "```rust\nfn main() {\n    let x",
+            "```rust\nfn main() {\n    let x = 1;\n",
+            "```rust\nfn main() {\n    let x = 1;\n}\n``",
+            "```rust\nfn main() {\n    let x = 1;\n}\n```",
+            "```rust\nfn main() {\n    let x = 1;\n}\n```\n\nAfter.\n",
+        ];
+        for (i, text) in frames.iter().enumerate() {
+            for width in [80, 40] {
+                streaming.set_text(*text);
+                whole.set_text(*text);
+                assert_eq!(
+                    streaming.render(width),
+                    whole.render(width),
+                    "frame {i} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trimmed_trailing_newline_commits_the_last_line_when_it_completes() {
+        // The assistant component trims the message text (`text.trim()`,
+        // assistant-message.ts:100-103), so the active block's last line
+        // never carries its newline. The owner reports the trimmed newline;
+        // the highlighter then sees `line\n` and commits the line in the
+        // frame the newline arrived — one parse per line instead of open +
+        // committed one frame later — while the rendered lines stay those of
+        // the trimmed text.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        let mut whole = counting_markdown(Arc::new(std::sync::Mutex::new(Vec::new())));
+        markdown.set_source_trailing_newline_trimmed(true);
+        // The fence-only first frame: the trimmed newline closed the fence
+        // line, the block has no content line yet.
+        markdown.set_text("```rust");
+        markdown.set_source_trailing_newline_trimmed(false);
+        whole.set_text("```rust");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert_eq!(
+            streaming_calls(&record),
+            vec![(Some("rust".into()), String::new())]
+        );
+        markdown.set_source_trailing_newline_trimmed(true);
+        for text in [
+            "```rust\nfn",
+            "```rust\nfn main() {}\nlet x",
+            "```rust\nfn main() {}\nlet x = 1;\nlet y",
+        ] {
+            markdown.set_text(text);
+            whole.set_text(text);
+            assert_eq!(markdown.render(80), whole.render(80), "{text:?}");
+        }
+        let state_calls = streaming_calls(&record);
+        assert_eq!(state_calls.len(), 4);
+        assert_eq!(
+            state_calls[1..]
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "fn\n",
+                "fn main() {}\nlet x\n",
+                "fn main() {}\nlet x = 1;\nlet y\n"
+            ],
+            "every frame's last line is complete in the message"
+        );
+        // The closing frame: the literal already ends with the newline, no
+        // addition; the trimmed text renders identically.
+        markdown.set_text("```rust\nfn main() {}\nlet x = 1;\nlet y\n```\n");
+        whole.set_text("```rust\nfn main() {}\nlet x = 1;\nlet y\n```\n");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert_eq!(streaming_calls(&record).len(), 5);
+        assert!(!markdown.has_streaming_highlight_state());
+    }
+
+    #[test]
+    fn stable_code_blocks_never_touch_the_streaming_state() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        // First block closed and stable, second block open and streaming.
+        markdown.set_text("```rust\nfn a() {}\n```\n\n```rust\nfn b");
+        let _ = plain(&markdown, 80);
+        let state_calls = streaming_calls(&record);
+        assert_eq!(state_calls, vec![(Some("rust".into()), "fn b".into())]);
+        let whole = calls.lock().unwrap().clone();
+        assert_eq!(whole, vec![(Some("rust".into()), "fn a() {}".into())]);
+
+        // Resize re-renders both blocks: the stable one from `highlighted_code`,
+        // the active one through the state with its unchanged code.
+        let _ = plain(&markdown, 40);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "stable block must not re-highlight"
+        );
+        assert_eq!(streaming_calls(&record).len(), 2);
+        assert_eq!(streaming_calls(&record)[1].1, "fn b");
+
+        markdown.set_text("```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n");
+        let _ = plain(&markdown, 40);
+        assert_eq!(streaming_calls(&record).len(), 3);
+        assert_eq!(streaming_calls(&record)[2].1, "fn b() {}\n");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn closing_fence_with_following_text_releases_the_state_in_the_same_frame() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        markdown.set_text("```rust\nfn");
+        let _ = plain(&markdown, 80);
+        assert!(markdown.has_streaming_highlight_state());
+        // The Mermaid replay's last delta: closing fence and a paragraph.
+        markdown.set_text("```rust\nfn\n```\nAfter the diagram.\n");
+        let _ = plain(&markdown, 80);
+        assert_eq!(
+            streaming_calls(&record).len(),
+            2,
+            "the closing frame is still served incrementally"
+        );
+        assert_eq!(streaming_calls(&record)[1].1, "fn\n");
+        assert!(!markdown.has_streaming_highlight_state());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stream_moving_on_to_a_paragraph_releases_the_state() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        markdown.set_text("```rust\nfn");
+        let _ = plain(&markdown, 80);
+        assert!(markdown.has_streaming_highlight_state());
+        // A transform-style rewrite that turns the active code block into a
+        // paragraph (Mermaid art): the last block is not a code block, so
+        // the stale state is released and never rebuilt for it.
+        markdown.set_text("Some paragraph instead.\n");
+        let _ = plain(&markdown, 80);
+        assert!(!markdown.has_streaming_highlight_state());
+        assert!(record.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(streaming_calls(&record).len(), 1);
+    }
+
+    #[test]
+    fn non_prefix_set_text_and_invalidate_release_the_state() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        markdown.set_text("```rust\nfn a");
+        let _ = plain(&markdown, 80);
+        assert!(markdown.has_streaming_highlight_state());
+        // Append-only text keeps it.
+        markdown.set_text("```rust\nfn a() {}");
+        let _ = plain(&markdown, 80);
+        assert!(markdown.has_streaming_highlight_state());
+        assert!(!record.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        // A non-prefix rewrite drops it before the next render.
+        markdown.set_text("```python\ndef a():\n    pass");
+        assert!(!markdown.has_streaming_highlight_state());
+        assert!(record.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = plain(&markdown, 80);
+        assert!(
+            markdown.has_streaming_highlight_state(),
+            "the new active block cold-starts a fresh state"
+        );
+        assert_eq!(streaming_calls(&record).len(), 3);
+        assert_eq!(
+            streaming_calls(&record)[2],
+            (Some("python".into()), "def a():\n    pass".into())
+        );
+        // `invalidate()` (theme generation change) drops it as well; the next
+        // render rebuilds the active block from a fresh state (a cold start
+        // through the state, never a counted fallback).
+        markdown.invalidate();
+        assert!(!markdown.has_streaming_highlight_state());
+        let _ = plain(&markdown, 80);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the only code block is the active one: no whole-block run at all"
+        );
+        assert_eq!(
+            streaming_calls(&record).len(),
+            4,
+            "the active block cold-starts again"
+        );
+        assert_eq!(
+            streaming_calls(&record)[3],
+            (Some("python".into()), "def a():\n    pass".into())
+        );
+        assert_eq!(
+            record.fallbacks.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn streaming_state_is_not_created_for_themes_without_a_factory() {
+        // `counting_markdown` has `highlight_code` but no factory: the
+        // whole-block path serves every frame (unchanged V19-04 behavior).
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut markdown = counting_markdown(Arc::clone(&calls));
+        markdown.set_text("```rust\nfn");
+        let _ = plain(&markdown, 80);
+        markdown.set_text("```rust\nfn main() {}\n");
+        let _ = plain(&markdown, 80);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(!markdown.has_streaming_highlight_state());
+    }
+
+    #[test]
+    fn nested_code_blocks_of_the_active_list_do_not_fall_back_or_steal() {
+        // A streaming list item with two code blocks: the first nested block
+        // owns the fresh state, the second keeps the whole-block path (its
+        // code is not a prefix of the owner's) — never a fallback.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        markdown.set_text("- item\n\n  ```rust\n  fn a() {}\n  ```\n\n  ```rust\n  fn b");
+        let _ = plain(&markdown, 80);
+        let state_calls = streaming_calls(&record);
+        assert_eq!(state_calls.len(), 1);
+        assert!(state_calls[0].1.contains("fn b"), "{state_calls:?}");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "the first nested block uses the whole-block path"
+        );
+        assert_eq!(
+            record.fallbacks.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(markdown.has_streaming_highlight_state());
+    }
+
+    #[test]
+    fn active_code_block_lines_match_the_judgment_derivation() {
+        // V110-05 probe: the complete-line count of the last code block must
+        // equal `judge.py::_split_fences` (every line between the fences
+        // except the still-open last line of the source).
+        let cases: &[(&str, u64, bool)] = &[
+            ("```rust", 0, false),
+            ("```rust\n", 0, false),
+            ("```rust\nfn", 0, false),
+            ("```rust\nfn\n", 1, false),
+            ("```rust\na\nb", 1, false),
+            ("```rust\na\nb\n``", 2, false),
+            ("```rust\na\nb\n```", 2, true),
+            ("```rust\na\nb\n```\n", 2, true),
+            ("```rust\na\nb\n```\n\nAfter.\n", 2, true),
+            // Tilde fences: comrak closes them like backtick fences (the
+            // judgment script derives backtick fences only).
+            ("~~~sh\necho\n", 1, false),
+            ("~~~sh\necho\n~~~\n", 1, true),
+            ("````md\n```\ninner\n```\n````\n", 3, true),
+        ];
+        for &(text, expected_lines, expected_closed) in cases {
+            let index = LineIndex::build(text);
+            let arena = Arena::new();
+            let root = parse_document(&arena, text, &parser_options());
+            let last = root
+                .descendants()
+                .filter(|node| matches!(node.data.borrow().value, NodeValue::CodeBlock(_)))
+                .last()
+                .expect("a code block");
+            let sp = last.data.borrow().sourcepos;
+            let closed = code_block_is_closed(node_slice(text, &index, sp));
+            assert_eq!(closed, expected_closed, "closed for {text:?}");
+            assert_eq!(
+                active_code_block_lines(text, &index, sp, true, closed, false),
+                expected_lines,
+                "complete lines for {text:?}"
+            );
+        }
     }
 }

@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use rpi_tui::components::markdown::{HighlightFn, MarkdownTheme, ThemeTextFn};
+use rpi_tui::components::markdown::{
+    HighlightFn, MarkdownTheme, StreamingHighlighterFactory, ThemeTextFn,
+};
 
 use crate::core::themes::Theme;
 
@@ -22,9 +24,13 @@ use crate::core::themes::Theme;
 /// - `highlightCode` (theme.ts:1230-1255) is ported in
 ///   `crate::core::highlight` (syntect instead of highlight.js, ADR-0008 /
 ///   D-051); the hook is attached here so fenced code blocks render colored.
+/// - V110-05 (ADR-0052 decision 1, rpi [VARIANT]): the theme also provides a
+///   `streaming_highlighter` factory so the active code block is highlighted
+///   incrementally (byte-identical to `highlightCode`); upstream re-highlights
+///   the whole block every frame.
 /// - The theme is passed explicitly instead of read from a global.
 pub fn markdown_theme(theme: &Theme) -> Arc<MarkdownTheme> {
-    build_markdown_theme(theme, None)
+    build_markdown_theme(theme, None, true)
 }
 
 /// `getMarkdownThemeWithSettings` (interactive-mode.ts:1378-1383 @
@@ -32,10 +38,22 @@ pub fn markdown_theme(theme: &Theme) -> Arc<MarkdownTheme> {
 /// `snapshots.rs` and `MarkdownTheme::identity()` keep the explicit `None`
 /// fallback (byte-stable default extraction).
 pub fn markdown_theme_with_settings(theme: &Theme, code_block_indent: &str) -> Arc<MarkdownTheme> {
-    build_markdown_theme(theme, Some(code_block_indent.to_owned()))
+    build_markdown_theme(theme, Some(code_block_indent.to_owned()), true)
 }
 
-fn build_markdown_theme(theme: &Theme, code_block_indent: Option<String>) -> Arc<MarkdownTheme> {
+/// The interactive theme with the incremental highlighter disabled: the
+/// whole-block `highlight_code` path of V19-04 (test oracle for V110-05;
+/// snapshots and third-party themes built without a factory behave the same).
+#[cfg(test)]
+pub(crate) fn markdown_theme_full_path_only(theme: &Theme) -> Arc<MarkdownTheme> {
+    build_markdown_theme(theme, None, false)
+}
+
+fn build_markdown_theme(
+    theme: &Theme,
+    code_block_indent: Option<String>,
+    streaming: bool,
+) -> Arc<MarkdownTheme> {
     let fg = |color: &'static str| -> ThemeTextFn {
         let theme = theme.clone();
         Box::new(move |text: &str| theme.fg(color, text))
@@ -46,6 +64,18 @@ fn build_markdown_theme(theme: &Theme, code_block_indent: Option<String>) -> Arc
             crate::core::highlight::highlight_code(code, lang, &theme)
         })
     };
+    // V110-05: one resumable highlighter per active code block, bound to the
+    // same `Theme` instance as `highlight_code` so both paths style alike.
+    let streaming_highlighter: Option<StreamingHighlighterFactory> =
+        streaming.then(|| -> StreamingHighlighterFactory {
+            let theme = theme.clone();
+            Box::new(move || {
+                Box::new(crate::core::highlight::new_streaming_highlighter(
+                    theme.clone(),
+                ))
+                    as Box<dyn rpi_tui::components::markdown::StreamingCodeHighlighter>
+            })
+        });
     Arc::new(MarkdownTheme {
         heading: fg("mdHeading"),
         link: fg("mdLink"),
@@ -62,6 +92,7 @@ fn build_markdown_theme(theme: &Theme, code_block_indent: Option<String>) -> Arc
         strikethrough: Box::new(|text: &str| Theme::strikethrough(text)),
         underline: Box::new(|text: &str| Theme::underline(text)),
         highlight_code: Some(highlight_code),
+        streaming_highlighter,
         code_block_indent,
     })
 }
@@ -97,5 +128,192 @@ mod tests {
         assert_eq!(fallback[0], theme().fg("mdCodeBlock", "plain text"));
         let no_lang = highlight("plain text", None);
         assert_eq!(no_lang[0], theme().fg("mdCodeBlock", "plain text"));
+    }
+
+    #[test]
+    fn markdown_theme_wires_the_streaming_highlighter_for_the_active_block() {
+        // V110-05 FR-B R3: the interactive theme injects the factory; the
+        // whole-block-only variant (oracle) and identity themes do not.
+        let loaded = theme();
+        let _generation = crate::core::themes::THEME_GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let md = markdown_theme(&loaded);
+        let factory = md
+            .streaming_highlighter
+            .as_ref()
+            .expect("streaming highlighter factory wired");
+        let mut state = factory();
+        let first = state.highlight("fn main() {\n    1\n}", Some("rust"));
+        assert!(!state.fell_back(), "a first call is a cold start");
+        let second = state.highlight("fn main() {\n    1\n}\n", Some("rust"));
+        assert!(!state.fell_back());
+        // The trailing newline marks the last line complete and is not part
+        // of the result (the renderer strips it before `highlight_code`).
+        let oracle = (md.highlight_code.as_ref().expect("highlight hook"))(
+            "fn main() {\n    1\n}",
+            Some("rust"),
+        );
+        assert_eq!(second.as_ref(), oracle.as_slice());
+        assert_eq!(first.len(), 3);
+        // The oracle variant is built from a theme loaded before the lock
+        // (loading a theme bumps the generation under the same test lock).
+        let full_only = markdown_theme_full_path_only(&loaded);
+        assert!(!full_only.streaming_highlighter.is_some());
+        assert!(!MarkdownTheme::identity().streaming_highlighter.is_some());
+    }
+
+    /// V110-05 §4 `active_code_block_incremental_path_is_byte_identical`:
+    /// every frame of a streamed code block rendered with the interactive
+    /// theme (streaming highlighter) equals the same frame rendered by the
+    /// whole-block-only theme — at 80 and 200 columns, across resizes, a
+    /// theme switch, `invalidate()` and a transform rewrite of the block.
+    /// The whole-block highlighter runs once per active block (cold start)
+    /// and once when the transform rewrites it, never on an append frame.
+    #[test]
+    fn active_code_block_incremental_path_is_byte_identical() {
+        use rpi_tui::components::markdown::{Markdown, MarkdownOptions};
+        use rpi_tui::tui::Component as _;
+        use std::sync::Arc as StdArc;
+
+        let dark = theme();
+        let light = load_theme("light", None).expect("builtin light theme");
+        let _generation = crate::core::themes::THEME_GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let streaming_dark = markdown_theme(&dark);
+        let full_dark = markdown_theme_full_path_only(&dark);
+        let streaming_light = markdown_theme(&light);
+        let full_light = markdown_theme_full_path_only(&light);
+        let code: String = (0..14)
+            .map(|i| {
+                format!(
+                    "pub fn f{i}(x: usize) -> usize {{ /* 注释 {i} 🚀 */ x * {} }}\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let document = format!("Intro paragraph.\n\n```rust\n{code}```\n\nOutro paragraph.\n");
+        // Token-sized deltas so the open line changes every frame and a line
+        // completes every ~2 frames; the last delta carries the closing
+        // fence and the outro together (the Mermaid replay's shape).
+        let mut frames: Vec<String> = Vec::new();
+        let mut accumulated = String::new();
+        let total = document.chars().count();
+        for (i, ch) in document.chars().enumerate() {
+            accumulated.push(ch);
+            if (i + 1) % 29 == 0 || i + 1 == total {
+                frames.push(accumulated.clone());
+            }
+        }
+        assert_eq!(frames.last().map(String::as_str), Some(document.as_str()));
+        let transform: rpi_tui::components::markdown::MarkdownTransformFn =
+            StdArc::new(|source: &str, _width: usize| {
+                // Rewrites the active block once it has grown: a non-prefix
+                // change of the code text (fallback + rebuild on the
+                // streaming side, a plain re-highlight on the oracle side).
+                if source.len() > 300 {
+                    source.replace("pub fn", "fn")
+                } else {
+                    source.to_string()
+                }
+            });
+        let options = MarkdownOptions {
+            transform: Some(transform),
+            transform_revision: Some(StdArc::new(|| 1)),
+            ..MarkdownOptions::default()
+        };
+
+        let mut cold_starts = 0usize;
+        let mut previous: Option<&String> = None;
+        for (index, text) in frames.iter().enumerate() {
+            let last = index + 1 == frames.len();
+            // Dark theme on every frame; the light theme on the last frame
+            // (theme switch); resizes and `invalidate()` every 4th frame.
+            let thorough = last || index % 4 == 0;
+            for (streaming_theme, full_theme) in [
+                (&streaming_dark, &full_dark),
+                (&streaming_light, &full_light),
+            ]
+            .into_iter()
+            .filter(|(theme, _)| thorough || StdArc::ptr_eq(theme, &streaming_dark))
+            {
+                for width in [80usize, 200] {
+                    let render =
+                        |theme: &StdArc<MarkdownTheme>, options: Option<MarkdownOptions>| {
+                            let mut markdown =
+                                Markdown::new("", 1, 0, StdArc::clone(theme), None, options);
+                            // Emulate the assistant component: the text is
+                            // trimmed and the owner reports the trimmed
+                            // trailing newline (assistant-message.ts:100-103),
+                            // so frames ending in `\n` exercise the
+                            // complete-last-line shape.
+                            markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
+                            markdown.set_text(text.trim());
+                            let first = markdown.render_shared(width);
+                            if !thorough {
+                                return (first.clone(), first.clone(), first.clone(), first);
+                            }
+                            // Same frame, other width (resize), then back, then an
+                            // `invalidate()` (theme generation change) re-render.
+                            let resized =
+                                markdown.render_shared(if width == 80 { 120 } else { 60 });
+                            let back = markdown.render_shared(width);
+                            markdown.invalidate();
+                            let invalidated = markdown.render_shared(width);
+                            (first, resized, back, invalidated)
+                        };
+                    let streaming = render(streaming_theme, Some(options.clone()));
+                    let full = render(full_theme, Some(options.clone()));
+                    assert_eq!(streaming.0, full.0, "frame {index} at {width}");
+                    assert_eq!(streaming.1, full.1, "frame {index} resized");
+                    assert_eq!(streaming.2, full.2, "frame {index} resized back");
+                    assert_eq!(streaming.3, full.3, "frame {index} after invalidate");
+                }
+            }
+            // Counting invariant on the streaming side (transform active):
+            // the whole-block highlighter runs only when the active block is
+            // created or rewritten by the transform, never on an append frame
+            // of the transformed text.
+            let transform = options.transform.as_ref().expect("transform");
+            let transformed_previous = previous.map(|p| transform(p.trim(), 78));
+            let transformed_now = transform(text.trim(), 78);
+            let append_frame = transformed_previous
+                .as_ref()
+                .is_some_and(|tp| transformed_now.starts_with(tp.as_str()));
+            let first_code_frame = previous.is_some_and(|p| !p.contains("```rust"));
+            let mut markdown = Markdown::new(
+                "",
+                1,
+                0,
+                StdArc::clone(&streaming_dark),
+                None,
+                Some(options.clone()),
+            );
+            markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
+            if let Some(previous) = previous {
+                markdown.set_source_trailing_newline_trimmed(previous.ends_with('\n'));
+                markdown.set_text(previous.trim());
+                let _ = markdown.render_shared(80);
+                markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
+            }
+            crate::core::highlight::reset_highlight_call_count();
+            markdown.set_text(text.trim());
+            let _ = markdown.render_shared(80);
+            let whole_block_runs = crate::core::highlight::highlight_call_count();
+            if !append_frame || first_code_frame {
+                cold_starts += whole_block_runs;
+            } else {
+                assert_eq!(
+                    whole_block_runs, 0,
+                    "frame {index} is an append frame and must not re-highlight the block"
+                );
+            }
+            previous = Some(text);
+        }
+        assert!(
+            cold_starts >= 2,
+            "cold start + transform rewrite expected, got {cold_starts}"
+        );
     }
 }

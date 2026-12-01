@@ -456,6 +456,9 @@ impl AssistantMessageComponent {
                         SlotKind::Text,
                         trimmed,
                         "assistant",
+                        // V110-05: the trim removed a trailing newline, so
+                        // the last line is complete in the message.
+                        text.ends_with('\n'),
                     );
                     next_slots.push(MarkdownSlot {
                         kind: SlotKind::Text,
@@ -468,12 +471,14 @@ impl AssistantMessageComponent {
                     // Merge consecutive thinking blocks into one run
                     // (assistant-message.ts:104-116).
                     let mut thinking_blocks: Vec<String> = Vec::new();
+                    let mut thinking_trailing_newline = false;
                     while i < snapshot.content.len() {
                         match &snapshot.content[i] {
                             VisibleBlock::Thinking(thinking) => {
                                 let trimmed = thinking.trim();
                                 if !trimmed.is_empty() {
                                     thinking_blocks.push(trimmed.to_string());
+                                    thinking_trailing_newline = thinking.ends_with('\n');
                                 }
                                 i += 1;
                             }
@@ -523,6 +528,7 @@ impl AssistantMessageComponent {
                             SlotKind::Thinking,
                             &joined,
                             "assistant-thinking",
+                            thinking_trailing_newline,
                         );
                         next_slots.push(MarkdownSlot {
                             kind: SlotKind::Thinking,
@@ -624,16 +630,18 @@ impl AssistantMessageComponent {
         kind: SlotKind,
         text: &str,
         message_type: &str,
+        trailing_newline_trimmed: bool,
     ) -> Arc<StdMutex<Markdown>> {
         if let Some(slot) = previous_slots.get(slot_index)
             && slot.kind == kind
         {
             let markdown = Arc::clone(&slot.markdown);
-            markdown
+            let mut markdown = markdown
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .set_text(text);
-            return markdown;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            markdown.set_text(text);
+            markdown.set_source_trailing_newline_trimmed(trailing_newline_trimmed);
+            return Arc::clone(&slot.markdown);
         }
         let default_text_style = match kind {
             SlotKind::Text => None,
@@ -648,14 +656,16 @@ impl AssistantMessageComponent {
         };
         #[cfg(test)]
         MARKDOWN_COUNT.with(|count| count.set(count.get() + 1));
-        Arc::new(StdMutex::new(Markdown::new(
+        let mut markdown = Markdown::new(
             text,
             self.output_pad,
             0,
             Arc::clone(&self.markdown_theme),
             default_text_style,
             self.markdown_options(message_type),
-        )))
+        );
+        markdown.set_source_trailing_newline_trimmed(trailing_newline_trimmed);
+        Arc::new(StdMutex::new(markdown))
     }
 
     fn has_visible_content_from(&self, content: &[VisibleBlock], start_run: usize) -> bool {
@@ -1175,6 +1185,73 @@ mod tests {
                 last <= first * 25,
                 "per-delta cost regressed towards quadratic: 10KB {first:?} vs 200KB {last:?} \
                  (linear target is ~18x; the pre-fix quadratic measured ~60x)"
+            );
+        } else {
+            panic!("bench did not reach all checkpoints");
+        }
+    }
+
+    /// V110-05 FR-D bench: an active Rust code block streamed through
+    /// `update_content` + `render` at 100 columns while it grows to
+    /// 10/50/100/200 lines (one line per delta, like the replay harness's
+    /// language scenarios). Before V110-05 every frame re-highlighted the
+    /// whole block (about 72 µs per line: ~0.7 ms at 10 lines vs ~14 ms at
+    /// 200, a ~20x ratio); with the incremental highlighter the syntect cost
+    /// per frame is one line, and what still grows with the block is the
+    /// per-frame re-wrapping and line materialization of the active block
+    /// (about 7 µs per line, R3.2/R3.3 — V110-06's budget). The guard fails
+    /// on the pre-fix ratio: the 200-line checkpoint may cost at most 12x
+    /// the 10-line one (measured ~9.5x after V110-05); V110-06 tightens it
+    /// once the complete lines stop being re-wrapped. `#[ignore]`d
+    /// benchmark; run with `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "V110-05 bench: run explicitly with --release --ignored --nocapture"]
+    fn folded_delta_update_render_bench_active_code_block() {
+        let mut component = AssistantMessageComponent::new(
+            None,
+            false,
+            theme(),
+            markdown_theme(&load_theme("dark", None).unwrap()),
+            "Thinking...",
+            1,
+            Vec::new(),
+        );
+        let checkpoints: [usize; 4] = [10, 50, 100, 200];
+        let mut accumulated = String::from("```rust\n");
+        let mut line = 0usize;
+        let mut checkpoint_idx = 0usize;
+        let mut first_checkpoint_elapsed: Option<std::time::Duration> = None;
+        let mut last_checkpoint_elapsed: Option<std::time::Duration> = None;
+        while checkpoint_idx < checkpoints.len() {
+            accumulated.push_str(&format!(
+                "pub fn stream_{line}(value: usize) -> usize {{ value * {} }}\n",
+                line + 1
+            ));
+            line += 1;
+            let message = SharedAssistantMessage::new(message(vec![text(&accumulated)]));
+            let start = std::time::Instant::now();
+            component.update_content(&message, true);
+            let lines = component.render(100);
+            let elapsed = start.elapsed();
+            if line == checkpoints[checkpoint_idx] {
+                println!(
+                    "active code block @ {line} lines ({} frame lines): {:?}",
+                    lines.len(),
+                    elapsed
+                );
+                if checkpoint_idx == 0 {
+                    first_checkpoint_elapsed = Some(elapsed);
+                }
+                if checkpoint_idx == checkpoints.len() - 1 {
+                    last_checkpoint_elapsed = Some(elapsed);
+                }
+                checkpoint_idx += 1;
+            }
+        }
+        if let (Some(first), Some(last)) = (first_checkpoint_elapsed, last_checkpoint_elapsed) {
+            assert!(
+                last <= first * 12,
+                "per-delta cost grows with the active block like before V110-05: 10 lines {first:?} vs 200 lines {last:?}"
             );
         } else {
             panic!("bench did not reach all checkpoints");

@@ -39,6 +39,7 @@ fn theme() -> Arc<MarkdownTheme> {
         strikethrough: style("9", "29"),
         underline: style("4", "24"),
         highlight_code: None,
+        streaming_highlighter: None,
         code_block_indent: None,
     })
 }
