@@ -432,11 +432,10 @@ mod tests {
                         "frame {index} at {width}"
                     );
                 } else {
-                    // Every later frame: the finished block is reused as is
-                    // while it stays the last block (per-line segments), and
-                    // becomes one segment once it no longer is (whole
-                    // re-layout for its spacing) or the stream ends (merge)
-                    // — exactly the cache-less variant's segments either way.
+                    // Every later frame in this sequence: the paragraph after
+                    // the block has started, so the finished block was laid
+                    // out whole for its spacing (one segment) — the same
+                    // segments as the cache-less variant.
                     assert_eq!(
                         cached_lines.segments().len(),
                         whole_lines.segments().len(),

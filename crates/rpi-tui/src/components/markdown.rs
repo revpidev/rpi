@@ -7636,9 +7636,9 @@ $$");
 
     /// The closing frame of the active code block still reuses the prefix
     /// (nothing complete is laid out again and `rewrapped_lines` reports 0)
-    /// but keeps no cache afterwards: a closed block cannot grow, and from
-    /// from then on it keeps no cache (it becomes one segment once it is no
-    /// longer the last block or the stream ends) while the output matches
+    /// but keeps no cache afterwards: a closed block cannot grow, so no
+    /// cache is kept from then on (the block becomes one segment once it is
+    /// no longer the last block or the stream ends) while the output matches
     /// the cache-less variant (R1.5.4).
     #[test]
     fn closing_frame_reuses_the_prefix_but_a_closed_block_keeps_no_cache() {
