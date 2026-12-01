@@ -38,8 +38,37 @@ fn require_plugin() -> Option<PathBuf> {
     None
 }
 
+/// A packaged plugin directory (the 180 MB cdylib copy plus its manifest)
+/// that is removed on drop, including on an assertion panic, so repeated
+/// `cargo test --workspace` runs do not accumulate `/tmp` dirs (KI-08: the
+/// `full` package used to be left behind on every run).
+struct Package(PathBuf);
+
+impl Package {
+    fn dir(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Package {
+    fn drop(&mut self) {
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}
+
+/// The test's temp root (agent dir, project dir); removed on drop.
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Package the cdylib with a manifest carrying the given capabilities.
-fn package(tag: &str, capabilities: &str, plugin: &Path) -> PathBuf {
+fn package(tag: &str, capabilities: &str, plugin: &Path) -> Package {
     let dir = std::env::temp_dir().join(format!(
         "rpi-sub-l0-{tag}-{}-{}",
         std::process::id(),
@@ -61,7 +90,7 @@ fn package(tag: &str, capabilities: &str, plugin: &Path) -> PathBuf {
         ),
     )
     .expect("manifest");
-    plugin_dir
+    Package(plugin_dir)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -69,8 +98,10 @@ async fn l0_load_capability_denied_and_full_surface() {
     let Some(plugin) = require_plugin() else {
         return;
     };
-    let sandbox = std::env::temp_dir().join(format!("rpi-sub-l0-sandbox-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&sandbox);
+    let sandbox_guard =
+        Sandbox(std::env::temp_dir().join(format!("rpi-sub-l0-sandbox-{}", std::process::id())));
+    let sandbox = sandbox_guard.0.as_path();
+    let _ = std::fs::remove_dir_all(sandbox);
     std::fs::create_dir_all(sandbox.join("proj/.rpi")).unwrap();
     std::fs::create_dir_all(sandbox.join("agent")).unwrap();
     // Isolate the loaded plugin's discovery from the developer's real ~/.rpi.
@@ -82,14 +113,16 @@ async fn l0_load_capability_denied_and_full_surface() {
     //    and init fails the load with capabilityDenied.
     let denied_package = package("denied", r#"["commands","session"]"#, &plugin);
     let host = NativeExtensionHost::new(sandbox.join("proj").to_string_lossy().as_ref());
-    let errors = host.load_paths(std::slice::from_ref(&denied_package)).await;
+    let errors = host
+        .load_paths(std::slice::from_ref(denied_package.dir()))
+        .await;
     assert!(
         errors
             .iter()
             .any(|error| error.error.contains("capabilityDenied")),
         "expected capabilityDenied load error, got {errors:?}"
     );
-    let _ = std::fs::remove_dir_all(denied_package.parent().unwrap());
+    drop(denied_package);
 
     // 2. The real manifest surface loads clean and registers the tool
     //    (TE09: `ui` joins the capabilities for registerMessageRenderer).
@@ -99,7 +132,7 @@ async fn l0_load_capability_denied_and_full_surface() {
         &plugin,
     );
     let host = NativeExtensionHost::new(sandbox.join("proj").to_string_lossy().as_ref());
-    let errors = host.load_paths(&[package]).await;
+    let errors = host.load_paths(std::slice::from_ref(package.dir())).await;
     assert!(errors.is_empty(), "{errors:?}");
     let definition = host
         .get_tool_definition("subagent")
@@ -141,5 +174,7 @@ async fn l0_load_capability_denied_and_full_surface() {
         assert!(text.contains(&format!("- {name} (builtin")), "{text}");
     }
 
-    let _ = std::fs::remove_dir_all(&sandbox);
+    drop(package);
+    drop(host);
+    // `sandbox_guard` removes the sandbox on drop.
 }
