@@ -245,9 +245,11 @@ mod tests {
                                 Markdown::new("", 1, 0, StdArc::clone(theme), None, options);
                             // Emulate the assistant component: the text is
                             // trimmed and the owner reports the trimmed
-                            // trailing newline (assistant-message.ts:100-103),
-                            // so frames ending in `\n` exercise the
-                            // complete-last-line shape.
+                            // trailing newline (assistant-message.ts:155-158
+                            // @ fb0fe823), so frames ending in `\n`
+                            // exercise the complete-last-line shape; the
+                            // streaming slot opts in while streaming.
+                            markdown.set_streaming_highlight_enabled(true);
                             markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
                             markdown.set_text(text.trim());
                             let first = markdown.render_shared(width);
@@ -290,6 +292,7 @@ mod tests {
                 None,
                 Some(options.clone()),
             );
+            markdown.set_streaming_highlight_enabled(true);
             markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
             if let Some(previous) = previous {
                 markdown.set_source_trailing_newline_trimmed(previous.ends_with('\n'));

@@ -414,9 +414,16 @@ pub struct Markdown {
     /// the block is the document's last one; `render_token`'s code branch
     /// claims it for the owning code block.
     block_highlight_state: RefCell<Option<BlockHighlightState>>,
+    /// V110-05: whether the owner streams this component's text and wants
+    /// the active code block highlighted incrementally
+    /// ([`Markdown::set_streaming_highlight_enabled`]). Off by default: a
+    /// component whose text is complete must not keep parser state for a
+    /// trailing unclosed fence (R1.5.4), so only the assistant slots opt in
+    /// while `is_streaming` holds.
+    streaming_highlight_enabled: Cell<bool>,
     /// V110-05: the source set with [`Markdown::set_text`] was trimmed of a
     /// trailing newline by its owner (upstream `text.trim()` on assistant
-    /// text, assistant-message.ts:100-103). The last line of the last block
+    /// text, assistant-message.ts:155-158 @ fb0fe823). The last line of the last block
     /// is then complete in the message even though this component's text
     /// does not end with `\n`; the streaming highlighter commits it in the
     /// frame it completes and the probe reports the message-level count.
@@ -1461,6 +1468,12 @@ fn code_block_is_closed(raw: &str) -> bool {
     let Some(last_line) = raw.rsplit('\n').next() else {
         return false;
     };
+    // CommonMark: the closing fence may be indented by up to three spaces
+    // and followed by spaces/tabs only. A line indented further is content.
+    let indent = last_line.len() - last_line.trim_start_matches([' ', '\t']).len();
+    if indent > 3 {
+        return false;
+    }
     let last_line = last_line.trim();
     last_line.len() >= marker_len && last_line.chars().all(|c| c == marker)
 }
@@ -1704,6 +1717,7 @@ impl Markdown {
             block_highlighted_code: RefCell::new(None),
             streaming_highlight: RefCell::new(None),
             block_highlight_state: RefCell::new(None),
+            streaming_highlight_enabled: Cell::new(false),
             source_trailing_newline_trimmed: Cell::new(false),
             revision: Cell::new(0),
             instance_id: crate::tui::next_cache_instance_id(),
@@ -1752,6 +1766,19 @@ impl Markdown {
     /// stable blocks never hold one).
     pub fn has_streaming_highlight_state(&self) -> bool {
         self.streaming_highlight.borrow().is_some()
+    }
+
+    /// V110-05: opt in to (or out of) incremental highlighting of the active
+    /// code block. The owner that streams text enables it while streaming
+    /// and disables it once the text is complete: disabling releases the
+    /// streaming state at once, so a finished message whose last block is an
+    /// unclosed fence keeps no parser state (R1.5.4). Rendering is not
+    /// affected either way — both paths produce the same bytes.
+    pub fn set_streaming_highlight_enabled(&mut self, enabled: bool) {
+        self.streaming_highlight_enabled.set(enabled);
+        if !enabled {
+            *self.streaming_highlight.get_mut() = None;
+        }
     }
 
     /// V110-05: record that the owner trimmed a trailing newline off the
@@ -2095,6 +2122,9 @@ impl Markdown {
         lang: Option<&str>,
         fenced: bool,
     ) -> Option<Arc<[String]>> {
+        if !self.streaming_highlight_enabled.get() {
+            return None;
+        }
         self.theme.streaming_highlighter.as_ref()?;
         let sourcepos = token.data.borrow().sourcepos;
         let owner = node_start_offset(source, index, token);
@@ -6085,7 +6115,9 @@ $$");
                 })
             }
         }));
-        Markdown::new("", 0, 0, Arc::new(theme), None, None)
+        let mut markdown = Markdown::new("", 0, 0, Arc::new(theme), None, None);
+        markdown.set_streaming_highlight_enabled(true);
+        markdown
     }
 
     fn streaming_calls(record: &StreamingRecord) -> Vec<(Option<String>, String)> {
@@ -6182,7 +6214,7 @@ $$");
     #[test]
     fn trimmed_trailing_newline_commits_the_last_line_when_it_completes() {
         // The assistant component trims the message text (`text.trim()`,
-        // assistant-message.ts:100-103), so the active block's last line
+        // assistant-message.ts:155-158), so the active block's last line
         // never carries its newline. The owner reports the trimmed newline;
         // the highlighter then sees `line\n` and commits the line in the
         // frame the newline arrived — one parse per line instead of open +
@@ -6234,6 +6266,82 @@ $$");
         assert_eq!(markdown.render(80), whole.render(80));
         assert_eq!(streaming_calls(&record).len(), 5);
         assert!(!markdown.has_streaming_highlight_state());
+    }
+
+    #[test]
+    fn finished_message_with_unclosed_fence_keeps_no_parser_state() {
+        // R1.5.4: a message that stopped streaming while its last block is
+        // still an open fence must not keep parser state. The owner disables
+        // the streaming highlight when `is_streaming` ends; the state goes at
+        // once, rendering stays byte-identical, and a slot that streams again
+        // (a message continuing after a tool call) cold-starts a new state.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        let mut whole = counting_markdown(Arc::new(std::sync::Mutex::new(Vec::new())));
+        markdown.set_source_trailing_newline_trimmed(true);
+        markdown.set_text("```rust\nfn a() {}\nfn b");
+        whole.set_text("```rust\nfn a() {}\nfn b");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert!(markdown.has_streaming_highlight_state());
+        // Streaming ends with the fence still open.
+        markdown.set_streaming_highlight_enabled(false);
+        assert!(
+            !markdown.has_streaming_highlight_state(),
+            "a finished message keeps no parser state"
+        );
+        assert!(record.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert!(!markdown.has_streaming_highlight_state());
+        assert_eq!(
+            streaming_calls(&record).len(),
+            1,
+            "no state is created while disabled"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "the block is served by the whole-block path"
+        );
+        // The message streams again: a fresh state cold-starts for the open block.
+        markdown.set_streaming_highlight_enabled(true);
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\nfn c");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}\nfn c");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert!(markdown.has_streaming_highlight_state());
+        assert_eq!(streaming_calls(&record).len(), 2);
+        assert_eq!(
+            record.fallbacks.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[test]
+    fn streaming_highlight_is_opt_in_and_off_by_default() {
+        // Only the component that knows it is streaming opts in; every other
+        // Markdown built with the interactive theme keeps the V19-04 path.
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = streaming_markdown(&calls, &record);
+        markdown.set_streaming_highlight_enabled(false);
+        markdown.set_text("```rust\nfn");
+        let _ = plain(&markdown, 80);
+        assert!(streaming_calls(&record).is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(!markdown.has_streaming_highlight_state());
+    }
+
+    #[test]
+    fn closing_fence_indentation_follows_commonmark() {
+        // Up to three spaces of indentation still close the block; four or
+        // more make the line content (and the probe counts it as open).
+        assert!(code_block_is_closed("```rust\na\n```"));
+        assert!(code_block_is_closed("```rust\na\n   ```"));
+        assert!(code_block_is_closed("```rust\na\n```   "));
+        assert!(!code_block_is_closed("```rust\na\n    ```"));
+        assert!(!code_block_is_closed("```rust\na\n```x"));
     }
 
     #[test]
@@ -6375,8 +6483,8 @@ $$");
     #[test]
     fn nested_code_blocks_of_the_active_list_do_not_fall_back_or_steal() {
         // A streaming list item with two code blocks: the first nested block
-        // owns the fresh state, the second keeps the whole-block path (its
-        // code is not a prefix of the owner's) — never a fallback.
+        // is closed, so it keeps the whole-block path (and its cache entry);
+        // the second (open) block owns the fresh state. Never a fallback.
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = Arc::new(StreamingRecord::default());
         let mut markdown = streaming_markdown(&calls, &record);

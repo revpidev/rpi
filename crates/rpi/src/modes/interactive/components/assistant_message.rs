@@ -134,6 +134,17 @@ struct MarkdownSlot {
     markdown: Arc<StdMutex<Markdown>>,
 }
 
+/// V110-05: what the component knows about a slot's text and the Markdown
+/// cannot see — whether the slot is still streaming (the active code block
+/// is then highlighted incrementally; a finished slot keeps no parser state,
+/// R1.5.4) and whether `text.trim()` removed a trailing newline (the last
+/// line is complete in the message, assistant-message.ts:155-158).
+#[derive(Clone, Copy)]
+struct SlotSource {
+    is_streaming: bool,
+    trailing_newline_trimmed: bool,
+}
+
 /// Container child that forwards to a slot's shared Markdown instance, so the
 /// component can keep mutating it (`set_text`) after mounting.
 struct SlotMarkdownChild(Arc<StdMutex<Markdown>>);
@@ -446,7 +457,7 @@ impl AssistantMessageComponent {
             match &snapshot.content[i] {
                 // Assistant text messages with no background - trim the text.
                 // Set paddingY=0 to avoid extra spacing before tool executions
-                // (assistant-message.ts:100-103).
+                // (assistant-message.ts:153-158 @ fb0fe823).
                 VisibleBlock::Text(text) if !text.trim().is_empty() => {
                     let trimmed = text.trim();
                     let slot_index = next_slots.len();
@@ -456,9 +467,12 @@ impl AssistantMessageComponent {
                         SlotKind::Text,
                         trimmed,
                         "assistant",
-                        // V110-05: the trim removed a trailing newline, so
-                        // the last line is complete in the message.
-                        text.ends_with('\n'),
+                        SlotSource {
+                            is_streaming,
+                            // The trim removed a trailing newline, so the
+                            // last line is complete in the message.
+                            trailing_newline_trimmed: text.ends_with('\n'),
+                        },
                     );
                     next_slots.push(MarkdownSlot {
                         kind: SlotKind::Text,
@@ -528,7 +542,10 @@ impl AssistantMessageComponent {
                             SlotKind::Thinking,
                             &joined,
                             "assistant-thinking",
-                            thinking_trailing_newline,
+                            SlotSource {
+                                is_streaming,
+                                trailing_newline_trimmed: thinking_trailing_newline,
+                            },
                         );
                         next_slots.push(MarkdownSlot {
                             kind: SlotKind::Thinking,
@@ -630,18 +647,21 @@ impl AssistantMessageComponent {
         kind: SlotKind,
         text: &str,
         message_type: &str,
-        trailing_newline_trimmed: bool,
+        source: SlotSource,
     ) -> Arc<StdMutex<Markdown>> {
         if let Some(slot) = previous_slots.get(slot_index)
             && slot.kind == kind
         {
             let markdown = Arc::clone(&slot.markdown);
-            let mut markdown = markdown
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            markdown.set_text(text);
-            markdown.set_source_trailing_newline_trimmed(trailing_newline_trimmed);
-            return Arc::clone(&slot.markdown);
+            {
+                let mut markdown = markdown
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                markdown.set_text(text);
+                markdown.set_source_trailing_newline_trimmed(source.trailing_newline_trimmed);
+                markdown.set_streaming_highlight_enabled(source.is_streaming);
+            }
+            return markdown;
         }
         let default_text_style = match kind {
             SlotKind::Text => None,
@@ -664,7 +684,11 @@ impl AssistantMessageComponent {
             default_text_style,
             self.markdown_options(message_type),
         );
-        markdown.set_source_trailing_newline_trimmed(trailing_newline_trimmed);
+        markdown.set_source_trailing_newline_trimmed(source.trailing_newline_trimmed);
+        // V110-05: the active code block is highlighted incrementally only
+        // while the slot streams; a finished message keeps no parser state
+        // even if its last fence is still open (R1.5.4).
+        markdown.set_streaming_highlight_enabled(source.is_streaming);
         Arc::new(StdMutex::new(markdown))
     }
 
@@ -1256,6 +1280,60 @@ mod tests {
         } else {
             panic!("bench did not reach all checkpoints");
         }
+    }
+
+    /// V110-05 R1.5.4 at the component level: while the message streams, the
+    /// text slot holds the streaming highlighter for its open code block;
+    /// when streaming ends with the fence still open, the slot keeps no
+    /// parser state, and the rendering is byte-identical throughout.
+    #[test]
+    fn finished_message_with_unclosed_fence_keeps_no_parser_state() {
+        let mut component = AssistantMessageComponent::new(
+            None,
+            false,
+            theme(),
+            markdown_theme(&load_theme("dark", None).unwrap()),
+            "Thinking...",
+            1,
+            Vec::new(),
+        );
+        let streaming_text = "```rust\nfn a() {}\nfn b";
+        let finished_text = "```rust\nfn a() {}\nfn b() {}";
+        component.update_content(&shared_message(vec![text(streaming_text)]), true);
+        let streaming_frame = component.render(100);
+        assert!(
+            component.markdown_slots.iter().all(|slot| slot
+                .markdown
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .has_streaming_highlight_state()),
+            "the streaming slot holds the active block's state"
+        );
+        component.update_content(&shared_message(vec![text(finished_text)]), false);
+        let finished_frame = component.render(100);
+        assert!(
+            component.markdown_slots.iter().all(|slot| !slot
+                .markdown
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .has_streaming_highlight_state()),
+            "a finished message keeps no parser state for its open fence"
+        );
+        assert_ne!(streaming_frame, finished_frame, "the second line completed");
+        // The whole-block path renders the same bytes for the finished text.
+        let mut oracle = AssistantMessageComponent::new(
+            None,
+            false,
+            theme(),
+            crate::modes::interactive::theme::markdown_theme_full_path_only(
+                &load_theme("dark", None).unwrap(),
+            ),
+            "Thinking...",
+            1,
+            Vec::new(),
+        );
+        oracle.update_content(&shared_message(vec![text(finished_text)]), false);
+        assert_eq!(component.render(100), oracle.render(100));
     }
 
     /// Multi-block interleavings: appending a new text block in the middle
