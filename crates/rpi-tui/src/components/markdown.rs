@@ -2770,16 +2770,13 @@ impl Markdown {
         let owner = node_start_offset(source, index, token);
         let mut slot = self.block_highlight_state.borrow_mut();
         let slot = slot.as_mut()?;
-        // A trailing newline the owner trimmed off makes the last line of the
-        // last block complete in the message; a literal that already ends
-        // with `\n` (closed block) needs no addition, and an empty literal
-        // has no content line at all (the trimmed newline closed the fence
-        // line, not a line of the block).
-        let trimmed_newline = slot.is_last_block
-            && self.source_trailing_newline_trimmed.get()
-            && !code.is_empty()
-            && !code.ends_with('\n');
-        self.block_code_trimmed_newline.set(trimmed_newline);
+        // A trailing newline the owner trimmed off makes the last line of
+        // the last block complete in the message; `code_block_lines`
+        // decided that with this block's code before the highlight call
+        // (same predicate), so the whole-block paths count the line as final
+        // too. The `is_last_block` slot is still borrowed here for the
+        // claim rules below.
+        let trimmed_newline = slot.is_last_block && self.block_code_trimmed_newline.get();
         let code_with_newline;
         let code = if trimmed_newline {
             code_with_newline = format!("{code}\n");
@@ -3508,14 +3505,34 @@ impl Markdown {
         };
         let spacing = matches!(next_token_type, Some(t) if t != TokenType::Space);
         let closed = code_block.closed;
+        // The code the streaming highlighter would see (the fenced literal
+        // or the de-indented text); the whole-block paths use `code_text`.
+        let streaming_code = if code_block.fenced {
+            code_block.literal.as_str()
+        } else {
+            code_text.as_str()
+        };
+        // A trailing newline the owner trimmed off (`text.trim()`, reported
+        // through `set_source_trailing_newline_trimmed`) completes the last
+        // line of the last block in the message on every highlight path, so
+        // the flag is decided here with the same predicate
+        // `highlight_streaming` applies (it reads the flag back): a literal
+        // that already ends with `\n` needs no addition, and an empty
+        // literal has no content line at all.
+        let trimmed_newline = self
+            .block_highlight_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|slot| slot.is_last_block)
+            && self.source_trailing_newline_trimmed.get()
+            && !streaming_code.is_empty()
+            && !streaming_code.ends_with('\n');
+        self.block_code_trimmed_newline.set(trimmed_newline);
         // The highlighter returns the open line as its last element unless
         // the literal ends with `\n` (then every line is complete); the
-        // empty literal keeps its one empty line. A trailing newline the
-        // owner trimmed off (`text.trim()`, reported through
-        // `set_source_trailing_newline_trimmed`) completes the last line in
-        // the message, so it is final on the whole-block paths too. A closed
-        // block reports no final lines: like the streaming highlighter
-        // (V110-05), the line cache only lives while the block can grow.
+        // empty literal keeps its one empty line. A closed block reports no
+        // final lines: like the streaming highlighter (V110-05), the line
+        // cache only lives while the block can grow.
         let open_line = usize::from(
             !code_block.literal.ends_with('\n') && !self.block_code_trimmed_newline.get(),
         );
@@ -3534,11 +3551,6 @@ impl Markdown {
             // is committed in the frame it completes (one parse per line
             // instead of open + closed); its result already matches
             // `highlight_code(code_text)`.
-            let streaming_code = if code_block.fenced {
-                code_block.literal.as_str()
-            } else {
-                code_text.as_str()
-            };
             if let Some(streaming) =
                 self.highlight_streaming(token, source, index, streaming_code, lang_opt)
             {
@@ -3686,9 +3698,9 @@ impl Markdown {
                 let final_lines = code.final_lines();
                 lines.extend(code.into_token_lines());
                 // V110-06 R3.2: everything before the open line is final.
-                // A closed block is final throughout and keeps no cache: like
-                // the streaming highlighter (V110-05), the line cache only
-                // lives while the block can still grow.
+                // A closed block reports no final lines and keeps no cache:
+                // like the streaming highlighter (V110-05), the line cache
+                // only lives while the block can still grow.
                 self.block_final_token_lines.set(final_lines);
             }
             NodeValue::List(_) => {
@@ -7625,7 +7637,8 @@ $$");
     /// The closing frame of the active code block still reuses the prefix
     /// (nothing complete is laid out again and `rewrapped_lines` reports 0)
     /// but keeps no cache afterwards: a closed block cannot grow, and from
-    /// then on it is laid out whole as one segment while the output matches
+    /// from then on it keeps no cache (it becomes one segment once it is no
+    /// longer the last block or the stream ends) while the output matches
     /// the cache-less variant (R1.5.4).
     #[test]
     fn closing_frame_reuses_the_prefix_but_a_closed_block_keeps_no_cache() {
@@ -7685,6 +7698,57 @@ $$");
             segments, 5,
             "closed block (one segment), space, and the new block's fence, open line and closing fence"
         );
+    }
+
+    /// Without a streaming highlighter (whole-block highlighting every
+    /// frame) the line cache still applies, and the trailing newline the
+    /// owner trimmed off completes the last line on this path too: when
+    /// that line's text changes in the next frame it is the one complete
+    /// line laid out again (`rewrapped_lines` 1), never the lines before it.
+    #[test]
+    fn trimmed_trailing_newline_completes_the_last_line_without_a_streaming_highlighter() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut markdown = counting_markdown(Arc::clone(&calls));
+        markdown.set_streaming_highlight_enabled(true);
+        markdown.set_source_trailing_newline_trimmed(true);
+        // The message ended with "\n" (trimmed by the owner): the last line
+        // is complete in the message although the literal has no newline.
+        markdown.set_text("```rust\nfn a() {");
+        assert_eq!(markdown.render(80).len(), 3);
+        assert!(markdown.has_wrapped_prefix());
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "whole-block highlight, no streaming state"
+        );
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}");
+        let rendered = markdown.render(80);
+        assert_eq!(
+            wrapped_token_lines(),
+            3,
+            "changed line, new line, closing fence"
+        );
+        assert_eq!(
+            rewrapped_complete_lines(),
+            1,
+            "the completed line was final in the previous frame and changed"
+        );
+        assert_eq!(rendered.len(), 4);
+        // The same frames with the trimmed-newline report off treat the last
+        // line as open: nothing complete is laid out again.
+        let mut open_last = counting_markdown(Arc::new(std::sync::Mutex::new(Vec::new())));
+        open_last.set_streaming_highlight_enabled(true);
+        open_last.set_text("```rust\nfn a() {");
+        let _ = open_last.render(80);
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        open_last.set_text("```rust\nfn a() {}\nfn b() {}");
+        let _ = open_last.render(80);
+        assert_eq!(wrapped_token_lines(), 3);
+        assert_eq!(rewrapped_complete_lines(), 0);
+        assert_eq!(open_last.render(80), rendered);
     }
 
     /// A code block nested in a list is not the line-cache path (it renders

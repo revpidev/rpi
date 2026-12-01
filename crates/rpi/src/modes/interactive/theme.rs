@@ -369,6 +369,7 @@ mod tests {
             .position(|frame| frame.len() > closing_fence.len())
             .unwrap_or(frames.len());
         frames.insert(at, closing_fence);
+        let closing_index = at;
         assert_eq!(frames.last().map(String::as_str), Some(document.as_str()));
 
         let mut cached_frames = 0usize;
@@ -422,13 +423,23 @@ mod tests {
                         whole_lines.segments().len()
                     );
                     cached_frames += 1;
-                } else {
-                    // No per-line segments are added once the block is
-                    // closed; the frame that ends on the closing fence still
-                    // reuses the block's shared segments, later frames lay
-                    // the finished block out whole (one segment per block).
+                } else if index == closing_index {
+                    // The frame that ends on the closing fence: no cache is
+                    // kept, but the block still reuses its shared per-line
+                    // segments for this frame (it is still the last block).
                     assert!(
                         cached_lines.segments().len() >= whole_lines.segments().len(),
+                        "frame {index} at {width}"
+                    );
+                } else {
+                    // Every later frame: the finished block is reused as is
+                    // while it stays the last block (per-line segments), and
+                    // becomes one segment once it no longer is (whole
+                    // re-layout for its spacing) or the stream ends (merge)
+                    // — exactly the cache-less variant's segments either way.
+                    assert_eq!(
+                        cached_lines.segments().len(),
+                        whole_lines.segments().len(),
                         "frame {index} at {width}"
                     );
                 }
