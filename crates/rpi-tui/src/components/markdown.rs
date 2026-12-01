@@ -1456,10 +1456,14 @@ fn fence_marker(raw: &str) -> Option<char> {
     }
 }
 
-/// V110-05: whether a fenced code block's source slice ends with its closing
-/// fence (CommonMark: same marker, at least the opener's length, spaces
-/// only around it). A closed block can no longer grow, so the streaming
-/// highlighter is released after serving it.
+/// V110-05 test oracle: whether a fenced code block's top-level source slice
+/// ends with its closing fence (CommonMark: same marker, at least the
+/// opener's length, up to three spaces of indentation, spaces only around
+/// it). The renderer reads comrak's `NodeCodeBlock::closed` instead, which
+/// applies the indentation rule relative to the container; this text
+/// derivation is kept as the oracle the node flag is checked against
+/// (`active_code_block_lines_match_the_judgment_derivation`).
+#[cfg(test)]
 fn code_block_is_closed(raw: &str) -> bool {
     let Some(marker) = fence_marker(raw) else {
         return false;
@@ -2120,15 +2124,27 @@ impl Markdown {
         index: &LineIndex,
         code: &str,
         lang: Option<&str>,
-        fenced: bool,
     ) -> Option<Arc<[String]>> {
         if !self.streaming_highlight_enabled.get() {
             return None;
         }
         self.theme.streaming_highlighter.as_ref()?;
-        let sourcepos = token.data.borrow().sourcepos;
+        let (sourcepos, fenced, closed) = {
+            let data = token.data.borrow();
+            let NodeValue::CodeBlock(block) = &data.value else {
+                return None;
+            };
+            (
+                data.sourcepos,
+                block.fenced,
+                // comrak's own flag applies the CommonMark closing-fence rule
+                // relative to the container (indent ≤ 3, same marker, ≥ the
+                // opener's length); the text derivation in `code_block_is_closed`
+                // is only the unit-test oracle.
+                block.closed,
+            )
+        };
         let owner = node_start_offset(source, index, token);
-        let closed = fenced && code_block_is_closed(node_slice(source, index, sourcepos));
         let mut slot = self.block_highlight_state.borrow_mut();
         let slot = slot.as_mut()?;
         // A trailing newline the owner trimmed off makes the last line of the
@@ -2944,14 +2960,8 @@ impl Markdown {
                     } else {
                         code_text.as_str()
                     };
-                    let mut highlighted_lines = self.highlight_streaming(
-                        token,
-                        source,
-                        index,
-                        streaming_code,
-                        lang_opt,
-                        code_block.fenced,
-                    );
+                    let mut highlighted_lines =
+                        self.highlight_streaming(token, source, index, streaming_code, lang_opt);
                     if highlighted_lines.is_none() {
                         // Reuse the block's highlighted code across resizes and
                         // spacing changes (upstream `blockHighlightedCode`,
@@ -6525,6 +6535,10 @@ $$");
             ("~~~sh\necho\n", 1, false),
             ("~~~sh\necho\n~~~\n", 1, true),
             ("````md\n```\ninner\n```\n````\n", 3, true),
+            // Nested in a list item whose content column is 4: comrak judges
+            // the closing fence relative to the container and closes the block.
+            ("- a\n\n    ```rust\n    fn a() {}\n    ```\n", 1, true),
+            ("- a\n\n    ```rust\n    fn a() {}\n", 1, false),
         ];
         for &(text, expected_lines, expected_closed) in cases {
             let index = LineIndex::build(text);
@@ -6536,8 +6550,25 @@ $$");
                 .last()
                 .expect("a code block");
             let sp = last.data.borrow().sourcepos;
-            let closed = code_block_is_closed(node_slice(text, &index, sp));
+            let NodeValue::CodeBlock(block) = &last.data.borrow().value else {
+                unreachable!()
+            };
+            // The renderer's source of truth is comrak's flag; the text
+            // derivation is the oracle it is checked against.
+            let closed = block.fenced && block.closed;
             assert_eq!(closed, expected_closed, "closed for {text:?}");
+            if !text.starts_with("- ") {
+                // The text oracle agrees on top-level blocks; inside a
+                // container the slice's closing line keeps the container's
+                // indentation, which the absolute-indent oracle counts
+                // against the three-space rule (comrak judges relative to
+                // the container) — that is why the renderer reads the flag.
+                assert_eq!(
+                    code_block_is_closed(node_slice(text, &index, sp)),
+                    expected_closed,
+                    "text oracle for {text:?}"
+                );
+            }
             assert_eq!(
                 active_code_block_lines(text, &index, sp, true, closed, false),
                 expected_lines,
