@@ -319,4 +319,109 @@ mod tests {
             "cold start + transform rewrite expected, got {cold_starts}"
         );
     }
+
+    /// V110-06 R3.2.3 with the real theme: every frame of a streamed code
+    /// block laid out through the line cache (the streaming flag on) is
+    /// byte-identical to the same frame laid out whole — the same theme with
+    /// the flag off (whole-block highlighting every frame, no cache) and the
+    /// full-path-only theme — through wraps at three widths, resizes,
+    /// `invalidate()`, a following paragraph and the stream end; the cache is
+    /// active while the block streams (one shared segment per token line) and
+    /// the finished message keeps a single segment.
+    #[test]
+    fn active_code_block_line_cache_is_byte_identical() {
+        use rpi_tui::components::markdown::{Markdown, MarkdownTheme};
+        use rpi_tui::tui::Component as _;
+        use std::sync::Arc as StdArc;
+
+        let dark = theme();
+        let _generation = crate::core::themes::THEME_GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let theme: StdArc<MarkdownTheme> = markdown_theme(&dark);
+        let full_only = markdown_theme_full_path_only(&dark);
+        let code: String = (0..24)
+            .map(|i| {
+                format!(
+                    "pub fn f{i}(x: usize) -> usize {{ /* 注释 {i} 🚀 crème */ x * {} + {} }}\n",
+                    i + 1,
+                    "a".repeat(i * 3)
+                )
+            })
+            .collect();
+        let document = format!("Intro paragraph.\n\n```rust\n{code}```\n\nOutro paragraph.\n");
+        let mut frames: Vec<String> = Vec::new();
+        let mut accumulated = String::new();
+        for (i, ch) in document.chars().enumerate() {
+            accumulated.push(ch);
+            if (i + 1) % 37 == 0 || i + 1 == document.chars().count() {
+                frames.push(accumulated.clone());
+            }
+        }
+        assert_eq!(frames.last().map(String::as_str), Some(document.as_str()));
+
+        let mut cached_frames = 0usize;
+        for width in [80usize, 40, 200] {
+            // One component per variant, kept across the frames like the
+            // assistant component's slots (the cache only acts across frames).
+            let mut cached = Markdown::new("", 1, 0, StdArc::clone(&theme), None, None);
+            let mut whole = Markdown::new("", 1, 0, StdArc::clone(&theme), None, None);
+            let mut full = Markdown::new("", 1, 0, StdArc::clone(&full_only), None, None);
+            cached.set_streaming_highlight_enabled(true);
+            for (index, text) in frames.iter().enumerate() {
+                let trimmed = text.trim();
+                // The code block is active from its opening fence until its
+                // closing fence is complete.
+                let open = trimmed.matches("```").count() % 2 == 1;
+                let last = index + 1 == frames.len();
+                for markdown in [&mut cached, &mut whole, &mut full] {
+                    markdown.set_source_trailing_newline_trimmed(text.ends_with('\n'));
+                    markdown.set_text(trimmed);
+                }
+                if last {
+                    // The stream ends on the final frame.
+                    cached.set_streaming_highlight_enabled(false);
+                }
+                let cached_lines = cached.render_shared(width);
+                let whole_lines = whole.render_shared(width);
+                let full_lines = full.render_shared(width);
+                assert_eq!(cached_lines, whole_lines, "frame {index} at {width}");
+                assert_eq!(
+                    cached_lines, full_lines,
+                    "frame {index} at {width} (full-path theme)"
+                );
+                assert_eq!(
+                    cached_lines.to_vec(),
+                    whole.render(width),
+                    "frame {index} at {width} (boundary)"
+                );
+                assert_eq!(
+                    cached.has_wrapped_prefix(),
+                    open,
+                    "frame {index} at {width}: the line cache lives while the block is open"
+                );
+                if open {
+                    // One segment per token line of the active block (fence,
+                    // lines, closing fence) on top of the whole-layout
+                    // segments of the other blocks.
+                    assert!(
+                        cached_lines.segments().len() >= whole_lines.segments().len() + 2,
+                        "frame {index} at {width}: {} vs {}",
+                        cached_lines.segments().len(),
+                        whole_lines.segments().len()
+                    );
+                    cached_frames += 1;
+                } else {
+                    // Every block is a whole layout again: one segment per
+                    // block, like the variant without the cache.
+                    assert_eq!(
+                        cached_lines.segments().len(),
+                        whole_lines.segments().len(),
+                        "frame {index} at {width}"
+                    );
+                }
+            }
+        }
+        assert!(cached_frames > 60, "{cached_frames} cached frames");
+    }
 }

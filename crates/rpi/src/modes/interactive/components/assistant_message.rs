@@ -1273,12 +1273,101 @@ mod tests {
             }
         }
         if let (Some(first), Some(last)) = (first_checkpoint_elapsed, last_checkpoint_elapsed) {
+            // V110-06: the complete lines of the active block are served from
+            // the line cache, so the per-delta cost no longer grows with the
+            // block (V110-05 landed at about 10x, measured 1.2x here); the
+            // remaining growth is the O(text) parse and fingerprint passes.
             assert!(
-                last <= first * 12,
-                "per-delta cost grows with the active block like before V110-05: 10 lines {first:?} vs 200 lines {last:?}"
+                last <= first * 2,
+                "per-delta cost grows with the active block again: 10 lines {first:?} vs 200 lines {last:?}"
             );
         } else {
             panic!("bench did not reach all checkpoints");
+        }
+    }
+
+    /// V110-06 FR-D evaluation (R3.3.3): per-frame cost of a long message
+    /// with many stable Markdown slots and one streaming code block on
+    /// today's opaque `render` path versus a nested transcript document over
+    /// the same content container (`sync` measures the slots by identity and
+    /// revision, `rows` materializes the viewport). Run with
+    /// `--release --ignored --nocapture`; the numbers are recorded in the
+    /// task's evaluation report.
+    #[test]
+    #[ignore = "evaluation benchmark (V110-06 FR-D); run explicitly"]
+    fn nested_transcript_document_evaluation_bench() {
+        let paragraphs = |seed: usize| {
+            (0..10)
+                .map(|p| {
+                    format!(
+                        "Paragraph {seed}-{p} with some **bold** text and `code` 中文 🦀 that is long enough to wrap at narrow widths maybe.\n"
+                    )
+                })
+                .collect::<String>()
+        };
+        let corpus: Vec<String> = (0..240)
+            .map(|i| {
+                format!(
+                    "pub fn stream_{i}(value: usize) -> usize {{ value * {} }}\n",
+                    i + 1
+                )
+            })
+            .collect();
+        for (stable_slots, width, viewport) in
+            [(30usize, 80usize, 24usize), (60, 80, 24), (30, 200, 60)]
+        {
+            let mut opaque = AssistantMessageComponent::new(
+                None,
+                false,
+                theme(),
+                markdown_theme(&load_theme("dark", None).unwrap()),
+                "Thinking...",
+                1,
+                Vec::new(),
+            );
+            let mut nested = AssistantMessageComponent::new(
+                None,
+                false,
+                theme(),
+                markdown_theme(&load_theme("dark", None).unwrap()),
+                "Thinking...",
+                1,
+                Vec::new(),
+            );
+            let stable: Vec<AssistantContent> =
+                (0..stable_slots).map(|i| text(&paragraphs(i))).collect();
+            let mut code = String::from("```rust\n");
+            let (mut opaque_ns, mut nested_ns, mut n) = (0u128, 0u128, 0u128);
+            for (i, line) in corpus.iter().enumerate() {
+                code.push_str(line);
+                let mut content = stable.clone();
+                content.push(text(&code));
+                let message = shared_message(content);
+                let start = std::time::Instant::now();
+                opaque.update_content(&message, true);
+                let opaque_lines = opaque.render(width);
+                let mid = std::time::Instant::now();
+                nested.update_content(&message, true);
+                let document = nested
+                    .content_container
+                    .as_transcript_document()
+                    .expect("a container is a transcript document");
+                let sync = document.sync(width);
+                let rows = document.rows(0..viewport.min(sync.height), width);
+                let end = std::time::Instant::now();
+                if i >= 200 {
+                    assert_eq!(sync.height, opaque_lines.len());
+                    assert_eq!(rows.len(), viewport.min(sync.height));
+                    opaque_ns += (mid - start).as_nanos();
+                    nested_ns += (end - mid).as_nanos();
+                    n += 1;
+                }
+            }
+            println!(
+                "nested document evaluation: {stable_slots} stable slots, width {width}: opaque render path {:.1} us, nested sync+rows {:.1} us per frame (n={n})",
+                opaque_ns as f64 / n as f64 / 1000.0,
+                nested_ns as f64 / n as f64 / 1000.0
+            );
         }
     }
 

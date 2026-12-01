@@ -84,6 +84,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use comrak::Arena;
@@ -128,6 +129,58 @@ pub trait StreamingCodeHighlighter: Send {
     /// existing committed state (key or prefix mismatch) and re-ran the
     /// whole block. A first call on a fresh instance is not a fallback.
     fn fell_back(&self) -> bool;
+
+    /// V110-06 R3.3: the lines of [`highlight`](Self::highlight) split into
+    /// the complete lines and the open line. Implementations that keep
+    /// their complete lines across calls override this to hand out the
+    /// shared vector they already hold — the renderer's line cache compares
+    /// against it without copying — while the default derives the same split
+    /// from `highlight` (the last element is the open line unless `code`
+    /// ends with `\n`; the empty block's single empty line is open).
+    fn highlight_lines(&mut self, code: &str, lang: Option<&str>) -> StreamingLines {
+        let lines = self.highlight(code, lang);
+        let open = if code.ends_with('\n') {
+            None
+        } else {
+            lines.last().cloned()
+        };
+        let committed = match &open {
+            Some(_) => lines[..lines.len() - 1].to_vec(),
+            None => lines.to_vec(),
+        };
+        StreamingLines {
+            committed: Arc::new(committed),
+            open,
+        }
+    }
+}
+
+/// Highlighted lines of a code block as the streaming renderer consumes them
+/// (V110-06): the complete lines, shared with the highlighter between calls,
+/// and the open line's rendering. `committed` followed by `open` is exactly
+/// what [`StreamingCodeHighlighter::highlight`] returns for the same call.
+#[derive(Clone, Debug)]
+pub struct StreamingLines {
+    /// Complete lines, in order. Consecutive calls that only append return
+    /// the same `Arc` (the highlighter grows the vector in place while it is
+    /// the only holder and copies it otherwise, like `Arc::make_mut`), so a
+    /// caller may keep it across frames without copying.
+    pub committed: Arc<Vec<String>>,
+    /// The rendering of the open (last, incomplete) line — `None` when the
+    /// code ends with `\n` (every line complete), `Some(String::new())` for
+    /// the empty block.
+    pub open: Option<String>,
+}
+
+impl StreamingLines {
+    /// The lines of `highlight(code, lang)`: the complete ones, then the
+    /// open line.
+    pub fn to_vec(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.committed.len() + 1);
+        lines.extend(self.committed.iter().cloned());
+        lines.extend(self.open.iter().cloned());
+        lines
+    }
 }
 
 /// Factory of per-active-block [`StreamingCodeHighlighter`] instances
@@ -220,6 +273,88 @@ pub type MarkdownTransformFn = Arc<dyn Fn(&str, usize) -> String + Send + Sync>;
 /// terminal capabilities). `None` means the transform context is untrusted
 /// and [`Component::cache_revision`] returns `None`.
 pub type MarkdownTransformRevisionFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Immutable line set assembled from shared segments (V110-06 R3.3.1,
+/// ADR-0052 decision 2). The frame cache and the block cache keep their
+/// lines as `Arc<[String]>` segments that are shared between frames instead
+/// of being copied line by line; [`Component::render`] materializes a
+/// `Vec<String>` once at the frozen public boundary ([`SharedLines::to_vec`]).
+/// The segments of a set never change once it exists: a frame that re-renders
+/// a block builds a new set from the unchanged blocks' segments (an `Arc`
+/// clone each) and the re-rendered block's own lines.
+#[derive(Clone, Default)]
+pub struct SharedLines {
+    segments: Arc<[Arc<[String]>]>,
+    len: usize,
+}
+
+impl SharedLines {
+    /// A set of `segments` in order. Empty segments are kept as given (they
+    /// contribute no lines).
+    pub fn from_segments(segments: Vec<Arc<[String]>>) -> Self {
+        let len = segments.iter().map(|segment| segment.len()).sum();
+        Self {
+            segments: segments.into(),
+            len,
+        }
+    }
+
+    /// A single-segment set owning `lines`.
+    pub fn single(lines: Vec<String>) -> Self {
+        Self::from_segments(vec![Arc::from(lines)])
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The segments in line order.
+    pub fn segments(&self) -> &[Arc<[String]>] {
+        &self.segments
+    }
+
+    /// The lines in order.
+    pub fn iter(&self) -> impl Iterator<Item = &String> + '_ {
+        self.segments.iter().flat_map(|segment| segment.iter())
+    }
+
+    /// Materialize the lines into one owning vector (the frozen
+    /// `Component::render` boundary): a single allocation sized to the
+    /// total, then the lines copied segment by segment.
+    pub fn to_vec(&self) -> Vec<String> {
+        concat_segments(&self.segments)
+    }
+}
+
+impl PartialEq for SharedLines {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl std::fmt::Debug for SharedLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// `concatSegments` (design §4.2): the owning copy of `segments`, reserved
+/// once for the total line count. Byte-for-byte the lines of
+/// `segments.iter().flat_map(|segment| segment.iter()).cloned()`; the only
+/// place rendered lines are deep-copied on purpose (the public boundary
+/// and callers that need a contiguous set).
+pub fn concat_segments(segments: &[Arc<[String]>]) -> Vec<String> {
+    let total: usize = segments.iter().map(|segment| segment.len()).sum();
+    let mut lines = Vec::with_capacity(total);
+    for segment in segments {
+        lines.extend_from_slice(segment);
+    }
+    lines
+}
 
 /// `MarkdownOptions` (markdown.ts:98-103). Not `Copy`/`PartialEq`/`Debug`:
 /// the `transform` field carries a closure. `render_latex` defaults to
@@ -322,7 +457,9 @@ struct MarkdownCache {
     transformed: Arc<str>,
     width: usize,
     render_latex: bool,
-    lines: Arc<[String]>,
+    /// V110-06: the frame's lines as shared segments (stable blocks keep
+    /// their segment across frames; no line is copied to assemble a frame).
+    lines: SharedLines,
     blocks: BlockMap,
 }
 
@@ -332,7 +469,10 @@ struct MarkdownCache {
 struct RenderedBlock {
     width: usize,
     next_token_type: Option<TokenType>,
-    lines: Arc<[String]>,
+    /// Final output lines. One segment for a whole-block render; for the
+    /// active code block the reused chunks of its [`WrappedPrefix`] followed
+    /// by the lines wrapped in that frame (V110-06).
+    lines: SharedLines,
     highlighted_code: HashMap<HighlightKey, Arc<[String]>>,
 }
 
@@ -341,7 +481,7 @@ impl Clone for RenderedBlock {
         Self {
             width: self.width,
             next_token_type: self.next_token_type,
-            lines: Arc::clone(&self.lines),
+            lines: self.lines.clone(),
             highlighted_code: self.highlighted_code.clone(),
         }
     }
@@ -357,6 +497,183 @@ struct HighlightKey {
 }
 
 type BlockMap = HashMap<String, Arc<RenderedBlock>>;
+
+/// The token lines of a code block (see [`Markdown::code_block_lines`]).
+enum CodeBlockLines {
+    /// Materialized token lines and, while the block can still grow, how
+    /// many of them are final (everything before the open line).
+    Owned(Vec<String>, Option<usize>),
+    /// The streaming highlighter's shared complete lines plus the owned
+    /// lines around them (V110-06).
+    Shared(CodeBlockShared),
+}
+
+struct CodeBlockShared {
+    top: String,
+    indent: String,
+    /// Complete highlighted lines, without the indent.
+    committed: Arc<Vec<String>>,
+    /// The open line's rendering, without the indent.
+    open: Option<String>,
+    bottom: String,
+    spacing: bool,
+    final_lines: usize,
+}
+
+impl CodeBlockLines {
+    /// Number of leading token lines that are final; `None` while the block
+    /// is closed (nothing can grow) or when the block is not a code block.
+    fn final_lines(&self) -> Option<usize> {
+        match self {
+            CodeBlockLines::Owned(_, final_lines) => *final_lines,
+            CodeBlockLines::Shared(shared) => Some(shared.final_lines),
+        }
+    }
+
+    /// Whether `cached` (the token line at `position` of the previous frame)
+    /// is also the token line at `position` of this frame.
+    fn token_line_matches(&self, position: usize, cached: &str) -> bool {
+        match self {
+            CodeBlockLines::Owned(lines, _) => {
+                lines.get(position).is_some_and(|line| line == cached)
+            }
+            CodeBlockLines::Shared(shared) => shared.token_line_matches(position, cached),
+        }
+    }
+
+    /// The token line at `position`, materialized.
+    fn token_line(&self, position: usize) -> Option<String> {
+        match self {
+            CodeBlockLines::Owned(lines, _) => lines.get(position).cloned(),
+            CodeBlockLines::Shared(shared) => shared.token_line(position),
+        }
+    }
+
+    fn token_line_count(&self) -> usize {
+        match self {
+            CodeBlockLines::Owned(lines, _) => lines.len(),
+            CodeBlockLines::Shared(shared) => {
+                2 + shared.committed.len()
+                    + shared.open.is_some() as usize
+                    + shared.spacing as usize
+            }
+        }
+    }
+
+    /// The token lines, materialized.
+    fn into_token_lines(self) -> Vec<String> {
+        match self {
+            CodeBlockLines::Owned(lines, _) => lines,
+            CodeBlockLines::Shared(shared) => shared.into_token_lines(),
+        }
+    }
+}
+
+impl CodeBlockShared {
+    fn into_token_lines(self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(2 + self.committed.len() + 2);
+        lines.push(self.top);
+        for line in self.committed.iter() {
+            lines.push(format!("{}{line}", self.indent));
+        }
+        if let Some(open) = &self.open {
+            lines.push(format!("{}{open}", self.indent));
+        }
+        lines.push(self.bottom);
+        if self.spacing {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    /// Whether `cached` (a token line of the previous frame) is the token
+    /// line at `position` of this frame: `indent` followed by the highlighted
+    /// line there, or one of the fixed lines.
+    fn token_line_matches(&self, position: usize, cached: &str) -> bool {
+        let highlighted = match position {
+            0 => return cached == self.top,
+            p if p <= self.committed.len() => &self.committed[p - 1],
+            p if p == self.committed.len() + 1 => {
+                return match &self.open {
+                    Some(open) => cached.strip_prefix(self.indent.as_str()) == Some(open.as_str()),
+                    None => cached == self.bottom,
+                };
+            }
+            p => {
+                let rest = p - self.committed.len() - 1 - self.open.is_some() as usize;
+                return match rest {
+                    0 => cached == self.bottom,
+                    1 => self.spacing && cached.is_empty(),
+                    _ => false,
+                };
+            }
+        };
+        cached.strip_prefix(self.indent.as_str()) == Some(highlighted.as_str())
+    }
+
+    /// The token line at `position`, materialized.
+    fn token_line(&self, position: usize) -> Option<String> {
+        let committed = self.committed.len();
+        match position {
+            0 => Some(self.top.clone()),
+            p if p <= committed => Some(format!("{}{}", self.indent, self.committed[p - 1])),
+            p if p == committed + 1 => self
+                .open
+                .as_ref()
+                .map(|open| format!("{}{open}", self.indent))
+                .or_else(|| Some(self.bottom.clone())),
+            p if p == committed + 2 && self.open.is_some() => Some(self.bottom.clone()),
+            p if self.spacing && p == committed + 1 + self.open.is_some() as usize + 1 => {
+                Some(String::new())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Line cache of the active (last, still growing) top-level code block
+/// (V110-06 R3.2, design §4.1). The block grows by appended lines every
+/// frame; every token line before the open one is final, and its output —
+/// margins, wrapping, padding or background included — is kept as a shared
+/// segment and offered to the block again instead of being wrapped and
+/// padded again, so the per-frame work is proportional to the appended
+/// lines. One entry per token line (`render_token` output after the image
+/// split), in order.
+///
+/// The cache is validated by content, never by owner: on the next frame the
+/// block's new token lines must start with the cached ones; the first line
+/// that differs and every line after it are laid out again (the usual case
+/// is the open line, followed by the block's closing lines). The output of a
+/// token line is a pure function of the line, the width and the style
+/// fingerprint, so a reused line is byte-identical to a whole-block render
+/// (R3.2.3), whatever produced the token lines (streaming or whole-block
+/// highlighting, any theme).
+///
+/// Lifecycle: the cache lives in one slot per component and is offered only
+/// to the last top-level block, exactly like the streaming highlighter of
+/// V110-05 (the active block's `RenderedBlock` is rebuilt every frame under a
+/// new raw key, so it cannot carry the cache itself). Its output segments
+/// are the block's rendered lines (shared, not copied); when the stream
+/// ends the slot is released, the token lines go with it and the block's
+/// lines are merged into one segment on the next (finished) frame — a
+/// finished message keeps the memory of a whole-block render (R1.5.4).
+/// `invalidate()` drops the slot with the rest of the generation: a theme
+/// change is that boundary, as for the frame cache and `highlighted_code`.
+struct WrappedPrefix {
+    /// Full width the output was produced for (margins, padding, background).
+    width: usize,
+    /// Fingerprint of everything else the output depends on that is not part
+    /// of the token lines: the horizontal padding and the default text style
+    /// (design `style_key`).
+    style_key: u64,
+    /// Number of leading token lines that are final (everything before the
+    /// open line); the rest were the open line and the closing lines.
+    final_lines: usize,
+    /// One token line per entry.
+    token_lines: Vec<String>,
+    /// The output lines of `token_lines[i]` (several when the line wraps).
+    lines: Vec<Arc<[String]>>,
+}
 
 /// The active block's streaming highlighter and its owner (V110-05).
 struct StreamingHighlight {
@@ -374,6 +691,9 @@ struct BlockHighlightState {
     is_last_block: bool,
     /// Set when a code block of this block used the streaming state.
     claimed: bool,
+    /// V110-06: the line cache of the previous frame's active code block,
+    /// offered to the last top-level block only (see [`WrappedPrefix`]).
+    wrapped_prefix: Option<Box<WrappedPrefix>>,
 }
 
 #[cfg(test)]
@@ -381,6 +701,24 @@ thread_local! {
     /// Counts `render_block` calls (V19-04 R3.2.2: stable top-level blocks
     /// must not be re-converted/re-wrapped).
     static BLOCK_RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts the token lines `render_block` wrapped (`wrap_text_with_ansi`)
+    /// and padded in total (V110-06).
+    static WRAPPED_TOKEN_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts the complete token lines of a code block that were wrapped
+    /// again although the line cache of the same width/style generation was
+    /// offered — the R1.2 invariant is 0 on append frames (V110-06).
+    static REWRAPPED_COMPLETE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes of rendered lines deep-copied to assemble frame and block line
+    /// sets — the internal path's materialization (V110-06; the probe field
+    /// `materialized_line_bytes`).
+    static MATERIALIZED_LINE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes of rendered lines the frozen `Component::render` boundary
+    /// materialized into its `Vec<String>` (reported separately; V110-06).
+    static BOUNDARY_LINE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts the `String` keys allocated for block cache lookups/inserts
+    /// during `render_shared` (V110-06 R3.3.2: only a block seen for the
+    /// first time allocates a key).
+    static BLOCK_KEY_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Markdown component (upstream `Markdown`, markdown.ts:110).
@@ -414,6 +752,16 @@ pub struct Markdown {
     /// the block is the document's last one; `render_token`'s code branch
     /// claims it for the owning code block.
     block_highlight_state: RefCell<Option<BlockHighlightState>>,
+    /// V110-06 R3.2: the line cache of the active code block (see
+    /// [`WrappedPrefix`]); offered to the last top-level block of each
+    /// render through `block_highlight_state` and released when the stream
+    /// moves on to another block, on `invalidate()` and with the component.
+    wrapped_prefix: RefCell<Option<Box<WrappedPrefix>>>,
+    /// V110-06: number of leading lines of the `render_token` result that are
+    /// final for the block being rendered (everything before the open line
+    /// of a code block); `None` for other block kinds and when no code block
+    /// was rendered. Written by `render_token`, read by `render_block`.
+    block_final_token_lines: Cell<Option<usize>>,
     /// V110-05: whether the owner streams this component's text and wants
     /// the active code block highlighted incrementally
     /// ([`Markdown::set_streaming_highlight_enabled`]). Off by default: a
@@ -539,15 +887,41 @@ fn node_raw<'a>(source: &'a str, index: &LineIndex, sp: Sourcepos) -> &'a str {
 /// @ 0f21a3319). The sourcepos slice is used instead of [`node_raw`]: the
 /// latter appends the following newline for table parity, which would make a
 /// block's key change when text is appended after it. Synthesized `space`
-/// blocks all render one empty line, so they share a constant key.
-fn block_raw(block: &Block<'_>, source: &str, index: &LineIndex) -> String {
+/// blocks all render one empty line, so they share a constant key. V110-06
+/// R3.3.2: the key borrows the source — the block cache is looked up by
+/// `&str`, and only a block seen for the first time owns a `String` key.
+fn block_raw<'a>(block: &Block<'a>, source: &'a str, index: &LineIndex) -> Cow<'a, str> {
     match block {
-        Block::Space => "\n".to_string(),
+        Block::Space => Cow::Borrowed("\n"),
         Block::Node(node) => {
             let sp = node.data.borrow().sourcepos;
-            node_slice(source, index, sp).to_string()
+            Cow::Borrowed(node_slice(source, index, sp))
         }
     }
+}
+
+/// V110-06: merge the per-line segments of a block that was laid out through
+/// the line cache while it streamed into one segment — one copy of its lines,
+/// made on a frame that no longer streams (the finished message keeps the
+/// memory of a whole-block render, R1.5.4).
+fn compact_rendered_block(shared: &Arc<RenderedBlock>) -> RenderedBlock {
+    let mut rendered =
+        Arc::try_unwrap(Arc::clone(shared)).unwrap_or_else(|shared| (*shared).clone());
+    note_materialized_lines(rendered.lines.iter().map(|line| line.len()).sum());
+    let segments = rendered.lines.segments().to_vec();
+    rendered.lines = SharedLines::single(concat_segments(&segments));
+    rendered
+}
+
+/// Report rendered lines deep-copied on the internal layout path (V110-06
+/// `materialized_line_bytes`): counted per frame for the probe and per
+/// thread by the tests.
+fn note_materialized_lines(bytes: usize) {
+    #[cfg(test)]
+    MATERIALIZED_LINE_BYTES.with(|total| total.set(total.get() + bytes));
+    #[cfg(not(test))]
+    let _ = bytes;
+    crate::benchmark::note_materialized_line_bytes(bytes as u64);
 }
 
 /// `Object.keys(tokens.links).length === 0` (markdown.ts @ 0f21a3319): a
@@ -1721,6 +2095,8 @@ impl Markdown {
             block_highlighted_code: RefCell::new(None),
             streaming_highlight: RefCell::new(None),
             block_highlight_state: RefCell::new(None),
+            wrapped_prefix: RefCell::new(None),
+            block_final_token_lines: Cell::new(None),
             streaming_highlight_enabled: Cell::new(false),
             source_trailing_newline_trimmed: Cell::new(false),
             revision: Cell::new(0),
@@ -1772,17 +2148,40 @@ impl Markdown {
         self.streaming_highlight.borrow().is_some()
     }
 
-    /// V110-05: opt in to (or out of) incremental highlighting of the active
-    /// code block. The owner that streams text enables it while streaming
-    /// and disables it once the text is complete: disabling releases the
-    /// streaming state at once, so a finished message whose last block is an
-    /// unclosed fence keeps no parser state (R1.5.4). Rendering is not
-    /// affected either way — both paths produce the same bytes.
+    /// V110-05: opt in to (or out of) the active-block incremental paths of
+    /// a component whose text is still streaming — the active code block's
+    /// incremental highlighting (when the theme provides a factory) and, as
+    /// of V110-06, its line cache. The owner that streams text enables it
+    /// while streaming and disables it once the text is complete: disabling
+    /// releases both states at once, so a finished message whose last block
+    /// is an unclosed fence keeps no parser state and no cached token lines
+    /// (R1.5.4); the next render merges the chunked output of the blocks
+    /// that streamed into one segment each (one copy on a finished frame,
+    /// never on a streaming one). Rendering is not affected either way —
+    /// both paths produce the same bytes.
     pub fn set_streaming_highlight_enabled(&mut self, enabled: bool) {
-        self.streaming_highlight_enabled.set(enabled);
+        let was_enabled = self.streaming_highlight_enabled.replace(enabled);
         if !enabled {
             *self.streaming_highlight.get_mut() = None;
+            *self.wrapped_prefix.get_mut() = None;
+            if was_enabled
+                && let Some(cache) = self.cache.get_mut().take()
+                && cache.render_latex == self.options.render_latex
+            {
+                // The frame's blocks move to the previous generation so the
+                // next (finished) frame rebuilds the set and merges the
+                // chunked lines of the blocks that streamed.
+                self.previous_blocks.get_mut().extend(cache.blocks);
+                self.previous_blocks_render_latex
+                    .set(Some(cache.render_latex));
+            }
         }
+    }
+
+    /// V110-06: whether this component currently keeps a line cache for the
+    /// active code block (lifecycle tests; R1.5.4 — released with the stream).
+    pub fn has_wrapped_prefix(&self) -> bool {
+        self.wrapped_prefix.borrow().is_some()
     }
 
     /// V110-05: record that the owner trimmed a trailing newline off the
@@ -1796,11 +2195,15 @@ impl Markdown {
         self.source_trailing_newline_trimmed.set(trimmed);
     }
 
-    /// Shared render output (V19-04 R1.4.6.2): internal/layout consumers can
+    /// Shared render output (V19-04 R1.4.6.2): internal/layout consumers
     /// reuse the immutable line set without materializing a `Vec<String>`.
-    /// The frozen [`Component::render`] wrapper materializes on the public
-    /// boundary.
-    pub fn render_shared(&self, width: usize) -> Arc<[String]> {
+    /// V110-06 R3.3.1: the set is assembled from the blocks' own shared
+    /// segments — a block rendered in this frame contributes the lines it
+    /// just produced, a reused block contributes the segment it already
+    /// holds — so assembling a frame copies no rendered line; the frozen
+    /// [`Component::render`] wrapper materializes one `Vec<String>` at the
+    /// public boundary.
+    pub fn render_shared(&self, width: usize) -> SharedLines {
         // Available width for content (subtract horizontal padding).
         let content_width = width.saturating_sub(self.padding_x * 2).max(1);
 
@@ -1822,26 +2225,32 @@ impl Markdown {
         };
 
         // Check cache.
-        if let Some(cache) = self.cache.borrow().as_ref()
-            && (Arc::ptr_eq(&cache.text, &self.text) || cache.text == self.text)
-            && (Arc::ptr_eq(&cache.transformed, &transformed_text)
-                || cache.transformed == transformed_text)
-            && cache.width == width
-            && cache.render_latex == self.options.render_latex
-        {
-            return Arc::clone(&cache.lines);
+        let cached = self
+            .cache
+            .borrow()
+            .as_ref()
+            .filter(|cache| {
+                (Arc::ptr_eq(&cache.text, &self.text) || cache.text == self.text)
+                    && (Arc::ptr_eq(&cache.transformed, &transformed_text)
+                        || cache.transformed == transformed_text)
+                    && cache.width == width
+                    && cache.render_latex == self.options.render_latex
+            })
+            .map(|cache| cache.lines.clone());
+        if let Some(lines) = cached {
+            return lines;
         }
 
         // Don't render anything if there's no actual text (upstream checks
         // the transformed text, markdown.ts:288).
         if transformed_text.trim().is_empty() {
-            let result: Arc<[String]> = Arc::from(vec![String::new()]);
+            let result = SharedLines::single(vec![String::new()]);
             *self.cache.borrow_mut() = Some(MarkdownCache {
                 text: Arc::clone(&self.text),
                 transformed: transformed_text,
                 width,
                 render_latex: self.options.render_latex,
-                lines: Arc::clone(&result),
+                lines: result.clone(),
                 blocks: BlockMap::new(),
             });
             self.previous_blocks.borrow_mut().clear();
@@ -1911,8 +2320,9 @@ impl Markdown {
             wrap_style_prefix: "",
         };
 
+        // V110-06 R3.3.1: the frame's line segments, in order.
         let mut block_map: BlockMap = BlockMap::new();
-        let mut content_lines: Vec<String> = Vec::new();
+        let mut segments: Vec<Arc<[String]>> = Vec::with_capacity(top_blocks.len());
         // V110-05: the active block's streaming highlighter travels with the
         // render (it cannot be borrowed across `render_block`, which takes
         // `&self`). Each re-rendered block may claim it through the
@@ -1920,25 +2330,39 @@ impl Markdown {
         // and no code block claimed the state (the stream moved on to a
         // paragraph, a Mermaid transform moved the block), it is released.
         let mut streaming = self.streaming_highlight.borrow_mut().take();
+        // V110-06: likewise the line cache, offered to the last block only.
+        let mut wrapped_prefix = self.wrapped_prefix.borrow_mut().take();
+        // V110-06: a finished stream merges the chunked output of the blocks
+        // that streamed (one copy, on a non-streaming frame).
+        let compact_chunks = !self.streaming_highlight_enabled.get();
         let last_position = top_blocks.len().checked_sub(1);
         let mut last_block_rendered = false;
         let mut claimed_by_last_block = false;
         for (position, block) in top_blocks.iter().enumerate() {
             let is_last_block = Some(position) == last_position;
             let next_type = top_blocks.get(position + 1).map(Block::token_type);
-            let raw = block_raw(block, normalized_text, &line_index);
+            // V110-06 R3.3.2: the key is borrowed from the source; only a
+            // block seen for the first time allocates a `String` for the map.
+            let raw: Cow<'_, str> = block_raw(block, normalized_text, &line_index);
+            let mut owned_key: Option<String> = None;
             let mut reused = if reuse_blocks {
-                block_map
-                    .get(&raw)
-                    .cloned()
-                    .or_else(|| previous_blocks.remove(&raw))
+                if let Some(hit) = block_map.get(raw.as_ref()) {
+                    Some(Arc::clone(hit))
+                } else if let Some((key, rendered)) = previous_blocks.remove_entry(raw.as_ref()) {
+                    owned_key = Some(key);
+                    Some(rendered)
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let from_map = reuse_blocks && owned_key.is_none() && reused.is_some();
             let needs_render = match &reused {
                 None => true,
                 Some(rendered) => rendered.width != width || rendered.next_token_type != next_type,
             };
+            let rendered_now = needs_render;
             if needs_render {
                 let mut rendered = match reused.take() {
                     Some(shared) => {
@@ -1947,7 +2371,7 @@ impl Markdown {
                     None => RenderedBlock {
                         width,
                         next_token_type: next_type,
-                        lines: Arc::from(Vec::new()),
+                        lines: SharedLines::default(),
                         highlighted_code: HashMap::new(),
                     },
                 };
@@ -1955,6 +2379,11 @@ impl Markdown {
                     streaming: streaming.take(),
                     is_last_block,
                     claimed: false,
+                    wrapped_prefix: if is_last_block {
+                        wrapped_prefix.take()
+                    } else {
+                        None
+                    },
                 });
                 self.render_block(
                     block,
@@ -1968,23 +2397,41 @@ impl Markdown {
                 );
                 if let Some(slot) = self.block_highlight_state.borrow_mut().take() {
                     streaming = slot.streaming;
+                    wrapped_prefix = slot.wrapped_prefix;
                     if is_last_block {
                         last_block_rendered = true;
                         claimed_by_last_block = slot.claimed;
                     }
                 }
                 reused = Some(Arc::new(rendered));
+            } else if compact_chunks
+                && let Some(shared) = reused.as_mut()
+                && shared.lines.segments().len() > 1
+            {
+                *shared = Arc::new(compact_rendered_block(shared));
             }
             let rendered = reused.expect("block is either reused or rendered");
-            if reuse_blocks {
-                block_map.insert(raw, Arc::clone(&rendered));
+            if reuse_blocks && !(from_map && !rendered_now) {
+                // A block re-rendered from a same-frame duplicate replaces
+                // the entry (last writer wins, as the plain insert did); a
+                // block taken from the previous generation keeps its key.
+                let key = owned_key.take().unwrap_or_else(|| {
+                    #[cfg(test)]
+                    BLOCK_KEY_ALLOCATIONS.with(|count| count.set(count.get() + 1));
+                    raw.into_owned()
+                });
+                block_map.insert(key, Arc::clone(&rendered));
             }
-            content_lines.extend(rendered.lines.iter().cloned());
+            segments.extend_from_slice(rendered.lines.segments());
         }
         if last_block_rendered && !claimed_by_last_block {
             streaming = None;
         }
         *self.streaming_highlight.borrow_mut() = streaming;
+        // The cache belongs to the active block: a last block that is not a
+        // code block (or a reused one whose cache was released with the
+        // stream) leaves nothing to offer next time.
+        *self.wrapped_prefix.borrow_mut() = wrapped_prefix;
 
         // Top/bottom padding (empty lines).
         let bg_fn = self
@@ -1997,19 +2444,27 @@ impl Markdown {
             let line = if let Some(bg_fn) = bg_fn {
                 apply_background_to_line(&empty_line, width, |text| bg_fn(text))
             } else {
+                #[cfg(test)]
+                MATERIALIZED_LINE_BYTES.with(|bytes| bytes.set(bytes.get() + empty_line.len()));
                 empty_line.clone()
             };
             empty_lines.push(line);
         }
 
         // Combine top padding, content, and bottom padding.
-        let mut result = empty_lines.clone();
-        result.extend(content_lines);
-        result.extend(empty_lines);
-        if result.is_empty() {
-            result.push(String::new());
+        let mut all_segments: Vec<Arc<[String]>> = Vec::with_capacity(segments.len() + 2);
+        if !empty_lines.is_empty() {
+            let padding: Arc<[String]> = Arc::from(std::mem::take(&mut empty_lines));
+            all_segments.push(Arc::clone(&padding));
+            all_segments.extend(segments);
+            all_segments.push(padding);
+        } else {
+            all_segments.extend(segments);
         }
-        let result: Arc<[String]> = Arc::from(result);
+        if all_segments.is_empty() {
+            all_segments.push(Arc::from(vec![String::new()]));
+        }
+        let result = SharedLines::from_segments(all_segments);
 
         // Update cache.
         *self.cache.borrow_mut() = Some(MarkdownCache {
@@ -2017,16 +2472,79 @@ impl Markdown {
             transformed: transformed_text,
             width,
             render_latex: self.options.render_latex,
-            lines: Arc::clone(&result),
+            lines: result.clone(),
             blocks: block_map,
         });
         result
     }
 
-    /// Render one top-level block to final output lines: wrapped, with
-    /// margins, and padded or backgrounded to the width (upstream
+    /// Fingerprint of the inputs the final output of a token line depends
+    /// on besides the line itself and the width (V110-06 `style_key`): the
+    /// horizontal margins, the default text style prefix and whether a
+    /// background is applied. A theme or transform change reaches the
+    /// component as `invalidate()`, which drops the line cache.
+    fn wrap_style_key(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.padding_x.hash(&mut hasher);
+        self.default_style_prefix
+            .borrow()
+            .as_ref()
+            .hash(&mut hasher);
+        self.default_text_style
+            .as_ref()
+            .is_some_and(|style| style.bg_color.is_some())
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The final output lines of one token line: wrapped to the content
+    /// width, with margins, padded or backgrounded to the full width
+    /// (upstream `renderBlock`, markdown.ts @ 0f21a3319).
+    fn layout_token_line(
+        &self,
+        line: &str,
+        width: usize,
+        content_width: usize,
+        out: &mut Vec<String>,
+    ) {
+        if is_image_line(line) {
+            // #12017: image lines skip wrapping (see `render_block`).
+            out.push(line.to_string());
+            return;
+        }
+        #[cfg(test)]
+        WRAPPED_TOKEN_LINES.with(|count| count.set(count.get() + 1));
+        let left_margin = " ".repeat(self.padding_x);
+        let right_margin = " ".repeat(self.padding_x);
+        for wrapped_line in wrap_text_with_ansi(line, content_width) {
+            let line_with_margins = format!("{left_margin}{wrapped_line}{right_margin}");
+            if let Some(bg_fn) = self
+                .default_text_style
+                .as_ref()
+                .and_then(|style| style.bg_color.as_ref())
+            {
+                out.push(apply_background_to_line(
+                    &line_with_margins,
+                    width,
+                    |text| bg_fn(text),
+                ));
+            } else {
+                let visible_len = visible_width(&line_with_margins);
+                out.push(format!(
+                    "{line_with_margins}{}",
+                    " ".repeat(width.saturating_sub(visible_len))
+                ));
+            }
+        }
+    }
+
+    /// Render one top-level block to final output lines (upstream
     /// `renderBlock`, markdown.ts @ 0f21a3319). The block's highlighted code
-    /// survives a resize or a spacing change.
+    /// survives a resize or a spacing change. V110-06 R3.2: the active
+    /// top-level code block reuses the final output of every complete token
+    /// line from its [`WrappedPrefix`] and lays out only the lines that
+    /// changed; every other block (and the code block when no cache applies)
+    /// is laid out whole, as before.
     #[allow(clippy::too_many_arguments)]
     fn render_block(
         &self,
@@ -2043,65 +2561,148 @@ impl Markdown {
         BLOCK_RENDER_COUNT.with(|count| count.set(count.get() + 1));
         let highlighted = std::mem::take(&mut rendered.highlighted_code);
         *self.block_highlighted_code.borrow_mut() = Some(highlighted);
+        self.block_final_token_lines.set(None);
 
-        let left_margin = " ".repeat(self.padding_x);
-        let right_margin = " ".repeat(self.padding_x);
-        let bg_fn = self
-            .default_text_style
+        // V110-06: a top-level code block of a streaming component keeps its
+        // lines structured for the line cache (the complete highlighted
+        // lines stay shared with the highlighter); everything else goes
+        // through `render_token`. A component whose text is complete lays
+        // the block out whole and keeps no cache (R1.5.4).
+        let is_code_block = matches!(block, Block::Node(node)
+            if matches!(node.data.borrow().value, NodeValue::CodeBlock(_)));
+        let mut code: Option<CodeBlockLines> = None;
+        let mut token_lines: Vec<String> =
+            if is_code_block && self.streaming_highlight_enabled.get() {
+                let Block::Node(node) = block else {
+                    unreachable!("checked above");
+                };
+                code = Some(self.code_block_lines(node, source, index, next_token_type));
+                Vec::new()
+            } else {
+                // #12017 (markdown.ts @ fb0fe823): image lines skip wrapping,
+                // so split them here — hard breaks after an image must stay
+                // separate rows, otherwise the text after a multi-row inline
+                // image drew over the image.
+                self.render_token(
+                    block,
+                    source,
+                    index,
+                    content_width,
+                    next_token_type,
+                    style_context,
+                )
+                .into_iter()
+                .flat_map(|line| {
+                    if is_image_line(&line) {
+                        line.split('\n').map(str::to_owned).collect::<Vec<_>>()
+                    } else {
+                        vec![line]
+                    }
+                })
+                .collect()
+            };
+        let final_lines = code
             .as_ref()
-            .and_then(|s| s.bg_color.as_ref());
-        let mut lines: Vec<String> = Vec::new();
-        // #12017 (markdown.ts @ fb0fe823): image lines skip wrapping, so
-        // split them here — hard breaks after an image must stay separate
-        // rows, otherwise the text after a multi-row inline image drew over
-        // the image.
-        let token_lines: Vec<String> = self
-            .render_token(
-                block,
-                source,
-                index,
-                content_width,
-                next_token_type,
-                style_context,
-            )
-            .into_iter()
-            .flat_map(|line| {
-                if is_image_line(&line) {
-                    line.split('\n').map(str::to_owned).collect::<Vec<_>>()
-                } else {
-                    vec![line]
-                }
-            })
-            .collect();
-        for line in token_lines {
-            if is_image_line(&line) {
-                lines.push(line);
-                continue;
-            }
-            for wrapped_line in wrap_text_with_ansi(&line, content_width) {
-                let line_with_margins = format!("{left_margin}{wrapped_line}{right_margin}");
-                if let Some(bg_fn) = bg_fn {
-                    lines.push(apply_background_to_line(
-                        &line_with_margins,
-                        width,
-                        |text| bg_fn(text),
-                    ));
-                } else {
-                    let visible_len = visible_width(&line_with_margins);
-                    lines.push(format!(
-                        "{line_with_margins}{}",
-                        " ".repeat(width.saturating_sub(visible_len))
-                    ));
-                }
-            }
-        }
+            .and_then(CodeBlockLines::final_lines)
+            .or(self.block_final_token_lines.get());
 
+        // V110-06: the last top-level code block of a streaming component
+        // keeps a line cache; it is offered through the block state slot.
+        let cached = if let Some(code) = &mut code {
+            let mut slot = self.block_highlight_state.borrow_mut();
+            match slot.as_mut() {
+                Some(state) if state.is_last_block => {
+                    let style_key = self.wrap_style_key();
+                    let offered = state.wrapped_prefix.take();
+                    let total = code.token_line_count();
+                    let (covered, rewrapped) = match &offered {
+                        Some(prefix) if prefix.width == width && prefix.style_key == style_key => {
+                            let covered = (0..total)
+                                .take_while(|&position| {
+                                    prefix.token_lines.get(position).is_some_and(|cached| {
+                                        code.token_line_matches(position, cached)
+                                    })
+                                })
+                                .count();
+                            // Complete lines laid out again although their
+                            // generation (width/style) was unchanged — 0 on
+                            // an append frame.
+                            (covered, prefix.final_lines.saturating_sub(covered))
+                        }
+                        _ => (0, 0),
+                    };
+                    let mut prefix = match offered {
+                        Some(mut prefix) => {
+                            prefix.token_lines.truncate(covered);
+                            prefix.lines.truncate(covered);
+                            prefix
+                        }
+                        None => Box::new(WrappedPrefix {
+                            width,
+                            style_key,
+                            final_lines: 0,
+                            token_lines: Vec::new(),
+                            lines: Vec::new(),
+                        }),
+                    };
+                    for position in covered..total {
+                        let Some(line) = code.token_line(position) else {
+                            break;
+                        };
+                        let mut out = Vec::new();
+                        self.layout_token_line(line.as_str(), width, content_width, &mut out);
+                        prefix.token_lines.push(line);
+                        prefix.lines.push(Arc::from(out));
+                    }
+                    prefix.width = width;
+                    prefix.style_key = style_key;
+                    prefix.final_lines = final_lines.unwrap_or(0);
+                    let segments = prefix.lines.clone();
+                    state.wrapped_prefix = Some(prefix);
+                    Some((segments, rewrapped))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if cached.is_none()
+            && let Some(code) = code.take()
+        {
+            // Whole layout: materialize the code block's token lines.
+            token_lines = code.into_token_lines();
+        }
+        let Some((segments, rewrapped)) = cached else {
+            let mut lines = Vec::new();
+            for line in token_lines {
+                if is_image_line(&line) {
+                    lines.push(line);
+                    continue;
+                }
+                self.layout_token_line(&line, width, content_width, &mut lines);
+            }
+            rendered.lines = SharedLines::single(lines);
+            self.finish_block(rendered, width, next_token_type);
+            return;
+        };
+        #[cfg(test)]
+        REWRAPPED_COMPLETE_LINES.with(|count| count.set(count.get() + rewrapped));
+        crate::benchmark::note_rewrapped_lines(rewrapped as u64);
+        rendered.lines = SharedLines::from_segments(segments);
+        self.finish_block(rendered, width, next_token_type);
+    }
+
+    fn finish_block(
+        &self,
+        rendered: &mut RenderedBlock,
+        width: usize,
+        next_token_type: Option<TokenType>,
+    ) {
         rendered.highlighted_code = self
             .block_highlighted_code
             .borrow_mut()
             .take()
             .unwrap_or_default();
-        rendered.lines = Arc::from(lines);
         rendered.width = width;
         rendered.next_token_type = next_token_type;
     }
@@ -2124,7 +2725,7 @@ impl Markdown {
         index: &LineIndex,
         code: &str,
         lang: Option<&str>,
-    ) -> Option<Arc<[String]>> {
+    ) -> Option<StreamingLines> {
         if !self.streaming_highlight_enabled.get() {
             return None;
         }
@@ -2178,7 +2779,7 @@ impl Markdown {
             return None;
         }
         streaming.owner = Some(owner);
-        let lines = streaming.state.highlight(code, lang);
+        let lines = streaming.state.highlight_lines(code, lang);
         slot.claimed = true;
         crate::benchmark::note_active_block_lines(active_code_block_lines(
             source,
@@ -2190,15 +2791,18 @@ impl Markdown {
         ));
         if closed {
             // The stream cannot append to this block any more: drop the
-            // parser state with the highlighter and keep only the result.
+            // parser state with the highlighter and keep only the result (one
+            // copy of the final lines, on this frame only).
             drop(slot.streaming.take());
             let key = HighlightKey {
                 language: lang.map(str::to_string),
                 code: code.strip_suffix('\n').unwrap_or(code).to_string(),
             };
+            let lines: Arc<[String]> = Arc::from(lines.to_vec());
             if let Some(cache) = self.block_highlighted_code.borrow_mut().as_mut() {
-                cache.insert(key, Arc::clone(&lines));
+                cache.insert(key, lines);
             }
+            return None;
         }
         Some(lines)
     }
@@ -2842,6 +3446,128 @@ impl Markdown {
     }
 
     /// `renderToken` (markdown.ts:327-490).
+    /// The token lines of a code block (the `code` branch of `render_token`,
+    /// markdown.ts @ 0f21a3319): the opening fence, the indented highlighted
+    /// lines, the closing fence and the spacing line. V110-06: when the
+    /// streaming highlighter serves the block, the complete highlighted lines
+    /// stay shared with it ([`CodeBlockLines::Shared`]) so the active block's
+    /// line cache can compare against them without a per-line copy; every
+    /// other path materializes the token lines ([`CodeBlockLines::Owned`]).
+    fn code_block_lines(
+        &self,
+        token: &Node<'_>,
+        source: &str,
+        index: &LineIndex,
+        next_token_type: Option<TokenType>,
+    ) -> CodeBlockLines {
+        let NodeValue::CodeBlock(code_block) = &token.data.borrow().value else {
+            unreachable!("code_block_lines on a non-code block");
+        };
+        let indent = self
+            .theme
+            .code_block_indent
+            .clone()
+            .unwrap_or_else(|| "  ".to_string());
+        let lang = if code_block.fenced {
+            normalize_info(&code_block.info)
+        } else {
+            String::new()
+        };
+        let top = (self.theme.code_block_border)(&format!("```{lang}"));
+        let code_text = if code_block.fenced {
+            code_block
+                .literal
+                .strip_suffix('\n')
+                .unwrap_or(&code_block.literal)
+                .to_string()
+        } else {
+            remove_code_indent(node_slice(source, index, token.data.borrow().sourcepos))
+        };
+        let spacing = matches!(next_token_type, Some(t) if t != TokenType::Space);
+        let closed = code_block.closed;
+        // The highlighter returns the open line as its last element unless
+        // the literal ends with `\n` (then every line is complete); the
+        // empty literal keeps its one empty line.
+        let open_line = usize::from(!code_block.literal.ends_with('\n'));
+        let final_lines = |line_count: usize| line_count.saturating_sub(open_line);
+        let bottom = (self.theme.code_block_border)("```");
+        if let Some(highlight_code) = &self.theme.highlight_code {
+            let lang_opt = if lang.is_empty() {
+                None
+            } else {
+                Some(lang.as_str())
+            };
+            // V110-05 R3.1: the active (last, still open) code block goes
+            // through the streaming highlighter first; every other code
+            // block keeps the V19-04 whole-block path. The highlighter sees
+            // the fenced literal with its trailing newline, so the last line
+            // is committed in the frame it completes (one parse per line
+            // instead of open + closed); its result already matches
+            // `highlight_code(code_text)`.
+            let streaming_code = if code_block.fenced {
+                code_block.literal.as_str()
+            } else {
+                code_text.as_str()
+            };
+            if let Some(streaming) =
+                self.highlight_streaming(token, source, index, streaming_code, lang_opt)
+            {
+                let line_count = 1 + streaming.committed.len() + streaming.open.is_some() as usize;
+                return CodeBlockLines::Shared(CodeBlockShared {
+                    top,
+                    indent,
+                    committed: streaming.committed,
+                    open: streaming.open,
+                    bottom,
+                    spacing,
+                    final_lines: 1 + final_lines(line_count - 1),
+                });
+            }
+            // Reuse the block's highlighted code across resizes and spacing
+            // changes (upstream `blockHighlightedCode`, markdown.ts @
+            // 0f21a3319). The block cache lives for one theme/grammar
+            // generation; `invalidate()` clears it.
+            let key = HighlightKey {
+                language: lang_opt.map(str::to_string),
+                code: code_text.clone(),
+            };
+            let mut highlighted = self.block_highlighted_code.borrow_mut();
+            let highlighted_lines = if let Some(cache) = highlighted.as_mut() {
+                if let Some(cached) = cache.get(&key) {
+                    Arc::clone(cached)
+                } else {
+                    let lines: Arc<[String]> = highlight_code(&code_text, lang_opt).into();
+                    cache.insert(key, Arc::clone(&lines));
+                    lines
+                }
+            } else {
+                highlight_code(&code_text, lang_opt).into()
+            };
+            let mut lines = Vec::with_capacity(highlighted_lines.len() + 3);
+            lines.push(top);
+            for highlighted_line in highlighted_lines.iter() {
+                lines.push(format!("{indent}{highlighted_line}"));
+            }
+            lines.push(bottom);
+            if spacing {
+                lines.push(String::new());
+            }
+            let final_count = (!closed).then(|| final_lines(lines.len()));
+            return CodeBlockLines::Owned(lines, final_count);
+        }
+        let mut lines = Vec::new();
+        lines.push(top);
+        for code_line in code_text.split('\n') {
+            lines.push(format!("{indent}{}", (self.theme.code_block)(code_line)));
+        }
+        lines.push(bottom);
+        if spacing {
+            lines.push(String::new());
+        }
+        let final_count = (!closed).then(|| final_lines(lines.len()));
+        CodeBlockLines::Owned(lines, final_count)
+    }
+
     fn render_token(
         &self,
         block: &Block<'_>,
@@ -2921,84 +3647,15 @@ impl Markdown {
                     lines.push(String::new());
                 }
             }
-            NodeValue::CodeBlock(code_block) => {
-                let indent = self
-                    .theme
-                    .code_block_indent
-                    .clone()
-                    .unwrap_or_else(|| "  ".to_string());
-                let lang = if code_block.fenced {
-                    normalize_info(&code_block.info)
-                } else {
-                    String::new()
-                };
-                lines.push((self.theme.code_block_border)(&format!("```{lang}")));
-                let code_text = if code_block.fenced {
-                    code_block
-                        .literal
-                        .strip_suffix('\n')
-                        .unwrap_or(&code_block.literal)
-                        .to_string()
-                } else {
-                    remove_code_indent(node_slice(source, index, token.data.borrow().sourcepos))
-                };
-                if let Some(highlight_code) = &self.theme.highlight_code {
-                    let lang_opt = if lang.is_empty() {
-                        None
-                    } else {
-                        Some(lang.as_str())
-                    };
-                    // V110-05 R3.1: the active (last, still open) code block
-                    // goes through the streaming highlighter first; every
-                    // other code block keeps the V19-04 whole-block path. The
-                    // highlighter sees the fenced literal with its trailing
-                    // newline, so the last line is committed in the frame it
-                    // completes (one parse per line instead of open + closed);
-                    // its result already matches `highlight_code(code_text)`.
-                    let streaming_code = if code_block.fenced {
-                        code_block.literal.as_str()
-                    } else {
-                        code_text.as_str()
-                    };
-                    let mut highlighted_lines =
-                        self.highlight_streaming(token, source, index, streaming_code, lang_opt);
-                    if highlighted_lines.is_none() {
-                        // Reuse the block's highlighted code across resizes and
-                        // spacing changes (upstream `blockHighlightedCode`,
-                        // markdown.ts @ 0f21a3319). The block cache lives for
-                        // one theme/grammar generation; `invalidate()` clears it.
-                        let key = HighlightKey {
-                            language: lang_opt.map(str::to_string),
-                            code: code_text.clone(),
-                        };
-                        let mut highlighted = self.block_highlighted_code.borrow_mut();
-                        highlighted_lines = if let Some(cache) = highlighted.as_mut() {
-                            if let Some(cached) = cache.get(&key) {
-                                Some(Arc::clone(cached))
-                            } else {
-                                let lines: Arc<[String]> =
-                                    highlight_code(&code_text, lang_opt).into();
-                                cache.insert(key, Arc::clone(&lines));
-                                Some(lines)
-                            }
-                        } else {
-                            Some(highlight_code(&code_text, lang_opt).into())
-                        };
-                    }
-                    if let Some(highlighted_lines) = highlighted_lines {
-                        for highlighted_line in highlighted_lines.iter() {
-                            lines.push(format!("{indent}{highlighted_line}"));
-                        }
-                    }
-                } else {
-                    for code_line in code_text.split('\n') {
-                        lines.push(format!("{indent}{}", (self.theme.code_block)(code_line)));
-                    }
-                }
-                lines.push((self.theme.code_block_border)("```"));
-                if spacing_after(next_token_type) {
-                    lines.push(String::new());
-                }
+            NodeValue::CodeBlock(_) => {
+                let code = self.code_block_lines(token, source, index, next_token_type);
+                let final_lines = code.final_lines();
+                lines.extend(code.into_token_lines());
+                // V110-06 R3.2: everything before the open line is final.
+                // A closed block is final throughout and keeps no cache: like
+                // the streaming highlighter (V110-05), the line cache only
+                // lives while the block can still grow.
+                self.block_final_token_lines.set(final_lines);
             }
             NodeValue::List(_) => {
                 lines.extend(self.render_list(token, source, index, 0, width, style_context));
@@ -3572,7 +4229,14 @@ impl Markdown {
 
 impl Component for Markdown {
     fn render(&self, width: usize) -> Vec<String> {
-        self.render_shared(width).to_vec()
+        // V110-06 R3.3.1: the frozen public boundary materializes the
+        // shared line set once (counted separately from the internal path).
+        let lines = self.render_shared(width);
+        #[cfg(test)]
+        BOUNDARY_LINE_BYTES.with(|total| {
+            total.set(total.get() + lines.iter().map(|line| line.len()).sum::<usize>())
+        });
+        lines.to_vec()
     }
 
     fn invalidate(&mut self) {
@@ -3582,6 +4246,8 @@ impl Component for Markdown {
         *self.block_highlighted_code.get_mut() = None;
         // V110-05: the streaming state belongs to the dropped generation.
         *self.streaming_highlight.get_mut() = None;
+        // V110-06: so does the active block's line cache.
+        *self.wrapped_prefix.get_mut() = None;
         *self.default_style_prefix.get_mut() = None;
         self.bump_revision();
     }
@@ -6575,5 +7241,529 @@ $$");
                 "complete lines for {text:?}"
             );
         }
+    }
+
+    // ── V110-06: active-block line cache, segment assembly, borrowed keys ──
+
+    fn wrapped_token_lines() -> usize {
+        WRAPPED_TOKEN_LINES.with(std::cell::Cell::get)
+    }
+
+    /// Largest byte index `<= at` that is a char boundary of `text`.
+    fn floor_char_boundary(text: &str, at: usize) -> usize {
+        let mut at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    fn reset_wrapped_token_lines() {
+        WRAPPED_TOKEN_LINES.with(|count| count.set(0));
+    }
+
+    fn rewrapped_complete_lines() -> usize {
+        REWRAPPED_COMPLETE_LINES.with(std::cell::Cell::get)
+    }
+
+    fn reset_rewrapped_complete_lines() {
+        REWRAPPED_COMPLETE_LINES.with(|count| count.set(0));
+    }
+
+    fn materialized_line_bytes() -> usize {
+        MATERIALIZED_LINE_BYTES.with(std::cell::Cell::get)
+    }
+
+    fn reset_materialized_line_bytes() {
+        MATERIALIZED_LINE_BYTES.with(|count| count.set(0));
+    }
+
+    fn block_key_allocations() -> usize {
+        BLOCK_KEY_ALLOCATIONS.with(std::cell::Cell::get)
+    }
+
+    fn reset_block_key_allocations() {
+        BLOCK_KEY_ALLOCATIONS.with(|count| count.set(0));
+    }
+
+    /// Theme whose `highlight_code` colors every line (ANSI injection) and
+    /// whose streaming highlighter is the V110-05 recording double over the
+    /// same whole-block function.
+    fn ansi_streaming_markdown(record: &Arc<StreamingRecord>, streaming: bool) -> Markdown {
+        let whole_block: WholeBlockFn = Arc::new(|code: &str, _lang: Option<&str>| {
+            code.split('\n')
+                .map(|line| format!("\x1b[38;2;1;2;3m{line}\x1b[0m"))
+                .collect()
+        });
+        let mut theme = MarkdownTheme::identity();
+        theme.highlight_code = Some(Box::new({
+            let whole_block = Arc::clone(&whole_block);
+            move |code: &str, lang: Option<&str>| whole_block(code, lang)
+        }));
+        theme.streaming_highlighter = Some(Box::new({
+            let record = Arc::clone(record);
+            let whole_block = Arc::clone(&whole_block);
+            move || {
+                Box::new(RecordingStreaming {
+                    record: Arc::clone(&record),
+                    whole_block: Arc::clone(&whole_block),
+                })
+            }
+        }));
+        let mut markdown = Markdown::new("", 1, 0, Arc::new(theme), None, None);
+        markdown.set_streaming_highlight_enabled(streaming);
+        markdown
+    }
+
+    /// The frames of a code block streaming under the line cache (the flag
+    /// on) must equal the same frames laid out whole (the flag off), through
+    /// wraps, CJK/emoji, tabs, ANSI-styled lines, resizes, a background
+    /// style, `invalidate()` and the frames after the stream moved on.
+    #[test]
+    fn line_cache_output_is_byte_identical_to_the_whole_block_layout() {
+        let long = format!("let x = {};", "a".repeat(150));
+        let lines = [
+            "fn main() {".to_string(),
+            "    let s = \"中文注释 🦀 crème\"; // 组合字符 e\u{301}".to_string(),
+            "\tlet tab = 1;\t// tabbed".to_string(),
+            long.clone(),
+            "    // https://example.com/very/long/unbroken/url/path/that/wraps?query=1&other=2"
+                .to_string(),
+            "}".to_string(),
+        ];
+        // Frames: the fence, every line first half-arrived then complete,
+        // the closing fence, a paragraph after the block, and finally a
+        // non-prefix rewrite of the whole document (the slot must not leak).
+        let mut frames: Vec<String> = vec!["```rust".to_string(), "```rust\n".to_string()];
+        let mut text = String::from("```rust\n");
+        for line in &lines {
+            let half = line.len() / 2;
+            let half = floor_char_boundary(line, half);
+            frames.push(format!("{text}{}", &line[..half]));
+            text.push_str(line);
+            text.push('\n');
+            frames.push(text.clone());
+        }
+        frames.push(format!("{text}```"));
+        frames.push(format!("{text}````"));
+        frames.push(format!("{text}```\n"));
+        frames.push(format!("{text}````\n"));
+        frames.push(format!("{text}```\n\nAfter the block: 段落 🦀.\n"));
+        frames.push(format!("{text}```\n\nAfter the block: 段落 🦀.\n\nmore"));
+        frames.push("```rust\nfn other() {}\n```".to_string());
+
+        for bg in [false, true] {
+            let bg_style = || {
+                bg.then(|| DefaultTextStyle {
+                    bg_color: Some(Box::new(|text: &str| {
+                        format!("\x1b[48;2;9;9;9m{text}\x1b[0m")
+                    })),
+                    ..Default::default()
+                })
+            };
+            let cached_record = Arc::new(StreamingRecord::default());
+            let whole_record = Arc::new(StreamingRecord::default());
+            let mut cached = ansi_streaming_markdown(&cached_record, true);
+            let mut whole = ansi_streaming_markdown(&whole_record, false);
+            cached.default_text_style = bg_style();
+            whole.default_text_style = bg_style();
+            for (index, frame) in frames.iter().enumerate() {
+                cached.set_text(frame.clone());
+                whole.set_text(frame.clone());
+                for width in [80usize, 40, 120] {
+                    assert_eq!(
+                        cached.render(width),
+                        whole.render(width),
+                        "frame {index} at {width} (bg {bg})"
+                    );
+                }
+                // Resize away and back, then invalidate: still identical.
+                let _ = cached.render(200);
+                let _ = whole.render(200);
+                assert_eq!(
+                    cached.render(80),
+                    whole.render(80),
+                    "frame {index} resized back"
+                );
+                if index % 4 == 3 {
+                    cached.invalidate();
+                    whole.invalidate();
+                    assert_eq!(
+                        cached.render(80),
+                        whole.render(80),
+                        "frame {index} after invalidate"
+                    );
+                }
+            }
+            // Same text twice: nothing changes.
+            cached.set_text(frames.last().unwrap().clone());
+            whole.set_text(frames.last().unwrap().clone());
+            assert_eq!(cached.render(80), whole.render(80));
+        }
+    }
+
+    /// Appending to the active code block lays out only what changed: the
+    /// line that was open (its text grew), the new open line and the block's
+    /// closing fence — three token lines per frame whatever the block's
+    /// length; every complete line is served from the cache
+    /// (`rewrapped_lines` 0). A width change or `invalidate()` lays every
+    /// line out again and is a new generation (not "wrapped again"); a
+    /// non-prefix rewrite re-lays the complete lines it invalidates.
+    #[test]
+    fn complete_lines_are_not_wrapped_again_on_append_frames() {
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = ansi_streaming_markdown(&record, true);
+        markdown.set_text("```rust\nfn a() {}");
+        assert_eq!(
+            markdown.render(80).len(),
+            3,
+            "fence, open line, closing fence"
+        );
+        assert!(markdown.has_wrapped_prefix());
+
+        // The streaming shape: line k arrives open (`fn ak() {`), grows to
+        // its final text (`fn ak() {}`), then line k+1 starts. Every frame
+        // lays out exactly the open line and the closing fence — two token
+        // lines whatever the block's length — and never a complete line.
+        let line =
+            |k: usize, closed: bool| format!("fn a{k}() {}", if closed { "{}" } else { "{" });
+        let document = |k: usize, closed: bool| {
+            let mut text = String::from("```rust\n");
+            for i in 0..k {
+                text.push_str(&line(i, true));
+                text.push('\n');
+            }
+            text.push_str(&line(k, closed));
+            text
+        };
+        for k in 0..40usize {
+            for closed in [false, true] {
+                markdown.set_text(document(k, closed));
+                reset_wrapped_token_lines();
+                reset_rewrapped_complete_lines();
+                let rendered = markdown.render(80);
+                assert_eq!(
+                    wrapped_token_lines(),
+                    2,
+                    "line {k} closed={closed}: only the open line and the closing fence"
+                );
+                assert_eq!(rewrapped_complete_lines(), 0, "line {k} closed={closed}");
+                assert_eq!(rendered.len(), k + 3);
+            }
+        }
+        assert!(markdown.render(80)[1].contains("fn a0() {}"));
+        // One delta that closes line 39 and starts line 40: three lines.
+        markdown.set_text(document(39, false));
+        let _ = markdown.render(80);
+        markdown.set_text(format!("{}\n{}", document(39, true), line(40, false)));
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        assert_eq!(markdown.render(80).len(), 43);
+        assert_eq!(
+            wrapped_token_lines(),
+            3,
+            "closed line, new open line, closing fence"
+        );
+        assert_eq!(rewrapped_complete_lines(), 0);
+        markdown.set_text(document(39, true));
+        let _ = markdown.render(80);
+
+        // Width change: every line again, byte-identical to a whole layout
+        // at that width, and not counted as re-wrapped (new generation).
+        let text = document(39, true);
+        let mut whole = ansi_streaming_markdown(&Arc::new(StreamingRecord::default()), false);
+        markdown.set_text(text.clone());
+        whole.set_text(text.clone());
+        let whole_80 = whole.render(80);
+        let _ = whole_80;
+        let expected_40 = whole.render(40);
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        assert_eq!(markdown.render(40), expected_40);
+        assert_eq!(wrapped_token_lines(), 42);
+        assert_eq!(rewrapped_complete_lines(), 0);
+
+        // `invalidate()` (theme generation): every line again, identical.
+        markdown.invalidate();
+        reset_wrapped_token_lines();
+        assert!(!markdown.has_wrapped_prefix());
+        assert_eq!(markdown.render(40), expected_40);
+        assert_eq!(wrapped_token_lines(), 42);
+
+        // A non-prefix rewrite of the active block re-lays the complete
+        // lines the cache had (counted), and the result matches a whole layout.
+        markdown.set_text(text.clone());
+        let _ = markdown.render(40);
+        assert!(markdown.has_wrapped_prefix());
+        let rewritten = "```rust\nfn zzz() {}\nfn a39() {}".to_string();
+        markdown.set_text(rewritten.clone());
+        whole.set_text(rewritten);
+        let expected_rewrite = whole.render(40);
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        assert_eq!(markdown.render(40), expected_rewrite);
+        // The cache held the fence and 39 complete lines; the fence is the
+        // only token line the rewrite still starts with.
+        assert_eq!(rewrapped_complete_lines(), 39);
+        assert_eq!(wrapped_token_lines(), 3);
+    }
+
+    /// The line cache belongs to the active block only: it is released when
+    /// the stream moves on to a paragraph and when the owner stops
+    /// streaming, and the lines laid out through it are merged into one
+    /// segment on the next finished frame (R1.5.4: a finished message keeps
+    /// no cached token lines and the memory of a whole-block render).
+    #[test]
+    fn line_cache_is_released_with_the_stream_and_chunks_merge() {
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = ansi_streaming_markdown(&record, true);
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}");
+        let streaming = markdown.render(80);
+        assert!(markdown.has_wrapped_prefix());
+        let segments = markdown.render_shared(80);
+        assert_eq!(
+            segments.segments().len(),
+            4,
+            "one segment per token line while streaming"
+        );
+
+        // An append frame lays out the open line and the closing fence only.
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\nfn c");
+        let appended = markdown.render(80);
+        assert_eq!(wrapped_token_lines(), 2);
+        assert_eq!(rewrapped_complete_lines(), 0);
+        assert_eq!(appended.len(), streaming.len() + 1);
+
+        // The stream moves on: the closed block is no longer the last block
+        // (its spacing re-render is a one-time whole layout, as before), the
+        // paragraph takes over and the slot is released with it.
+        reset_wrapped_token_lines();
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\n```\n\nAfter.");
+        let after = markdown.render(80);
+        assert_eq!(
+            wrapped_token_lines(),
+            6,
+            "code block (5 token lines) + paragraph"
+        );
+        assert!(
+            !markdown.has_wrapped_prefix(),
+            "the paragraph is not a code block"
+        );
+        assert!(after.iter().any(|line| line.contains("After.")));
+
+        // Streaming ends while the code block is still the last block: the
+        // chunked block is merged on the next frame and the output stays
+        // identical.
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\nfn c() {}");
+        let chunked = markdown.render(80);
+        assert_eq!(markdown.render_shared(80).segments().len(), 5);
+        markdown.set_streaming_highlight_enabled(false);
+        assert!(!markdown.has_wrapped_prefix());
+        reset_materialized_line_bytes();
+        let merged = markdown.render(80);
+        assert_eq!(merged, chunked);
+        assert!(
+            materialized_line_bytes() > 0,
+            "the merge is the one copy of the finished frame"
+        );
+        let merged_set = markdown.render_shared(80);
+        assert_eq!(
+            merged_set.segments().len(),
+            1,
+            "chunked lines merged into one segment"
+        );
+        assert_eq!(merged_set.to_vec(), merged);
+        // The merged set is the frame cache now: a further frame copies nothing.
+        reset_materialized_line_bytes();
+        assert_eq!(markdown.render(80), merged);
+        assert_eq!(materialized_line_bytes(), 0);
+
+        // Streaming text again with the flag off keeps no cache.
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\nfn c() {}\nfn d");
+        let _ = markdown.render(80);
+        assert!(!markdown.has_wrapped_prefix());
+        let _ = streaming;
+        let _ = after;
+    }
+
+    /// A code block nested in a list is not the line-cache path (it renders
+    /// through the list); its frames equal a whole layout.
+    #[test]
+    fn nested_code_blocks_render_identically_with_the_cache_enabled() {
+        let record = Arc::new(StreamingRecord::default());
+        let mut cached = ansi_streaming_markdown(&record, true);
+        let mut whole = ansi_streaming_markdown(&Arc::new(StreamingRecord::default()), false);
+        for text in [
+            "- item\n\n  ```rust\n  fn a",
+            "- item\n\n  ```rust\n  fn a() {}\n  fn b() {}\n  ```\n\n- second item with a very long line that wraps at narrow widths 中文 🦀",
+        ] {
+            cached.set_text(text);
+            whole.set_text(text);
+            for width in [80usize, 30] {
+                assert_eq!(
+                    cached.render(width),
+                    whole.render(width),
+                    "{text:?} at {width}"
+                );
+            }
+        }
+        assert!(
+            !cached.has_wrapped_prefix(),
+            "a list is not a top-level code block"
+        );
+    }
+
+    /// The frozen boundary materializes exactly the shared lines
+    /// (`concat_segments` equals the per-line clone), and `SharedLines`
+    /// compares, iterates and reports like the line sequence it stands for.
+    #[test]
+    fn concat_segments_matches_the_per_line_clone() {
+        let segments: Vec<Arc<[String]>> = vec![
+            Arc::from(Vec::new()),
+            Arc::from(vec!["a".to_string(), "".to_string()]),
+            Arc::from(vec!["中文 🦀\x1b[0m".to_string()]),
+            Arc::from(vec![String::new(); 300]),
+        ];
+        let cloned: Vec<String> = segments
+            .iter()
+            .flat_map(|segment| segment.iter().cloned())
+            .collect();
+        assert_eq!(concat_segments(&segments), cloned);
+        let set = SharedLines::from_segments(segments.clone());
+        assert_eq!(set.len(), cloned.len());
+        assert_eq!(set.to_vec(), cloned);
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            cloned.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(set, SharedLines::from_segments(segments));
+        assert_eq!(set.segments().len(), 4);
+        assert_ne!(set, SharedLines::single(cloned.clone()[..1].to_vec()));
+        assert_eq!(SharedLines::single(cloned.clone()).len(), cloned.len());
+        assert_eq!(SharedLines::default(), SharedLines::single(Vec::new()));
+        assert!(SharedLines::default().is_empty());
+        assert_eq!(format!("{set:?}"), format!("{:?}", cloned));
+        assert_eq!(
+            SharedLines::default().to_vec(),
+            Vec::<String>::new(),
+            "an empty set materializes to no lines"
+        );
+    }
+
+    /// V110-06 R3.3.2: block keys are borrowed from the source. Only a block
+    /// seen for the first time allocates a `String` key — the append frame
+    /// of a streaming document allocates exactly one (the active block), a
+    /// resize none, and the block reuse itself is unchanged.
+    #[test]
+    fn block_keys_are_borrowed_on_the_stable_path() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut markdown = counting_markdown(Arc::clone(&calls));
+        let source = format!(
+            "{}```ts\nactive = 0",
+            (0..40)
+                .map(|i| format!("paragraph {i} with some text\n\n```ts\nx{i} = {i};\n```\n\n"))
+                .collect::<String>()
+        );
+        reset_block_key_allocations();
+        reset_block_render_count();
+        markdown.set_text(source.clone());
+        markdown.render(80);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            41,
+            "every code block highlighted once"
+        );
+        // 40 paragraphs + 41 code blocks own a key; the synthesized spaces
+        // share one constant key (every later space borrows it); each block
+        // is laid out once.
+        assert_eq!(block_key_allocations(), 40 + 41 + 1);
+        assert_eq!(
+            block_render_count(),
+            40 + 41 + 1,
+            "every distinct block; every later space reuses the first one's render"
+        );
+
+        // Append to the last block: one new key (the active block), every
+        // other key is carried over from the previous generation.
+        markdown.set_text(format!("{source};"));
+        reset_block_key_allocations();
+        reset_block_render_count();
+        markdown.render(80);
+        assert_eq!(
+            block_key_allocations(),
+            1,
+            "only the active block allocates a key"
+        );
+        assert_eq!(block_render_count(), 1);
+        // The active block has no streaming highlighter here, so it is
+        // re-highlighted as a whole; the stable blocks are not.
+        assert_eq!(calls.lock().unwrap().len(), 42);
+
+        // Same text, other width: every block is laid out again but no key
+        // is allocated.
+        reset_block_key_allocations();
+        markdown.render(60);
+        assert_eq!(block_key_allocations(), 0);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            42,
+            "a resize keeps every block's highlighted code"
+        );
+
+        // A duplicate raw in the same frame keeps the borrow (no extra key
+        // for the second occurrence) and the next frame still reuses both.
+        let duplicate = "```ts\nx\n```\n\ntext\n\n```ts\nx\n```";
+        let mut markdown = counting_markdown(Arc::new(std::sync::Mutex::new(Vec::new())));
+        reset_block_key_allocations();
+        markdown.set_text(duplicate);
+        markdown.render(60);
+        // The code block, the paragraph and the space own a key; the second
+        // space borrows the first one's; the second code block borrows the
+        // key for its lookup and, being laid out again for its different
+        // spacing, replaces the entry under a new key (last writer wins, as
+        // before).
+        assert_eq!(block_key_allocations(), 4);
+        reset_block_key_allocations();
+        markdown.render(60);
+        assert_eq!(
+            block_key_allocations(),
+            0,
+            "an unchanged frame allocates no key"
+        );
+    }
+
+    /// Assembling a frame copies no rendered line: the append frame of a
+    /// streaming document materializes zero bytes on the internal path
+    /// (stable blocks share their segment, the active block's new lines are
+    /// moved), and the padding lines are the only copies of a frame with
+    /// padding.
+    #[test]
+    fn frame_assembly_copies_no_rendered_line() {
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = ansi_streaming_markdown(&record, true);
+        markdown.set_text("intro paragraph\n\n```rust\nfn a() {}\nfn b() {}");
+        let _ = markdown.render(80);
+        reset_materialized_line_bytes();
+        markdown.set_text("intro paragraph\n\n```rust\nfn a() {}\nfn b() {}\nfn c");
+        let lines = markdown.render(80);
+        assert_eq!(materialized_line_bytes(), 0, "append frame");
+        assert!(lines.iter().any(|line| line.contains("fn c")));
+
+        // Vertical padding is the frame's own copy (one segment, shared
+        // between top and bottom).
+        let mut padded = ansi_streaming_markdown(&record, true);
+        padded.padding_y = 1;
+        padded.set_text("```rust\nfn a() {}");
+        let _ = padded.render(80);
+        reset_materialized_line_bytes();
+        padded.set_text("```rust\nfn a() {}\nfn b");
+        let _ = padded.render(80);
+        assert_eq!(
+            materialized_line_bytes(),
+            80,
+            "one padding line copied once"
+        );
     }
 }

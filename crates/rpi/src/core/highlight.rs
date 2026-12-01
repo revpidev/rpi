@@ -47,6 +47,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 use crate::core::themes::Theme;
+use rpi_tui::components::markdown::StreamingLines;
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -843,14 +844,29 @@ pub struct IncrementalHighlighter {
     state: Option<CommittedState>,
     /// Byte copy of the committed (`\n`-terminated) prefix.
     committed_code: String,
-    /// Styled complete lines of the committed prefix. Each call returns
-    /// them followed by the open line's rendering (or the trailing empty
-    /// element when the code ends with `\n`); only the appended lines are
-    /// ever parsed, the committed lines are copied into the shared result
-    /// (V110-06 owns the per-frame line-copy budget of the block render).
-    committed_lines: Vec<String>,
+    /// Styled complete lines of the committed prefix, shared with the
+    /// renderer between calls (V110-06 R3.3): `highlight_lines` hands out
+    /// the same `Arc` while the caller only appends, so the per-frame line
+    /// copies of the block render no longer grow with the block. Grown in
+    /// place through `Arc::make_mut` — a copy only while a previous result
+    /// is still held elsewhere (the renderer drops it within the frame).
+    committed_lines: Arc<Vec<String>>,
     fell_back: bool,
     last_parse_line_calls: u64,
+}
+
+/// The default split of whole-block `lines` (no shared state): the last
+/// element is the open line unless `code` ends with `\n`.
+fn plain_lines(code: &str, mut lines: Vec<String>) -> StreamingLines {
+    let open = if code.ends_with('\n') {
+        None
+    } else {
+        lines.pop()
+    };
+    StreamingLines {
+        committed: Arc::new(lines),
+        open,
+    }
 }
 
 /// A fresh streaming highlighter bound to `theme` (V110-05 `new_streaming_highlighter`).
@@ -861,20 +877,20 @@ pub fn new_streaming_highlighter(theme: Theme) -> IncrementalHighlighter {
         theme,
         state: None,
         committed_code: String::new(),
-        committed_lines: Vec::new(),
+        committed_lines: Arc::new(Vec::new()),
         fell_back: false,
         last_parse_line_calls: 0,
     }
 }
 
 impl IncrementalHighlighter {
-    /// The committed lines plus the open line's rendering, when the block
-    /// has one (`None` once the last line is complete).
-    fn assemble(&self, trailing: Option<String>) -> Arc<[String]> {
-        let mut lines = Vec::with_capacity(self.committed_lines.len() + 1);
-        lines.extend(self.committed_lines.iter().cloned());
-        lines.extend(trailing);
-        lines.into()
+    /// The committed lines (shared, V110-06) plus the open line's rendering,
+    /// when the block has one (`None` once the last line is complete).
+    fn assemble(&self, trailing: Option<String>) -> StreamingLines {
+        StreamingLines {
+            committed: Arc::clone(&self.committed_lines),
+            open: trailing,
+        }
     }
 }
 
@@ -901,7 +917,7 @@ impl IncrementalHighlighter {
     /// so a trailing newline commits the last line; the trailing empty
     /// element it then yields is dropped again (the renderer's `code_text`
     /// carries none).
-    fn rebuild(&mut self, code: &str, lang: Option<&str>) -> Arc<[String]> {
+    fn rebuild(&mut self, code: &str, lang: Option<&str>) -> StreamingLines {
         let highlighted = highlight_code_with_state(code, lang, &self.theme);
         self.last_parse_line_calls = highlighted.parse_line_calls;
         let Highlighted {
@@ -912,7 +928,7 @@ impl IncrementalHighlighter {
                 let committed = state.committed_lines;
                 self.committed_code.clear();
                 self.committed_code.push_str(&code[..state.committed_bytes]);
-                self.committed_lines = lines[..committed].to_vec();
+                self.committed_lines = Arc::new(lines[..committed].to_vec());
                 self.state = Some(state);
                 // A trailing newline means the last line is complete: the
                 // result is the committed lines alone.
@@ -928,7 +944,18 @@ impl IncrementalHighlighter {
                 if code.ends_with('\n') && lines.len() > 1 {
                     lines.truncate(lines.len() - 1);
                 }
-                lines.into()
+                // No grammar state (unsupported syntax): every line is a
+                // plain line; the last one stays open unless the code ends
+                // with `\n`, like the default split of `highlight_lines`.
+                let open = if code.ends_with('\n') {
+                    None
+                } else {
+                    lines.pop()
+                };
+                StreamingLines {
+                    committed: Arc::new(lines),
+                    open,
+                }
             }
         }
     }
@@ -936,14 +963,14 @@ impl IncrementalHighlighter {
     fn reset(&mut self) {
         self.state = None;
         self.committed_code.clear();
-        self.committed_lines = Vec::new();
+        self.committed_lines = Arc::new(Vec::new());
     }
 
     /// Append path: parse the newly completed lines with the committed
     /// state, then the open line on a clone. Any syntect error or panic
     /// falls back to the whole-block output (plain lines) exactly like
     /// `highlight_code` does for the same input.
-    fn append(&mut self, code: &str, lang: Option<&str>) -> Arc<[String]> {
+    fn append(&mut self, code: &str, lang: Option<&str>) -> StreamingLines {
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.append_inner(code)));
         match outcome {
@@ -951,12 +978,14 @@ impl IncrementalHighlighter {
             Ok(Err(())) | Err(_) => {
                 self.reset();
                 self.last_parse_line_calls = 0;
-                highlight_code(code.strip_suffix('\n').unwrap_or(code), lang, &self.theme).into()
+                let lines =
+                    highlight_code(code.strip_suffix('\n').unwrap_or(code), lang, &self.theme);
+                plain_lines(code, lines)
             }
         }
     }
 
-    fn append_inner(&mut self, code: &str) -> Result<Arc<[String]>, ()> {
+    fn append_inner(&mut self, code: &str) -> Result<StreamingLines, ()> {
         let Some(set) = syntax_set() else {
             return Err(());
         };
@@ -979,7 +1008,7 @@ impl IncrementalHighlighter {
             let ops = parse_state.parse_line(chunk, set).map_err(|_| ())?;
             parse_line_calls += 1;
             let rendered = render_line(chunk, ops, stack, &self.theme).map_err(|_| ())?;
-            self.committed_lines.push(rendered);
+            Arc::make_mut(&mut self.committed_lines).push(rendered);
             self.committed_code.push_str(chunk);
         }
         // A failure while parsing the open line must not leave committed
@@ -1016,6 +1045,16 @@ impl rpi_tui::components::markdown::StreamingCodeHighlighter for IncrementalHigh
     /// Highlight `code` in `lang`, byte-identical to
     /// `highlight_code(code, lang, &theme)` of the bound theme.
     fn highlight(&mut self, code: &str, lang: Option<&str>) -> Arc<[String]> {
+        self.highlight_lines(code, lang).to_vec().into()
+    }
+
+    /// V110-06: the committed lines as the shared vector they already live
+    /// in (no per-frame copy while the caller appends), plus the open line.
+    fn highlight_lines(
+        &mut self,
+        code: &str,
+        lang: Option<&str>,
+    ) -> rpi_tui::components::markdown::StreamingLines {
         self.fell_back = false;
         self.last_parse_line_calls = 0;
         let syntax = lang.and_then(find_syntax);
@@ -1023,8 +1062,8 @@ impl rpi_tui::components::markdown::StreamingCodeHighlighter for IncrementalHigh
             // No grammar: the `mdCodeBlock` fast path (theme.ts:1161-1168)
             // colors `split('\n')` directly; no state is built or kept.
             self.reset();
-            return highlight_code(code.strip_suffix('\n').unwrap_or(code), lang, &self.theme)
-                .into();
+            let lines = highlight_code(code.strip_suffix('\n').unwrap_or(code), lang, &self.theme);
+            return plain_lines(code, lines);
         }
         if !self.appendable(code, syntax) {
             self.fell_back = self.state.is_some();

@@ -10,8 +10,9 @@
 //! measured zero. V110-05 reports `active_block_lines`, `parse_line_calls`
 //! and `highlight_fallbacks` through the accumulating [`note_parse_lines`] /
 //! [`note_highlight_fallback`] / [`note_active_block_lines`] (a frame writes
-//! all three once any of them fired); `rewrapped_lines` and
-//! `materialized_line_bytes` belong to V110-06 ([`note_counts`]).
+//! all three once any of them fired); V110-06 reports `rewrapped_lines` and
+//! `materialized_line_bytes` through [`note_rewrapped_lines`] /
+//! [`note_materialized_line_bytes`] (a frame writes both once either fired).
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -107,9 +108,14 @@ pub struct FrameCounts {
     pub parse_line_calls: Option<u64>,
     /// Whole-block highlight fallbacks taken by this frame.
     pub highlight_fallbacks: Option<u64>,
-    /// Already-complete lines this frame wrapped or padded again.
+    /// Complete lines of the active code block this frame wrapped or padded
+    /// again although their width/style generation was unchanged (a width or
+    /// style change lays every line out again and is not counted).
     pub rewrapped_lines: Option<u64>,
-    /// Bytes of rendered lines deep-copied by this frame.
+    /// Bytes of rendered lines deep-copied on the internal layout path to
+    /// assemble frame and block line sets. The one owning copy of the
+    /// frozen `Component::render` boundary (`Markdown::render` →
+    /// `Vec<String>`) is the R1.2 exception and is not part of this field.
     pub materialized_line_bytes: Option<u64>,
 }
 
@@ -159,6 +165,38 @@ pub fn note_active_block_lines(lines: u64) {
     });
 }
 
+/// V110-06 line activity accumulated over one frame by
+/// [`note_rewrapped_lines`] and [`note_materialized_line_bytes`]. Several
+/// Markdown components may render in one frame, so the counters add up; the
+/// two fields are written as measured values only when at least one note
+/// happened (a frame with a line cache writes 0, never `null`).
+#[derive(Debug, Default, Clone, Copy)]
+struct LineActivity {
+    rewrapped_lines: u64,
+    materialized_line_bytes: u64,
+    touched: bool,
+}
+
+/// Report complete lines of the active code block that the frame being
+/// rendered wrapped or padded again with an unchanged width/style
+/// generation (V110-06 R1.2 / R3.2: zero on append frames).
+pub fn note_rewrapped_lines(count: u64) {
+    with_frame(|frame, _| {
+        frame.lines.rewrapped_lines += count;
+        frame.lines.touched = true;
+    });
+}
+
+/// Report bytes of rendered lines the frame being rendered deep-copied on
+/// the internal layout path (V110-06 R1.2 / R3.3: the internal path copies
+/// none on an append frame).
+pub fn note_materialized_line_bytes(bytes: u64) {
+    with_frame(|frame, _| {
+        frame.lines.materialized_line_bytes += bytes;
+        frame.lines.touched = true;
+    });
+}
+
 fn count_fields(counts: &FrameCounts) -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::from_iter([
         (
@@ -197,11 +235,13 @@ struct FrameTiming {
     /// Render schedule state when the frame started (V19-06 backpressure
     /// report): tier and latest-wins counters.
     backpressure: Option<RenderScheduleStats>,
-    /// R1.2 counters of the frame (V110-00 schema; the replace API is
-    /// reserved for V110-06's `rewrapped_lines`/`materialized_line_bytes`).
+    /// R1.2 counters of the frame (V110-00 schema; the replace API
+    /// [`note_counts`] is kept for callers that set whole fields).
     counts: FrameCounts,
     /// V110-05 highlighter activity (see [`HighlightActivity`]).
     highlight: HighlightActivity,
+    /// V110-06 line-cache and assembly activity (see [`LineActivity`]).
+    lines: LineActivity,
 }
 
 impl FrameTiming {
@@ -218,6 +258,7 @@ impl FrameTiming {
             backpressure: None,
             counts: FrameCounts::default(),
             highlight: HighlightActivity::default(),
+            lines: LineActivity::default(),
         }
     }
 }
@@ -393,6 +434,17 @@ fn record(frame: FrameTiming) {
                 serde_json::json!(frame.highlight.highlight_fallbacks),
             );
         }
+        if frame.lines.touched {
+            // V110-06 fields, likewise.
+            object.insert(
+                "rewrapped_lines".to_owned(),
+                serde_json::json!(frame.lines.rewrapped_lines),
+            );
+            object.insert(
+                "materialized_line_bytes".to_owned(),
+                serde_json::json!(frame.lines.materialized_line_bytes),
+            );
+        }
     }
     #[cfg(test)]
     LAST_FRAME_EVENT.with(|slot| *slot.borrow_mut() = Some(event.to_string()));
@@ -483,6 +535,40 @@ mod tests {
             "a measured frame writes 0, not null"
         );
         assert_eq!(value["active_block_lines"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn line_activity_accumulates_across_renderers_of_one_frame() {
+        // V110-06: rewrapped lines and materialized bytes add up over every
+        // Markdown of the frame, a frame with no note leaves both `null`,
+        // and a frame with a note writes both (0 included) — never a
+        // coerced zero for an unmeasured frame.
+        enable_probe_for_test();
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let none: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(none["rewrapped_lines"], serde_json::Value::Null);
+        assert_eq!(none["materialized_line_bytes"], serde_json::Value::Null);
+        let probe = FrameProbe::new("regular");
+        note_rewrapped_lines(0);
+        drop(probe);
+        let value =
+            serde_json::from_str::<serde_json::Value>(&last_frame_event().expect("frame event"))
+                .unwrap();
+        assert_eq!(value["rewrapped_lines"], serde_json::json!(0));
+        assert_eq!(value["materialized_line_bytes"], serde_json::json!(0));
+        let probe = FrameProbe::new("regular");
+        note_materialized_line_bytes(1200);
+        note_rewrapped_lines(3);
+        note_materialized_line_bytes(64);
+        note_rewrapped_lines(1);
+        drop(probe);
+        let value =
+            serde_json::from_str::<serde_json::Value>(&last_frame_event().expect("frame event"))
+                .unwrap();
+        assert_eq!(value["rewrapped_lines"], serde_json::json!(4));
+        assert_eq!(value["materialized_line_bytes"], serde_json::json!(1264));
     }
 
     /// Last recorded frame event (test-only capture hook of `record`).
