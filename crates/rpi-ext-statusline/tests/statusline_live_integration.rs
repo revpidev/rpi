@@ -165,13 +165,18 @@ fn live_tokens_lifecycle_over_the_carrier_seam() {
     // dynamic enable/disable through the poll-time reconciliation).
     let stdin_log = agent.join("stdin.log");
     let runs_log = agent.join("runs.log");
+    let lock = agent.join("capture.lock");
     write_settings(json!({"statusLine": {
         "type": "command",
         // Each run appends its stdin JSON (newline-terminated) + a
-        // monotonic timestamp.
+        // monotonic timestamp. The three appends run under an exclusive
+        // lock: live refreshes can overlap under load, and two `cat`
+        // processes writing the same log in pipe-sized chunks interleaved
+        // their JSON on one line (KI-07). `flock` ships with util-linux
+        // like the GNU `date` this fixture already relies on.
         "command": format!(
-            "cat >> {}; echo >> {}; date +%s%N >> {}; echo live-ok",
-            stdin_log.display(), stdin_log.display(), runs_log.display(),
+            "flock -w 10 {} sh -c 'cat >> {}; echo >> {}; date +%s%N >> {}'; echo live-ok",
+            lock.display(), stdin_log.display(), stdin_log.display(), runs_log.display(),
         ),
         "liveTokens": {"refreshMs": 300},
     }}));
