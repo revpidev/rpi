@@ -358,6 +358,17 @@ mod tests {
                 frames.push(accumulated.clone());
             }
         }
+        // A frame that ends exactly on the closing fence: the block is the
+        // last top-level block and already closed.
+        let closing_fence = document
+            .find("```\n\nOutro")
+            .map(|index| document[..index + 3].to_string())
+            .expect("the closing fence is in the document");
+        let at = frames
+            .iter()
+            .position(|frame| frame.len() > closing_fence.len())
+            .unwrap_or(frames.len());
+        frames.insert(at, closing_fence);
         assert_eq!(frames.last().map(String::as_str), Some(document.as_str()));
 
         let mut cached_frames = 0usize;
@@ -412,11 +423,12 @@ mod tests {
                     );
                     cached_frames += 1;
                 } else {
-                    // Every block is a whole layout again: one segment per
-                    // block, like the variant without the cache.
-                    assert_eq!(
-                        cached_lines.segments().len(),
-                        whole_lines.segments().len(),
+                    // No per-line segments are added once the block is
+                    // closed; the frame that ends on the closing fence still
+                    // reuses the block's shared segments, later frames lay
+                    // the finished block out whole (one segment per block).
+                    assert!(
+                        cached_lines.segments().len() >= whole_lines.segments().len(),
                         "frame {index} at {width}"
                     );
                 }

@@ -762,6 +762,11 @@ pub struct Markdown {
     /// of a code block); `None` for other block kinds and when no code block
     /// was rendered. Written by `render_token`, read by `render_block`.
     block_final_token_lines: Cell<Option<usize>>,
+    /// V110-06: set by `highlight_streaming` when the owner's trimmed
+    /// trailing newline completes the active block's last line in the
+    /// message (`set_source_trailing_newline_trimmed`); `code_block_lines`
+    /// then counts that line as final on every highlight path.
+    block_code_trimmed_newline: Cell<bool>,
     /// V110-05: whether the owner streams this component's text and wants
     /// the active code block highlighted incrementally
     /// ([`Markdown::set_streaming_highlight_enabled`]). Off by default: a
@@ -2097,6 +2102,7 @@ impl Markdown {
             block_highlight_state: RefCell::new(None),
             wrapped_prefix: RefCell::new(None),
             block_final_token_lines: Cell::new(None),
+            block_code_trimmed_newline: Cell::new(false),
             streaming_highlight_enabled: Cell::new(false),
             source_trailing_newline_trimmed: Cell::new(false),
             revision: Cell::new(0),
@@ -2428,10 +2434,22 @@ impl Markdown {
             streaming = None;
         }
         *self.streaming_highlight.borrow_mut() = streaming;
-        // The cache belongs to the active block: a last block that is not a
-        // code block (or a reused one whose cache was released with the
-        // stream) leaves nothing to offer next time.
-        *self.wrapped_prefix.borrow_mut() = wrapped_prefix;
+        // The cache belongs to the active block: a last block that is not an
+        // open code block (or a finished stream) leaves nothing to offer
+        // next time, whatever an earlier block handed back.
+        let last_is_open_code_block =
+            last_position.is_some_and(|position| match &top_blocks[position] {
+                Block::Node(node) => match &node.data.borrow().value {
+                    NodeValue::CodeBlock(code_block) => !code_block.closed,
+                    _ => false,
+                },
+                Block::Space => false,
+            }) && self.streaming_highlight_enabled.get();
+        *self.wrapped_prefix.borrow_mut() = if last_is_open_code_block {
+            wrapped_prefix
+        } else {
+            None
+        };
 
         // Top/bottom padding (empty lines).
         let bg_fn = self
@@ -2562,6 +2580,7 @@ impl Markdown {
         let highlighted = std::mem::take(&mut rendered.highlighted_code);
         *self.block_highlighted_code.borrow_mut() = Some(highlighted);
         self.block_final_token_lines.set(None);
+        self.block_code_trimmed_newline.set(false);
 
         // V110-06: a top-level code block of a streaming component keeps its
         // lines structured for the line cache (the complete highlighted
@@ -2658,7 +2677,10 @@ impl Markdown {
                     prefix.style_key = style_key;
                     prefix.final_lines = final_lines.unwrap_or(0);
                     let segments = prefix.lines.clone();
-                    state.wrapped_prefix = Some(prefix);
+                    // The closing frame still consumes the prefix (only the
+                    // lines that changed are laid out), but a closed block
+                    // cannot grow: nothing is kept for the next frame.
+                    state.wrapped_prefix = final_lines.is_some().then_some(prefix);
                     Some((segments, rewrapped))
                 }
                 _ => None,
@@ -2757,6 +2779,7 @@ impl Markdown {
             && self.source_trailing_newline_trimmed.get()
             && !code.is_empty()
             && !code.ends_with('\n');
+        self.block_code_trimmed_newline.set(trimmed_newline);
         let code_with_newline;
         let code = if trimmed_newline {
             code_with_newline = format!("{code}\n");
@@ -3487,8 +3510,15 @@ impl Markdown {
         let closed = code_block.closed;
         // The highlighter returns the open line as its last element unless
         // the literal ends with `\n` (then every line is complete); the
-        // empty literal keeps its one empty line.
-        let open_line = usize::from(!code_block.literal.ends_with('\n'));
+        // empty literal keeps its one empty line. A trailing newline the
+        // owner trimmed off (`text.trim()`, reported through
+        // `set_source_trailing_newline_trimmed`) completes the last line in
+        // the message, so it is final on the whole-block paths too. A closed
+        // block reports no final lines: like the streaming highlighter
+        // (V110-05), the line cache only lives while the block can grow.
+        let open_line = usize::from(
+            !code_block.literal.ends_with('\n') && !self.block_code_trimmed_newline.get(),
+        );
         let final_lines = |line_count: usize| line_count.saturating_sub(open_line);
         let bottom = (self.theme.code_block_border)("```");
         if let Some(highlight_code) = &self.theme.highlight_code {
@@ -3512,7 +3542,7 @@ impl Markdown {
             if let Some(streaming) =
                 self.highlight_streaming(token, source, index, streaming_code, lang_opt)
             {
-                let line_count = 1 + streaming.committed.len() + streaming.open.is_some() as usize;
+                let committed_len = streaming.committed.len();
                 return CodeBlockLines::Shared(CodeBlockShared {
                     top,
                     indent,
@@ -3520,7 +3550,7 @@ impl Markdown {
                     open: streaming.open,
                     bottom,
                     spacing,
-                    final_lines: 1 + final_lines(line_count - 1),
+                    final_lines: 1 + committed_len,
                 });
             }
             // Reuse the block's highlighted code across resizes and spacing
@@ -3552,7 +3582,10 @@ impl Markdown {
             if spacing {
                 lines.push(String::new());
             }
-            let final_count = (!closed).then(|| final_lines(lines.len()));
+            // Final lines: the fence and the complete highlighted lines —
+            // not the open line, the closing fence or the spacing line.
+            let final_count =
+                (!closed).then(|| final_lines(lines.len().saturating_sub(1 + spacing as usize)));
             return CodeBlockLines::Owned(lines, final_count);
         }
         let mut lines = Vec::new();
@@ -3564,7 +3597,8 @@ impl Markdown {
         if spacing {
             lines.push(String::new());
         }
-        let final_count = (!closed).then(|| final_lines(lines.len()));
+        let final_count =
+            (!closed).then(|| final_lines(lines.len().saturating_sub(1 + spacing as usize)));
         CodeBlockLines::Owned(lines, final_count)
     }
 
@@ -7586,6 +7620,71 @@ $$");
         assert!(!markdown.has_wrapped_prefix());
         let _ = streaming;
         let _ = after;
+    }
+
+    /// The closing frame of the active code block still reuses the prefix
+    /// (nothing complete is laid out again and `rewrapped_lines` reports 0)
+    /// but keeps no cache afterwards: a closed block cannot grow, and from
+    /// then on it is laid out whole as one segment while the output matches
+    /// the cache-less variant (R1.5.4).
+    #[test]
+    fn closing_frame_reuses_the_prefix_but_a_closed_block_keeps_no_cache() {
+        let record = Arc::new(StreamingRecord::default());
+        let mut markdown = ansi_streaming_markdown(&record, true);
+        let mut whole = ansi_streaming_markdown(&Arc::new(StreamingRecord::default()), false);
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}");
+        let _ = markdown.render(80);
+        let _ = whole.render(80);
+        assert!(markdown.has_wrapped_prefix());
+        let chunked = markdown.render_shared(80).segments().len();
+        assert_eq!(
+            chunked, 4,
+            "fence, two lines, closing fence: one segment each"
+        );
+
+        // Closing fence arrives (the assistant component's trimmed shape:
+        // the text ends on the fence): only the lines that changed are
+        // laid out — none of the complete ones — so the block keeps its
+        // shared segments for this frame, but no cache afterwards.
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\n```");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}\n```");
+        let expected = whole.render(80);
+        reset_wrapped_token_lines();
+        reset_rewrapped_complete_lines();
+        let closed = markdown.render(80);
+        assert_eq!(closed, expected);
+        assert_eq!(
+            wrapped_token_lines(),
+            0,
+            "the closing fence line is reused too"
+        );
+        assert_eq!(rewrapped_complete_lines(), 0);
+        assert!(
+            !markdown.has_wrapped_prefix(),
+            "a closed block keeps no cache"
+        );
+        assert_eq!(markdown.render_shared(80).segments().len(), chunked);
+
+        // The line terminator after the fence changes nothing (the block
+        // stays the reused last block): same bytes, still no cache.
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\n```\n");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}\n```\n");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert!(!markdown.has_wrapped_prefix());
+
+        // A new open block after a blank line: the closed block is laid out
+        // whole (one segment: it is no longer the last block), the new
+        // block cold-starts a cache again.
+        markdown.set_text("```rust\nfn a() {}\nfn b() {}\n```\n\n```rust\nfn c");
+        whole.set_text("```rust\nfn a() {}\nfn b() {}\n```\n\n```rust\nfn c");
+        assert_eq!(markdown.render(80), whole.render(80));
+        assert!(markdown.has_wrapped_prefix());
+        let segments = markdown.render_shared(80).segments().len();
+        assert_eq!(
+            segments, 5,
+            "closed block (one segment), space, and the new block's fence, open line and closing fence"
+        );
     }
 
     /// A code block nested in a list is not the line-cache path (it renders
