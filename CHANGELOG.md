@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### v0.1.10 draft — V110-01, V110-02, V110-03 and V110-04
+### v0.1.10 draft — V110-01, V110-02, V110-03, V110-04 and V110-05
 
-These sections cover the V110-01 (providers, catalog, images, MCP), V110-02 (coding agent, sessions, TUI/platform, durable), V110-03 (subagent stop and interrupt) and V110-04 (plugin rebase) implementation work. V110-05–V110-10 are still pending; the V110-09 release gate owns the final synchronization.
+These sections cover the V110-01 (providers, catalog, images, MCP), V110-02 (coding agent, sessions, TUI/platform, durable), V110-03 (subagent stop and interrupt), V110-04 (plugin rebase) and V110-05 (incremental highlighting of the streaming code block) implementation work. V110-06–V110-10 are still pending; the V110-09 release gate owns the final synchronization.
 
 ### V110-01 — Pi v1.7.0 providers, catalog, images and MCP
 
@@ -122,6 +122,20 @@ Partial output before timeout: …`, where the summary lists the termination, th
 - The parity harness rotates to pi-subagents v0.90.0 (target) / v0.88.1 (regression) and rpiv-mono v2.16.0 (target) / v2.15.0 (regression); the kept-branch notice face is driven on both subagents tracks, and the smart-fetch target fixtures regenerate byte-identically. The nine ask-user-question locale tables are re-vendored from v2.16.0 (`status.blocked`).
 - No packaging, registry, endpoint, tag, release or issue-closing action is implied by this file (ADR-0042).
 
+### V110-05 — P0: incremental highlighting of the streaming code block (ADR-0052)
+
+While a fenced code block is still streaming, every frame re-ran syntect on the whole block (about 70 µs per Rust line and 320 µs per TypeScript line, so a 240-line block cost 17–80 ms per frame). The active block now keeps a resumable syntect state after its last complete line and each frame parses only the lines that completed plus the open line; the block's rendering is byte-identical to the whole-block path, which stays the oracle in the tests and the fallback for every key or prefix change (language tag, theme or grammar generation, Mermaid/transform rewrite, `trim_partial_closing_fences`), counted as `highlight_fallbacks`.
+
+#### Changed
+
+- **Streaming CPU of code blocks**: the per-frame cost of the active code block no longer grows with its length — `code-fullscreen-new-100tps` regresses at under 2 µs per active-block line (v0.1.9: about 42–70 µs) and the whole-block re-highlight count on append frames is 0 across the replay scenarios; the final screen, terminal bytes and frame sequences of all 26 replay scenarios are identical to the pre-V110-05 build.
+- **Theme surface (additive)**: `MarkdownTheme` gains `streaming_highlighter: Option<StreamingHighlighterFactory>`; `MarkdownTheme::identity()`, the snapshot themes and third-party themes that leave it `None` keep the whole-block `highlight_code` path unchanged. `MarkdownTheme::highlight_code` keeps its contract; the built-in interactive theme injects `core::highlight::new_streaming_highlighter` bound to the same `Theme`.
+
+#### Internal
+
+- `core/highlight.rs`: `highlight_code_with_state` returns the syntect `ParseState`/`ScopeStack` after the last complete line; `IncrementalHighlighter` implements the rpi-tui `StreamingCodeHighlighter` trait (append path, cold start, counted fallback; unsupported languages keep the `mdCodeBlock` fast path and no state). The state lives with the active block only: it is released when the block's closing fence arrives, when a non-prefix `set_text` replaces the text, on `invalidate()` and with the component; closed blocks keep their final lines in the V19-04 `highlighted_code` cache and no parser state.
+- The `RPI_V19_BENCHMARK_LOG` frame record now reports `active_block_lines`, `parse_line_calls` and `highlight_fallbacks` (V110-05; `rewrapped_lines`/`materialized_line_bytes` stay `null` until V110-06); `run_suite.py --count-invariants` judges them against the bundle-side derivation.
+- No packaging, registry, endpoint, tag, release or issue-closing action is implied by this section (ADR-0042).
 
 ## [0.1.9] - 2026-11-28
 
