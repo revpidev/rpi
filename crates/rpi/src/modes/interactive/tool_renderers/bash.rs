@@ -978,6 +978,7 @@ mod tests {
         let mut ctx = context(&state);
         ctx.args_complete = false;
         let mut command = String::new();
+        let mut total_rewrapped = 0u64;
         rpi_tui::benchmark::take_preview_rewrapped_lines();
         for step in 0..80 {
             command.push_str(&format!("echo{step} "));
@@ -997,6 +998,7 @@ mod tests {
                 .render(80);
             assert_eq!(incremental, whole, "step {step}");
             let rewrapped = rpi_tui::benchmark::take_preview_rewrapped_lines();
+            total_rewrapped += rewrapped;
             if step > 0 {
                 // 106 appended bytes complete at most two 80-column lines,
                 // plus the open line.
@@ -1006,5 +1008,11 @@ mod tests {
                 );
             }
         }
+        // Every appended frame reported at least its open line (the
+        // whole-text wrap wired through `Text::new` reports nothing).
+        assert!(
+            total_rewrapped >= 79,
+            "resumed frames must report: {total_rewrapped}"
+        );
     }
 }

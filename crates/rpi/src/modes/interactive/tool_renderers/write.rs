@@ -1339,6 +1339,7 @@ mod tests {
         ctx.args_complete = false;
         let mut content = String::new();
         let mut resumed_frames = 0usize;
+        let mut total_rewrapped = 0u64;
         rpi_tui::benchmark::take_preview_rewrapped_lines();
         for step in 0..160 {
             content.push_str(&"x".repeat(257));
@@ -1358,6 +1359,7 @@ mod tests {
                 .render(80);
             assert_eq!(incremental, whole, "step {step}");
             let rewrapped = rpi_tui::benchmark::take_preview_rewrapped_lines();
+            total_rewrapped += rewrapped;
             if step == 0 {
                 assert_eq!(rewrapped, 0, "the first frame is a full wrap");
             } else {
@@ -1371,6 +1373,13 @@ mod tests {
             }
         }
         assert_eq!(resumed_frames, 159);
+        // Every appended frame reported at least its open line: a renderer
+        // wired to the whole-text wrap (`Text::new`) never reports, so this
+        // is the assertion that turns red when the wiring is reverted.
+        assert!(
+            total_rewrapped >= 159,
+            "resumed frames must report their re-wrapped lines: {total_rewrapped}"
+        );
         // The completed call (argsComplete) and the expanded view keep the
         // whole-text bytes.
         ctx.args_complete = true;
