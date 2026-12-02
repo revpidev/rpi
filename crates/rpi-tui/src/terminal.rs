@@ -1961,6 +1961,52 @@ mod tests {
         }
     }
 
+    /// KI-01 (v0.1.10 R7.1 evaluation): the terminal-level shape of the
+    /// leak. A report split `ESC[<` + `4;38;16M` with the second part more
+    /// than the sequence timeout later reaches the input handler as the
+    /// timed-out prefix followed by the tail's characters; the prefix is
+    /// not a key (the editor drops it) and the tail is inserted as text.
+    /// Upstream v1.7.0 behaves the same (`stdin-buffer.ts` 50 ms sequence
+    /// timeout; `terminal.ts` only buffers `ESC[`/`ESC[?` negotiation
+    /// prefixes for 150 ms). Pins the current behavior for the ADR-gated
+    /// candidate fixes.
+    #[test]
+    fn ki01_timed_out_mouse_report_prefix_and_tail_reach_the_input_handler_split() {
+        let writer = SharedWriter::default();
+        let mut terminal = ProcessTerminal::with_writer(writer.clone());
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&inputs);
+        terminal.input_handler = Some(Box::new(move |data: &str| {
+            sink.lock().unwrap().push(data.to_string());
+        }));
+        terminal.query_and_enable_kitty_protocol();
+        terminal.handle_stdin_data("\x1b[<");
+        assert!(inputs.lock().unwrap().is_empty(), "the prefix is buffered");
+        let flushed = terminal
+            .stdin_buffer
+            .as_mut()
+            .expect("stdin buffer")
+            .flush_expired(Instant::now() + Duration::from_millis(500));
+        assert_eq!(flushed, ["\x1b[<"]);
+        for sequence in flushed {
+            terminal.route_data_sequence(&sequence);
+        }
+        terminal.handle_stdin_data("4;38;16M");
+        let forwarded = inputs.lock().unwrap().clone();
+        assert_eq!(forwarded[0], "\x1b[<", "the timed-out prefix is forwarded");
+        assert_eq!(
+            forwarded[1..],
+            ["4", ";", "3", "8", ";", "1", "6", "M"].map(String::from),
+            "the tail leaks as text characters"
+        );
+        // A report that arrives whole is one forwarded sequence.
+        inputs.lock().unwrap().clear();
+        terminal.handle_stdin_data("\x1b[<4;38;16M");
+        assert_eq!(*inputs.lock().unwrap(), ["\x1b[<4;38;16M"]);
+        terminal.stop();
+        set_kitty_protocol_active(false);
+    }
+
     #[test]
     fn queries_kitty_mode_before_enabling_modify_other_keys_fallback() {
         let harness = setup_negotiation();

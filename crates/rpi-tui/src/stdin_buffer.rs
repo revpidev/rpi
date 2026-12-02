@@ -42,6 +42,54 @@ const ESC: &str = "\x1b";
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by the bracketed paste end-marker search on this thread
+    /// since the last [`take_paste_search_bytes`] (V110-08 R2-C02 count
+    /// invariant; test support, inert otherwise).
+    static PASTE_SEARCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes examined by the paste end-marker search since the last call
+/// (test support for the R2-C02 linearity invariant; inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_paste_search_bytes() -> u64 {
+    PASTE_SEARCH_BYTES.with(std::cell::Cell::take)
+}
+
+/// Searches `haystack` for the paste end marker, counting the bytes examined.
+fn find_paste_end(haystack: &str) -> Option<usize> {
+    note_searched(haystack.len());
+    haystack.find(BRACKETED_PASTE_END)
+}
+
+#[cfg(test)]
+fn note_searched(bytes: usize) {
+    PASTE_SEARCH_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_searched(_bytes: usize) {}
+
+/// Appends the pending input to the paste and looks for the end marker only
+/// in the new text plus the last `BRACKETED_PASTE_END.len() - 1` bytes of the
+/// paste so far (the marker may be split across chunks), so a large paste
+/// arriving in many chunks is not rescanned per chunk (#12224, upstream
+/// `pasteTail`). The tail start is moved down to a char boundary: the marker
+/// begins with ESC, which always follows a complete character, so a marker
+/// that starts inside the tail is still found.
+fn push_paste_chunk(paste_buffer: &mut String, buffer: &mut String) -> Option<usize> {
+    let mut tail_start = paste_buffer
+        .len()
+        .saturating_sub(BRACKETED_PASTE_END.len() - 1);
+    while !paste_buffer.is_char_boundary(tail_start) {
+        tail_start -= 1;
+    }
+    paste_buffer.push_str(buffer);
+    buffer.clear();
+    find_paste_end(&paste_buffer[tail_start..]).map(|index| tail_start + index)
+}
+
 /// `isControlString` (stdin-buffer.ts:30-32): OSC, DCS and APC replies.
 fn is_control_string(data: &str) -> bool {
     data.starts_with("\x1b]") || data.starts_with("\x1bP") || data.starts_with("\x1b_")
@@ -518,10 +566,7 @@ impl StdinBuffer {
         let mut events = Vec::new();
 
         if self.paste_mode {
-            self.paste_buffer.push_str(&self.buffer);
-            self.buffer.clear();
-
-            if let Some(end_index) = self.paste_buffer.find(BRACKETED_PASTE_END) {
+            if let Some(end_index) = push_paste_chunk(&mut self.paste_buffer, &mut self.buffer) {
                 let pasted_content = self.paste_buffer[..end_index].to_string();
                 let remaining =
                     self.paste_buffer[end_index + BRACKETED_PASTE_END.len()..].to_string();
@@ -557,7 +602,7 @@ impl StdinBuffer {
             self.paste_mode = true;
             self.paste_buffer = std::mem::take(&mut self.buffer);
 
-            if let Some(end_index) = self.paste_buffer.find(BRACKETED_PASTE_END) {
+            if let Some(end_index) = find_paste_end(&self.paste_buffer) {
                 let pasted_content = self.paste_buffer[..end_index].to_string();
                 let remaining =
                     self.paste_buffer[end_index + BRACKETED_PASTE_END.len()..].to_string();
@@ -1299,6 +1344,59 @@ mod tests {
         assert!(data_events(&events).is_empty());
     }
 
+    /// `packages/tui/test/stdin-buffer.test.ts` "should find an end marker
+    /// split across chunks at any position" @ fb0fe823 (#12451, closes
+    /// #12224).
+    #[test]
+    fn finds_an_end_marker_split_across_chunks_at_any_position() {
+        let input = "\x1b[200~ab\x1b[201~c";
+        for chunk_size in 1..=input.len() {
+            let mut buffer = StdinBuffer::new(StdinBufferOptions {
+                timeout: Duration::from_millis(10),
+                ..StdinBufferOptions::default()
+            });
+            let mut pastes = Vec::new();
+            let mut sequences = Vec::new();
+            for chunk in input.as_bytes().chunks(chunk_size) {
+                for event in buffer.process(std::str::from_utf8(chunk).expect("input is ASCII")) {
+                    match event {
+                        StdinBufferEvent::Paste(paste) => pastes.push(paste),
+                        StdinBufferEvent::Data(sequence) => sequences.push(sequence),
+                    }
+                }
+            }
+            assert_eq!(pastes, ["ab"], "chunk size {chunk_size}");
+            assert_eq!(sequences, ["c"], "chunk size {chunk_size}");
+        }
+    }
+
+    /// R2-C02 count invariant: a large paste arriving in many chunks searches
+    /// only the new text plus the marker-length tail — the bytes examined
+    /// stay within twice the pasted bytes, never the paste times the chunks.
+    #[test]
+    fn large_paste_in_chunks_searches_only_the_new_text() {
+        const CHUNK: usize = 4096;
+        let payload = "x".repeat(1024 * 1024);
+        let _ = take_paste_search_bytes();
+        let mut buffer = new_buffer();
+        let mut events = Vec::new();
+        for chunk in "\x1b[200~".as_bytes().chunks(CHUNK) {
+            events.extend(buffer.process(std::str::from_utf8(chunk).expect("ascii")));
+        }
+        for chunk in payload.as_bytes().chunks(CHUNK) {
+            events.extend(buffer.process(std::str::from_utf8(chunk).expect("ascii")));
+        }
+        assert!(paste_events(&events).is_empty());
+        events.extend(buffer.process("\x1b[201~"));
+        assert_eq!(paste_events(&events), [payload.as_str()]);
+        let searched = take_paste_search_bytes();
+        let pasted = payload.len() as u64;
+        assert!(
+            searched <= 2 * pasted,
+            "searched {searched} bytes for a {pasted}-byte paste"
+        );
+    }
+
     #[test]
     fn handle_paste_with_input_before_and_after() {
         let mut buffer = new_buffer();
@@ -1322,6 +1420,34 @@ mod tests {
         let events = buffer.process("\x1b[200~Hello 世界 🎉\x1b[201~");
         assert_eq!(paste_events(&events), ["Hello 世界 🎉"]);
         assert!(data_events(&events).is_empty());
+    }
+
+    /// KI-01 (v0.1.9 known-issues, carried into v0.1.10 R7.1): an SGR mouse
+    /// report whose prefix `ESC[<` is flushed by the sequence timeout and
+    /// whose tail arrives later leaks the tail as text. This pins the
+    /// current behavior (upstream v1.7.0 `stdin-buffer.ts` is identical):
+    /// the timed-out prefix is one `data` event, the tail is split into
+    /// single characters, and nothing reassembles them. The candidate fixes
+    /// (R7.1: SSH sequence-timeout relaxation, timed-out fragment staging)
+    /// both deviate from upstream and need an ADR; whichever lands flips
+    /// this test into its red/green shape.
+    #[test]
+    fn ki01_timed_out_sgr_prefix_leaks_its_tail_as_text() {
+        let mut buffer = new_buffer();
+        assert_eq!(buffer.process("\x1b[<"), []);
+        assert_eq!(buffer.get_buffer(), "\x1b[<");
+        let flushed = buffer.flush_expired(past_timeout());
+        assert_eq!(flushed, ["\x1b[<"]);
+        assert_eq!(buffer.get_buffer(), "");
+        let tail: Vec<char> = "4;38;16M".chars().collect();
+        let events = data_events(&buffer.process("4;38;16M"));
+        let expected: Vec<String> = tail.iter().map(|c| c.to_string()).collect();
+        assert_eq!(events, expected, "the tail arrives as single characters");
+        // The complete report in one read is one sequence.
+        assert_eq!(
+            data_events(&buffer.process("\x1b[<0;10;20M")),
+            ["\x1b[<0;10;20M"]
+        );
     }
 
     // --- Destroy (upstream describe "Destroy") ---
