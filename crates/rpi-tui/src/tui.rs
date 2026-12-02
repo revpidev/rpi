@@ -736,7 +736,8 @@ impl TranscriptDocument for Container {
         let sync = self.sequence.borrow_mut().sync(&self.children, width);
         // `render` records the per-child heights for `handleMouse`; the
         // virtual path never calls it, so keep the hit-test cache fed here.
-        // The slice is shared and only changes when a height did (V110-07).
+        // The slice is shared and only changes when a height or the
+        // structure did (V110-07).
         let heights = self.sequence.borrow().child_heights_shared();
         let mut mouse_layout = self.mouse_layout.borrow_mut();
         if mouse_layout
