@@ -2722,7 +2722,10 @@ impl AgentSession {
 
     /// `get model` (agent-session.ts:866-868).
     pub fn model(&self) -> Option<Model> {
-        model_or_none(&self.inner.agent.state().model)
+        // V110-07: read the model without the `Agent::state` snapshot, which
+        // deep-copies the whole transcript; the footer reads this on every
+        // frame for its cache key (O(history) per frame otherwise).
+        model_or_none(&self.inner.agent.model())
     }
 
     /// `get routedModel` (agent-session.ts:1422-1427): the physical model and

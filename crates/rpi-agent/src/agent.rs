@@ -663,6 +663,14 @@ impl Agent {
         lock(&self.state).model = model;
     }
 
+    /// The active model without the [`Self::state`] snapshot (V110-07): the
+    /// snapshot deep-copies the whole transcript, and per-frame readers of
+    /// the model alone (the footer's cache key, rendered on every frame)
+    /// must not pay O(history) for it. Same value as `state().model`.
+    pub fn model(&self) -> Model {
+        lock(&self.state).model.clone()
+    }
+
     /// Current preferred transport.
     pub fn transport(&self) -> Transport {
         transport_from_u8(self.transport.load(Ordering::Relaxed))
