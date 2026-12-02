@@ -1337,3 +1337,44 @@ async fn process_events(
         listener(event.clone(), signal.clone()).await;
     }
 }
+
+/// V110-07 FR-D attribution, explicit run (`--ignored`): the cost of the
+/// `Agent::state` snapshot (a deep copy of the whole transcript, which the
+/// footer's cache key used to take twice per frame) against `Agent::model`
+/// on a 1 MiB transcript. Prints microseconds per call; the task record
+/// quotes the saved log.
+#[cfg(test)]
+mod v11007_bench {
+    use super::*;
+
+    #[test]
+    #[ignore = "V110-07 attribution benchmark; run explicitly with --ignored"]
+    fn state_snapshot_vs_model_read_cost_bench() {
+        let mut options = AgentOptions::new(Arc::new(|_, _, _| {
+            unreachable!("the benchmark never streams")
+        }));
+        options.initial_state.messages = Some(vec![AgentMessage::User(UserMessage {
+            role: UserRole::User,
+            content: UserContent::Blocks(vec![UserContentBlock::Text(TextContent {
+                text: "x".repeat(1024 * 1024),
+                text_signature: None,
+            })]),
+            timestamp: 0,
+        })]);
+        let agent = Agent::new(options);
+        let rounds = 200;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = agent.state();
+        }
+        let snapshot = started.elapsed().as_micros() as f64 / rounds as f64;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = agent.model();
+        }
+        let model = started.elapsed().as_micros() as f64 / rounds as f64;
+        println!(
+            "1 MiB transcript: Agent::state() snapshot {snapshot:.1} us per call, Agent::model() {model:.3} us per call (n={rounds})"
+        );
+    }
+}

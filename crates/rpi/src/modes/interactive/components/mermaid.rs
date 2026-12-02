@@ -988,3 +988,71 @@ mod tests {
         );
     }
 }
+
+/// V110-07 FR-D attribution, explicit run (`--ignored`): the per-frame cost
+/// of the streaming Mermaid transform on the `mermaid-streaming-fullscreen`
+/// replay shape. Every frame is a cache miss (the transform cache is keyed
+/// on the whole source, which grows with every delta), so this is the cost
+/// the renderer pays per frame: a second comrak parse of the message, the
+/// ASCII layout of the growing diagram and the splice. Prints microseconds
+/// per call; the task record quotes the saved log.
+#[cfg(test)]
+mod v11007_bench {
+    use super::*;
+
+    #[test]
+    #[ignore = "V110-07 attribution benchmark; run explicitly with --ignored"]
+    fn mermaid_transform_streaming_cost_bench() {
+        let bundle: serde_json::Value =
+            serde_json::from_str(
+                &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                    "../../fixtures/v019-benchmark/bundles/mermaid-streaming-fullscreen.json",
+                ))
+                .expect("replay bundle"),
+            )
+            .expect("bundle json");
+        let mut source = String::new();
+        let mut sources: Vec<String> = Vec::new();
+        for event in bundle["events"].as_array().expect("events") {
+            if event["kind"] == "text_delta" {
+                source.push_str(event["text"].as_str().expect("delta"));
+                sources.push(source.clone());
+            }
+        }
+        let transformer = create_mermaid_markdown_transformer(
+            || crate::core::settings_manager::MermaidRenderingMode::Streaming,
+            None,
+        );
+        let context = MarkdownTransformContext {
+            message_type: "assistant".to_owned(),
+            is_streaming: true,
+            available_width: 80,
+            message_id: None,
+            timestamp: None,
+        };
+        let parses_before = MERMAID_PARSE_COUNT.with(|count| count.get());
+        let mut total = std::time::Duration::ZERO;
+        let mut calls = 0usize;
+        let mut output_lines = 0usize;
+        for round in 0..4 {
+            for (index, src) in sources.iter().enumerate() {
+                if index < 40 {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let transformed = transformer(src.clone(), context.clone());
+                total += started.elapsed();
+                calls += 1;
+                if round == 0 && index + 1 == sources.len() {
+                    output_lines = transformed.lines().count();
+                }
+            }
+        }
+        let parses = MERMAID_PARSE_COUNT.with(|count| count.get()) - parses_before;
+        println!(
+            "mermaid transform (streaming, {} distinct growing sources x 4 rounds, every call a cache miss): {:.1} us per call (n={calls}), comrak parses {parses}; the final frame's transformed text is {output_lines} lines",
+            sources.len().saturating_sub(40),
+            total.as_micros() as f64 / calls as f64
+        );
+    }
+}
