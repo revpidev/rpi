@@ -1032,6 +1032,29 @@ fn random_token() -> String {
 // Readers
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by the text line reader's newline search on this thread
+    /// since the last [`take_line_search_bytes`] (V110-08 R2-D11 count
+    /// invariant; test support, inert otherwise).
+    static LINE_SEARCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_line_search(bytes: usize) {
+    LINE_SEARCH_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_line_search(_bytes: usize) {}
+
+/// Bytes examined by the text line reader's newline search since the last
+/// call (test support for the R2-D11 linearity invariant; inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_line_search_bytes() -> u64 {
+    LINE_SEARCH_BYTES.with(std::cell::Cell::take)
+}
+
 /// Strict LF reader (upstream `NodeTextLineReader`).
 struct NodeTextLineReader {
     file: tokio::sync::Mutex<tokio::fs::File>,
@@ -1050,13 +1073,26 @@ impl TextLineReader for NodeTextLineReader {
             return Err(closed_error("Text line reader", &self.path));
         }
         let mut buffer = vec![0u8; STREAM_CHUNK];
+        // Position of the newline that ends the next line within `buffered`,
+        // located before the text that completes it is appended; `None` while
+        // no complete line is buffered. Only the text each read adds is
+        // searched (upstream #12451 closes #12224): a line longer than one
+        // read is not rescanned per read.
+        let mut newline: Option<usize> = {
+            let buffered = self
+                .buffered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            note_line_search(buffered.len());
+            buffered.find('\n')
+        };
         loop {
             {
                 let mut buffered = self
                     .buffered
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(index) = buffered.find('\n') {
+                if let Some(index) = newline {
                     let mut text = buffered.drain(..index + 1).collect::<String>();
                     text.pop();
                     return Ok(Some(TextLine {
@@ -1093,10 +1129,17 @@ impl TextLineReader for NodeTextLineReader {
                     .expect("decoder")
                     .decode(&buffer[..read])
             };
-            self.buffered
+            let mut buffered = self
+                .buffered
                 .lock()
-                .expect("line buffer")
-                .push_str(&decoded);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            note_line_search(decoded.len());
+            if newline.is_none()
+                && let Some(found) = decoded.find('\n')
+            {
+                newline = Some(buffered.len() + found);
+            }
+            buffered.push_str(&decoded);
         }
     }
 
@@ -2136,6 +2179,97 @@ fn run_list_dir_race_hook(path: &str) {
         && let Some((_, Some(before_lstat))) = hook.take()
     {
         before_lstat();
+    }
+}
+
+#[cfg(test)]
+mod text_line_reader_tests {
+    use super::*;
+    use crate::chord::context::BACKGROUND_CONTEXT;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_dir() -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rpi-durable-line-reader-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Upstream #12451 (closes #12224, `NodeTextLineReader`): a line longer
+    /// than one read is searched only in the text each read adds, so the
+    /// bytes examined stay within twice the file instead of the pending line
+    /// times the reads.
+    #[tokio::test]
+    async fn a_long_line_is_searched_once_per_read() {
+        let dir = unique_dir();
+        let payload = "x".repeat(1024 * 1024 + 7);
+        let text = format!("short\n{payload}\nlast");
+        std::fs::write(dir.join("lines.txt"), &text).expect("write");
+        let env = NodeExecutionEnv::new(NodeExecutionEnvOptions {
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            ..NodeExecutionEnvOptions::default()
+        });
+        let _ = take_line_search_bytes();
+        let lines = env
+            .read_text_lines("lines.txt", None, &BACKGROUND_CONTEXT)
+            .await
+            .expect("read lines");
+        assert_eq!(lines, vec!["short".to_owned(), payload, "last".to_owned()]);
+        let searched = take_line_search_bytes();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            searched <= 2 * text.len() as u64,
+            "searched {searched} bytes for a {}-byte file",
+            text.len()
+        );
+    }
+
+    /// The reader stays usable across calls and reports the unterminated last
+    /// line (`terminated: false`) before `None`.
+    #[tokio::test]
+    async fn reads_lines_across_calls_and_flags_the_last_one() {
+        let dir = unique_dir();
+        std::fs::write(dir.join("lines.txt"), "a\nbb\nccc").expect("write");
+        let env = NodeExecutionEnv::new(NodeExecutionEnvOptions {
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            ..NodeExecutionEnvOptions::default()
+        });
+        let reader = env
+            .open_text_line_reader("lines.txt", &BACKGROUND_CONTEXT)
+            .await
+            .expect("open");
+        let first = reader
+            .read_line(&BACKGROUND_CONTEXT)
+            .await
+            .expect("first")
+            .expect("first line");
+        assert_eq!((first.text.as_str(), first.terminated), ("a", true));
+        let second = reader
+            .read_line(&BACKGROUND_CONTEXT)
+            .await
+            .expect("second")
+            .expect("second line");
+        assert_eq!((second.text.as_str(), second.terminated), ("bb", true));
+        let third = reader
+            .read_line(&BACKGROUND_CONTEXT)
+            .await
+            .expect("third")
+            .expect("third line");
+        assert_eq!((third.text.as_str(), third.terminated), ("ccc", false));
+        assert!(
+            reader
+                .read_line(&BACKGROUND_CONTEXT)
+                .await
+                .expect("end")
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

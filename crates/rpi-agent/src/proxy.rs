@@ -50,7 +50,7 @@
 
 use std::collections::HashMap;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use rpi_ai::types::{
     AssistantContent, AssistantMessage, AssistantRole, CacheRetention, DoneReason, ErrorReason,
     Model, ProviderHeaders, SharedAssistantMessage, StopReason, StreamEvent, TextContent,
@@ -387,61 +387,20 @@ async fn run(
         return Err(proxy_error_message(status, response).await);
     }
 
-    // :179-207 — the read loop. The `TextDecoder` half is
-    // [`IncrementalUtf8Decoder`]; `sawTerminalEvent` tracks whether a
+    // :179-217 — the read loop and its end-of-stream tail. The `TextDecoder`
+    // half is [`IncrementalUtf8Decoder`]; `sawTerminalEvent` tracks whether a
     // `done`/`error` event arrived (:186, :195).
-    let mut decoder = IncrementalUtf8Decoder::new();
-    let mut buffer = String::new();
     let mut saw_terminal_event = false;
-    let mut byte_stream = response.bytes_stream();
-    loop {
-        let chunk = match signal {
-            Some(token) => tokio::select! {
-                chunk = byte_stream.next() => chunk,
-                // :141-149 — abort cancels the reader: the pending body read
-                // is dropped with the branch future.
-                () = token.cancelled() => return Err("Request aborted by user".to_owned()),
-            },
-            None => byte_stream.next().await,
-        };
-        let Some(chunk) = chunk else { break };
-        let bytes = chunk.map_err(|error| format_reqwest_error(&error))?;
-        // :187-189
-        if signal.is_some_and(|token| token.is_cancelled()) {
-            return Err("Request aborted by user".to_owned());
-        }
-        buffer.push_str(&decoder.decode(&bytes));
-        // :192-194 — `lines = buffer.split("\n"); buffer = lines.pop() || ""`.
-        let mut lines: Vec<String> = buffer.split('\n').map(str::to_owned).collect();
-        buffer = lines.pop().unwrap_or_default();
-        for line in lines {
-            process_data_line(
-                &line,
-                partial,
-                partial_jsons,
-                stream,
-                &mut saw_terminal_event,
-            )?;
-        }
-    }
-
-    // :209-211
-    if signal.is_some_and(|token| token.is_cancelled()) {
-        return Err("Request aborted by user".to_owned());
-    }
-    // :213-217 — the final event may not be newline-terminated: flush the
-    // decoder and process whatever is left in the buffer (ebc374490, #8997 —
-    // the residual line used to be dropped, losing the last event).
-    buffer.push_str(&decoder.flush());
-    if !buffer.is_empty() {
+    read_proxy_lines(response.bytes_stream(), signal, |line: &str| {
         process_data_line(
-            &buffer,
+            line,
             partial,
             partial_jsons,
             stream,
             &mut saw_terminal_event,
-        )?;
-    }
+        )
+    })
+    .await?;
     // :219-233 — a clean EOF without a done/error event means the server
     // dropped the response mid-stream; surface it as an error instead of
     // leaving consumers waiting on a result that never arrives
@@ -459,6 +418,90 @@ async fn run(
     }
     // :235 — `stream.end()`; a terminal `done`/`error` event is expected to
     // have arrived on the wire.
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by the proxy line split on this thread since the last
+    /// [`take_split_bytes`] (V110-08 count invariant; test support, inert
+    /// otherwise).
+    static SPLIT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_split(bytes: usize) {
+    SPLIT_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_split(_bytes: usize) {}
+
+/// Bytes examined by the proxy line split since the last call (test support;
+/// inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_split_bytes() -> u64 {
+    SPLIT_BYTES.with(std::cell::Cell::take)
+}
+
+/// :179-217 — the read loop over the response body and its end-of-stream
+/// tail. `on_line` is `processLine`. `Err` carries the loop's thrown message
+/// ("Request aborted by user" or a `processLine` failure).
+async fn read_proxy_lines<S, B, F>(
+    mut byte_stream: S,
+    signal: Option<&CancellationToken>,
+    mut on_line: F,
+) -> Result<(), String>
+where
+    S: Stream<Item = Result<B, reqwest::Error>> + Unpin,
+    B: AsRef<[u8]>,
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let mut decoder = IncrementalUtf8Decoder::new();
+    let mut buffer = String::new();
+    loop {
+        let chunk = match signal {
+            Some(token) => tokio::select! {
+                chunk = byte_stream.next() => chunk,
+                // :141-149 — abort cancels the reader: the pending body read
+                // is dropped with the branch future.
+                () = token.cancelled() => return Err("Request aborted by user".to_owned()),
+            },
+            None => byte_stream.next().await,
+        };
+        let Some(chunk) = chunk else { break };
+        let bytes = chunk.map_err(|error| format_reqwest_error(&error))?;
+        // :187-189
+        if signal.is_some_and(|token| token.is_cancelled()) {
+            return Err("Request aborted by user".to_owned());
+        }
+        let text = decoder.decode(bytes.as_ref());
+        note_split(text.len());
+        // :192-194 — `lines = buffer.split("\n"); buffer = lines.pop() || ""`,
+        // split on the new text only (da7e26cc8, #12451 closes #12224): the
+        // pending line is read once when its newline arrives instead of being
+        // rescanned and copied with every chunk.
+        let mut start = 0;
+        while let Some(newline) = text[start..].find('\n') {
+            let mut line = std::mem::take(&mut buffer);
+            line.push_str(&text[start..start + newline]);
+            start += newline + 1;
+            on_line(&line)?;
+        }
+        buffer.push_str(&text[start..]);
+    }
+
+    // :209-211
+    if signal.is_some_and(|token| token.is_cancelled()) {
+        return Err("Request aborted by user".to_owned());
+    }
+    // :213-217 — the final event may not be newline-terminated: flush the
+    // decoder and process whatever is left in the buffer (ebc374490, #8997 —
+    // the residual line used to be dropped, losing the last event).
+    buffer.push_str(&decoder.flush());
+    if !buffer.is_empty() {
+        on_line(&buffer)?;
+    }
     Ok(())
 }
 
@@ -1109,6 +1152,70 @@ mod tests {
             partial_jsons.is_empty(),
             "partialJson dropped at toolcall_end"
         );
+    }
+
+    fn chunked(text: &str, chunk_size: usize) -> Vec<Result<Vec<u8>, reqwest::Error>> {
+        text.as_bytes()
+            .chunks(chunk_size)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect()
+    }
+
+    /// Upstream #12451 (closes #12224): `streamProxy` splits only the new
+    /// text, so a long line arriving in many chunks is not rescanned per
+    /// chunk; the pending line is read once when it ends.
+    #[tokio::test]
+    async fn splits_only_the_new_text_of_each_chunk() {
+        let payload = "x".repeat(1024 * 1024);
+        let text = format!("data: {payload}\ndata: tail\n");
+        let _ = take_split_bytes();
+        let mut lines = Vec::new();
+        let result = read_proxy_lines(
+            futures::stream::iter(chunked(&text, 4096)),
+            None,
+            |line: &str| {
+                lines.push(line.to_owned());
+                Ok(())
+            },
+        )
+        .await;
+        result.expect("lines read");
+        assert_eq!(
+            lines,
+            vec![format!("data: {payload}"), "data: tail".to_owned()]
+        );
+        let split = take_split_bytes();
+        assert!(
+            split <= 2 * text.len() as u64,
+            "split {split} bytes for a {}-byte body",
+            text.len()
+        );
+    }
+
+    /// The pending line carries across chunks and the final unterminated line
+    /// is still processed (ebc374490, #8997); an abort or a failing line
+    /// handler stops the loop with its message.
+    #[tokio::test]
+    async fn carries_the_pending_line_and_reports_failures() {
+        let mut lines = Vec::new();
+        read_proxy_lines(
+            futures::stream::iter(chunked("data: a\ndata: b\nlast", 3)),
+            None,
+            |line: &str| {
+                lines.push(line.to_owned());
+                Ok(())
+            },
+        )
+        .await
+        .expect("lines read");
+        assert_eq!(lines, ["data: a", "data: b", "last"]);
+        let result = read_proxy_lines(
+            futures::stream::iter(chunked("data: a\ndata: b\n", 4)),
+            None,
+            |line: &str| Err(format!("handler failed on {line}")),
+        )
+        .await;
+        assert_eq!(result, Err("handler failed on data: a".to_owned()));
     }
 
     fn test_model() -> Model {

@@ -100,49 +100,75 @@ pub struct ConsumeSseOptions<'a> {
     pub on_retry: &'a mut (dyn FnMut(u64) + Send),
 }
 
-/// `consumeSseStream` (streamable-http.ts:39): incremental SSE decoding with
-/// per-event size accounting so half-open events cannot grow unbounded.
-pub async fn consume_sse_stream<S>(
-    stream: S,
-    options: &mut ConsumeSseOptions<'_>,
-) -> Result<(), McpTransportError>
-where
-    S: Stream<Item = Result<Bytes, McpTransportError>> + Unpin,
-{
-    fn dispatch(
-        event_name: &mut Option<String>,
-        event_id: &mut Option<String>,
-        data_lines: &mut Vec<String>,
-        data_bytes: &mut usize,
-        options: &mut ConsumeSseOptions<'_>,
-    ) {
-        if data_lines.is_empty() {
-            *event_name = None;
-            *event_id = None;
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by the SSE line scan on this thread since the last
+    /// [`take_scanned_bytes`] (V110-08 R4.4.2 count invariant; test support,
+    /// inert otherwise).
+    static SCANNED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_scanned(bytes: usize) {
+    SCANNED_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_scanned(_bytes: usize) {}
+
+/// Bytes examined by the SSE line scan since the last call (test support for
+/// the R4.4.2 linearity invariant; inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_scanned_bytes() -> u64 {
+    SCANNED_BYTES.with(std::cell::Cell::take)
+}
+
+/// Per-event SSE parse state of [`consume_sse_stream`] (the local variables of
+/// upstream `consumeSseStream`, streamable-http.ts:39-140).
+#[derive(Default)]
+struct SseEventParser {
+    /// Bytes at the start of the buffered pending line already examined and
+    /// known to hold no delimiter: a chunk is scanned only from here, so a
+    /// line arriving in many chunks is measured and scanned once (#12224;
+    /// upstream `pendingLineBytes`).
+    scanned: usize,
+    /// The last chunk ended with CR, so a leading LF of the next chunk
+    /// completes that CRLF instead of starting an empty line.
+    skip_leading_lf: bool,
+    event_name: Option<String>,
+    event_id: Option<String>,
+    data_lines: Vec<String>,
+    /// Bytes of the pending event's `data` lines including the `"\n"` joins,
+    /// so an event streamed as many short lines without a terminating blank
+    /// line cannot grow without bound.
+    data_bytes: usize,
+}
+
+impl SseEventParser {
+    fn dispatch(&mut self, options: &mut ConsumeSseOptions<'_>) {
+        if self.data_lines.is_empty() {
+            self.event_name = None;
+            self.event_id = None;
             return;
         }
-        let data = data_lines.join("\n");
+        let data = std::mem::take(&mut self.data_lines).join("\n");
         (options.on_event)(SseEvent {
-            event: event_name.take(),
+            event: self.event_name.take(),
             data,
-            id: event_id.take(),
+            id: self.event_id.take(),
         });
-        data_lines.clear();
-        *data_bytes = 0;
+        self.data_bytes = 0;
     }
 
     fn process_line(
+        &mut self,
         raw_line: &[u8],
-        event_name: &mut Option<String>,
-        event_id: &mut Option<String>,
-        data_lines: &mut Vec<String>,
-        data_bytes: &mut usize,
         options: &mut ConsumeSseOptions<'_>,
     ) -> Result<(), McpTransportError> {
         let raw_line = String::from_utf8_lossy(raw_line);
         let line = raw_line.as_ref();
         if line.is_empty() {
-            dispatch(event_name, event_id, data_lines, data_bytes, options);
+            self.dispatch(options);
             return Ok(());
         }
         if line.starts_with(':') {
@@ -155,19 +181,19 @@ where
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => {
-                *data_bytes += value.len() + usize::from(!data_lines.is_empty());
-                if *data_bytes > options.max_event_bytes {
+                self.data_bytes += value.len() + usize::from(!self.data_lines.is_empty());
+                if self.data_bytes > options.max_event_bytes {
                     return Err(McpTransportError::Other(format!(
                         "MCP SSE event exceeds {} bytes",
                         options.max_event_bytes
                     )));
                 }
-                data_lines.push(value.to_owned());
+                self.data_lines.push(value.to_owned());
             }
-            "event" => *event_name = Some(value.to_owned()),
+            "event" => self.event_name = Some(value.to_owned()),
             "id" => {
                 if !value.contains('\0') {
-                    *event_id = Some(value.to_owned());
+                    self.event_id = Some(value.to_owned());
                     (options.on_id)(value);
                 }
             }
@@ -184,36 +210,29 @@ where
         Ok(())
     }
 
+    /// Consumes every complete line of `buffered`. Only the bytes not yet
+    /// examined are scanned: the scan starts at `scanned`, the length of the
+    /// pending line prefix that already held no delimiter.
     fn consume_complete_lines(
+        &mut self,
         buffered: &mut Vec<u8>,
-        skip_leading_lf: &mut bool,
-        event_name: &mut Option<String>,
-        event_id: &mut Option<String>,
-        data_lines: &mut Vec<String>,
-        data_bytes: &mut usize,
         options: &mut ConsumeSseOptions<'_>,
     ) -> Result<(), McpTransportError> {
         let mut start = 0;
-        let mut index = 0;
+        let mut index = self.scanned;
+        note_scanned(buffered.len() - index);
         while index < buffered.len() {
             let delimiter = buffered[index];
             if !matches!(delimiter, b'\r' | b'\n') {
                 index += 1;
                 continue;
             }
-            process_line(
-                &buffered[start..index],
-                event_name,
-                event_id,
-                data_lines,
-                data_bytes,
-                options,
-            )?;
+            self.process_line(&buffered[start..index], options)?;
             if delimiter == b'\r' {
                 if buffered.get(index + 1) == Some(&b'\n') {
                     index += 1;
                 } else if index + 1 == buffered.len() {
-                    *skip_leading_lf = true;
+                    self.skip_leading_lf = true;
                 }
             }
             index += 1;
@@ -222,25 +241,52 @@ where
         if start > 0 {
             buffered.drain(..start);
         }
+        // Every byte left in `buffered` was examined by this pass.
+        self.scanned = buffered.len();
         Ok(())
     }
 
+    /// End of stream: a CRLF split across the last chunks, the remaining
+    /// lines, the unterminated last line and the pending event.
+    fn finish(
+        &mut self,
+        buffered: &mut Vec<u8>,
+        options: &mut ConsumeSseOptions<'_>,
+    ) -> Result<(), McpTransportError> {
+        if self.skip_leading_lf && buffered.first() == Some(&b'\n') {
+            buffered.remove(0);
+            self.scanned = self.scanned.saturating_sub(1);
+        }
+        self.consume_complete_lines(buffered, options)?;
+        if !buffered.is_empty() {
+            self.process_line(buffered, options)?;
+        }
+        self.dispatch(options);
+        Ok(())
+    }
+}
+
+/// `consumeSseStream` (streamable-http.ts:39): incremental SSE decoding with
+/// per-event size accounting so half-open events cannot grow unbounded.
+pub async fn consume_sse_stream<S>(
+    stream: S,
+    options: &mut ConsumeSseOptions<'_>,
+) -> Result<(), McpTransportError>
+where
+    S: Stream<Item = Result<Bytes, McpTransportError>> + Unpin,
+{
     let mut stream = stream;
     let mut buffered: Vec<u8> = Vec::new();
     let mut at_stream_start = true;
-    let mut skip_leading_lf = false;
-    let mut event_name: Option<String> = None;
-    let mut event_id: Option<String> = None;
-    let mut data_lines: Vec<String> = Vec::new();
-    let mut data_bytes = 0usize;
+    let mut parser = SseEventParser::default();
 
     while let Some(chunk) = stream.next().await {
         let mut chunk = chunk?;
-        if skip_leading_lf && !chunk.is_empty() {
+        if parser.skip_leading_lf && !chunk.is_empty() {
             if chunk.first() == Some(&b'\n') {
                 chunk = chunk.slice(1..);
             }
-            skip_leading_lf = false;
+            parser.skip_leading_lf = false;
         }
         buffered.extend_from_slice(&chunk);
         if at_stream_start && buffered.len() >= 3 {
@@ -250,18 +296,12 @@ where
             // matches.
             if buffered.starts_with(&[0xEF, 0xBB, 0xBF]) {
                 buffered.drain(..3);
+                // Nothing has been examined before the first line scan.
+                parser.scanned = 0;
             }
             at_stream_start = false;
         }
-        consume_complete_lines(
-            &mut buffered,
-            &mut skip_leading_lf,
-            &mut event_name,
-            &mut event_id,
-            &mut data_lines,
-            &mut data_bytes,
-            options,
-        )?;
+        parser.consume_complete_lines(&mut buffered, options)?;
         if buffered.len() > options.max_event_bytes {
             return Err(McpTransportError::Other(format!(
                 "MCP SSE event exceeds {} bytes",
@@ -269,36 +309,7 @@ where
             )));
         }
     }
-    if skip_leading_lf && buffered.first() == Some(&b'\n') {
-        buffered.remove(0);
-    }
-    consume_complete_lines(
-        &mut buffered,
-        &mut skip_leading_lf,
-        &mut event_name,
-        &mut event_id,
-        &mut data_lines,
-        &mut data_bytes,
-        options,
-    )?;
-    if !buffered.is_empty() {
-        process_line(
-            &buffered,
-            &mut event_name,
-            &mut event_id,
-            &mut data_lines,
-            &mut data_bytes,
-            options,
-        )?;
-    }
-    dispatch(
-        &mut event_name,
-        &mut event_id,
-        &mut data_lines,
-        &mut data_bytes,
-        options,
-    );
-    Ok(())
+    parser.finish(&mut buffered, options)
 }
 
 type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, McpTransportError>> + Send>>;
@@ -1289,6 +1300,87 @@ mod tests {
                 assert_eq!(events[1].data, "c");
             }
         }
+    }
+
+    fn collect_chunked(chunks: Vec<&[u8]>, max_event_bytes: usize) -> (Vec<SseEvent>, ()) {
+        let items: Vec<Result<Bytes, McpTransportError>> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let mut events = Vec::new();
+        let mut options = ConsumeSseOptions {
+            max_event_bytes,
+            on_event: &mut |event| events.push(event),
+            on_id: &mut |_| {},
+            on_retry: &mut |_| {},
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(consume_sse_stream(
+                Box::pin(futures::stream::iter(items)),
+                &mut options,
+            ))
+            .expect("sse parses");
+        (events, ())
+    }
+
+    /// `packages/mcp/test/streamable-http.test.ts` "reads a large event split
+    /// across many chunks in linear time" @ fb0fe823 (#12451, closes
+    /// #12224): the pending line is measured and scanned once, not once per
+    /// chunk.
+    #[test]
+    fn reads_a_large_event_split_across_many_chunks_in_linear_time() {
+        let text = format!("data: {}\n\n", "x".repeat(1024 * 1024));
+        let chunks: Vec<&[u8]> = text.as_bytes().chunks(4096).collect();
+        let _ = take_scanned_bytes();
+        let (events, _) = collect_chunked(chunks, DEFAULT_MAX_MESSAGE_BYTES);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "x".repeat(1024 * 1024));
+        let scanned = take_scanned_bytes();
+        assert!(
+            scanned <= 2 * text.len() as u64,
+            "scanned {scanned} bytes for a {}-byte event",
+            text.len()
+        );
+    }
+
+    /// `rejects a line that exceeds the limit before its line ending arrives`
+    /// @ fb0fe823: the running pending-line size rejects a line that never
+    /// ends well before the stream closes.
+    #[test]
+    fn rejects_a_line_that_exceeds_the_limit_before_its_line_ending_arrives() {
+        let filler: &[u8] = b"xxxxxxxxxxxxxxxx";
+        let mut chunks: Vec<&[u8]> = vec![b"data: "];
+        chunks.extend(std::iter::repeat_n(filler, 1000));
+        let items: Vec<Result<Bytes, McpTransportError>> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let mut options = ConsumeSseOptions {
+            max_event_bytes: 256,
+            on_event: &mut |_| {},
+            on_id: &mut |_| {},
+            on_retry: &mut |_| {},
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let error = runtime
+            .block_on(consume_sse_stream(
+                Box::pin(futures::stream::iter(items)),
+                &mut options,
+            ))
+            .expect_err("a line that never ends is rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("MCP SSE event exceeds 256 bytes"),
+            "{error}"
+        );
     }
 
     struct DropTrackedStream {

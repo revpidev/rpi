@@ -396,6 +396,55 @@ pub struct LlamaClient {
     stream_http: reqwest::Client,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by the llama SSE frame search on this thread since the
+    /// last [`take_frame_search_bytes`] (V110-08 count invariant; test
+    /// support, inert otherwise).
+    static FRAME_SEARCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_frame_search(bytes: usize) {
+    FRAME_SEARCH_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_frame_search(_bytes: usize) {}
+
+/// Bytes examined by the llama SSE frame search since the last call (test
+/// support for the linearity invariant; inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_frame_search_bytes() -> u64 {
+    FRAME_SEARCH_BYTES.with(std::cell::Cell::take)
+}
+
+/// Appends `chunk` to `buffer`, hands every complete `\n\n`-delimited frame
+/// to `on_frame` and removes it. All bytes left in `buffer` were examined,
+/// so the next call searches only the new chunk plus the one byte before it
+/// (a boundary may straddle the chunk edge): a large frame arriving in many
+/// chunks is scanned once (#12224).
+fn push_sse_chunk(buffer: &mut Vec<u8>, chunk: &[u8], on_frame: &mut impl FnMut(&[u8])) {
+    // One byte of overlap: a `\n\n` boundary may straddle the chunk edge.
+    let mut search_from = buffer.len().saturating_sub(1);
+    buffer.extend_from_slice(chunk);
+    loop {
+        note_frame_search(buffer.len() - search_from);
+        let Some(boundary) = buffer[search_from..]
+            .windows(2)
+            .position(|window| window == b"\n\n")
+            .map(|offset| search_from + offset)
+        else {
+            break;
+        };
+        let frame = buffer[..boundary].to_vec();
+        buffer.drain(..boundary + 2);
+        on_frame(&frame);
+        // The remaining bytes were never examined: start over at the front.
+        search_from = 0;
+    }
+}
+
 impl LlamaClient {
     pub fn new(server_url: &str, api_key: Option<&str>) -> Result<Self, LlamaError> {
         let http = reqwest::Client::builder()
@@ -637,38 +686,34 @@ impl LlamaClient {
                 .copied()
                 .filter(|byte| *byte != b'\r')
                 .collect::<Vec<u8>>();
-            buffer.extend_from_slice(&chunk);
-            while let Some(boundary) = buffer.windows(2).position(|window| window == b"\n\n") {
-                let frame = buffer[..boundary].to_vec();
-                buffer.drain(..boundary + 2);
-                let data = String::from_utf8_lossy(&frame)
+            push_sse_chunk(&mut buffer, &chunk, &mut |frame: &[u8]| {
+                let data = String::from_utf8_lossy(frame)
                     .split('\n')
                     .filter_map(|line| line.strip_prefix("data:"))
                     .map(str::trim_start)
                     .collect::<Vec<_>>()
                     .join("\n");
                 if data.is_empty() {
-                    continue;
+                    return;
                 }
                 let Ok(event) = serde_json::from_str::<Value>(&data) else {
-                    continue;
+                    return;
                 };
                 let (Some(model), Some(event_name)) = (
                     event.get("model").and_then(Value::as_str),
                     event.get("event").and_then(Value::as_str),
                 ) else {
-                    continue;
+                    return;
                 };
                 on_event(LlamaModelEvent {
                     model: model.to_owned(),
                     event: event_name.to_owned(),
                     data: event.get("data").cloned(),
                 });
-            }
+            });
         }
     }
 
-    /// `loadAndWait` (client.ts:247-286).
     /// `loadAndWait` (client.ts:247-286): start an SSE watcher, issue the
     /// load, then poll the catalog until the model reports `loaded` (or the
     /// watcher saw it loaded and the entry already dropped out). Watcher
@@ -1016,6 +1061,58 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// Upstream #12451 (closes #12224): a large frame arriving in many chunks
+    /// is searched once; frames split at every chunk boundary still decode.
+    #[test]
+    fn large_frames_in_chunks_are_searched_once() {
+        let payload = "x".repeat(1024 * 1024);
+        let text = format!(
+            "data: {{\"model\":\"m\",\"event\":\"a\",\"data\":\"{payload}\"}}\n\n\
+             data: {{\"model\":\"m\",\"event\":\"b\"}}\n\n"
+        );
+        let _ = take_frame_search_bytes();
+        let mut frames = Vec::new();
+        let mut buffer = Vec::new();
+        for chunk in text.as_bytes().chunks(4096) {
+            push_sse_chunk(&mut buffer, chunk, &mut |frame: &[u8]| {
+                frames.push(frame.to_vec())
+            });
+        }
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[1],
+            b"data: {\"model\":\"m\",\"event\":\"b\"}".to_vec()
+        );
+        assert!(frames[0].starts_with(b"data: {\"model\""));
+        let searched = take_frame_search_bytes();
+        assert!(
+            searched <= 2 * text.len() as u64,
+            "searched {searched} bytes for a {}-byte stream",
+            text.len()
+        );
+        // A boundary split at every position of a small stream.
+        let stream = b"data: {\"a\":1}\r\n\r\ndata: {\"a\":2}\n\n";
+        for size in 1..=stream.len() {
+            let mut buffer = Vec::new();
+            let mut frames = Vec::new();
+            for chunk in stream.chunks(size) {
+                let chunk: Vec<u8> = chunk
+                    .iter()
+                    .copied()
+                    .filter(|byte| *byte != b'\r')
+                    .collect();
+                push_sse_chunk(&mut buffer, &chunk, &mut |frame: &[u8]| {
+                    frames.push(frame.to_vec())
+                });
+            }
+            assert_eq!(
+                frames,
+                vec![b"data: {\"a\":1}".to_vec(), b"data: {\"a\":2}".to_vec()],
+                "chunk size {size}"
+            );
+        }
     }
 
     /// `isModelInfo` drives the router-mode validation error (client.ts:

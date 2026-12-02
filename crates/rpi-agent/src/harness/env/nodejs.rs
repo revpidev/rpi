@@ -695,6 +695,29 @@ fn kill_process_tree(pid: u32) {
 // NodeExecutionEnv (nodejs.ts:344-675)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes examined by `read_text_lines`'s newline search on this thread
+    /// since the last [`take_text_search_bytes`] (V110-08 count invariant;
+    /// test support, inert otherwise).
+    static TEXT_SEARCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_text_search(bytes: usize) {
+    TEXT_SEARCH_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+#[cfg(not(test))]
+fn note_text_search(_bytes: usize) {}
+
+/// Bytes examined by `read_text_lines`'s newline search since the last call
+/// (test support for the linearity invariant; inert otherwise).
+#[cfg(test)]
+pub(crate) fn take_text_search_bytes() -> u64 {
+    TEXT_SEARCH_BYTES.with(std::cell::Cell::take)
+}
+
 /// `NodeExecutionEnv` (nodejs.ts:344-675) — filesystem and shell execution
 /// against the local OS, mirroring the upstream class.
 pub struct NodeExecutionEnv {
@@ -806,6 +829,11 @@ impl FileSystem for NodeExecutionEnv {
         let mut lines: Vec<String> = Vec::new();
         let mut buf = vec![0u8; 16 * 1024];
         let mut ended = false;
+        // Bytes at the start of `text` already searched and known to hold no
+        // newline (the pending line): each read searches only the text it
+        // adds, so a line longer than one read is not rescanned per read
+        // (#12224; upstream readline).
+        let mut scanned = 0usize;
         'read: loop {
             let read = match options.abort_signal.as_ref() {
                 Some(signal) => tokio::select! {
@@ -823,13 +851,17 @@ impl FileSystem for NodeExecutionEnv {
             }
             pending.extend_from_slice(&buf[..read]);
             text.push_str(&decode_streaming(&mut pending));
-            while let Some(newline) = text.find('\n') {
+            note_text_search(text.len() - scanned);
+            while let Some(newline) = text[scanned..].find('\n').map(|offset| scanned + offset) {
                 lines.push(text[..newline].to_string());
                 text.drain(..=newline);
+                // The rest of `text` has not been searched yet.
+                scanned = 0;
                 if Some(lines.len()) == max_lines {
                     break 'read;
                 }
             }
+            scanned = text.len();
         }
         if !pending.is_empty() {
             text.push_str(&String::from_utf8_lossy(&pending));
@@ -1442,6 +1474,53 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    /// Upstream #12451 (closes #12224): a line longer than one read is
+    /// searched only in the text each read adds (upstream readline), so the
+    /// bytes examined stay within twice the file; `maxLines` still stops the
+    /// read early.
+    #[tokio::test]
+    async fn read_text_lines_searches_a_long_line_once() {
+        let tmp = unique_tmp_dir();
+        let payload = "x".repeat(1024 * 1024 + 3);
+        let text = format!("head\n{payload}\n\ntail");
+        tokio::fs::write(tmp.join("lines.txt"), &text)
+            .await
+            .expect("write");
+        let env = NodeExecutionEnv::new(tmp.to_str().expect("cwd").to_owned());
+        let _ = take_text_search_bytes();
+        let lines = env
+            .read_text_lines("lines.txt", ReadTextLinesOptions::default())
+            .await
+            .expect("read lines");
+        assert_eq!(
+            lines,
+            vec![
+                "head".to_owned(),
+                payload.clone(),
+                String::new(),
+                "tail".to_owned()
+            ]
+        );
+        let searched = take_text_search_bytes();
+        let one = env
+            .read_text_lines(
+                "lines.txt",
+                ReadTextLinesOptions {
+                    max_lines: Some(1),
+                    abort_signal: None,
+                },
+            )
+            .await
+            .expect("read one line");
+        assert_eq!(one, ["head"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            searched <= 2 * text.len() as u64,
+            "searched {searched} bytes for a {}-byte file",
+            text.len()
+        );
     }
 
     #[tokio::test]
