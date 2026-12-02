@@ -190,6 +190,24 @@ class CountInvariants(unittest.TestCase):
         self.assertEqual(result["reserved"]["sse_buffer_copies"], "value")
         self.assertEqual(result["totals"]["sync_traversals"], 5)
         self.assertEqual(result["violations"], [])
+        # V110-07: the traversal count is judged on every frame with a value
+        # against a constant budget.
+        self.assertEqual(result["syncTraversal"]["max"], 5)
+        self.assertEqual(result["syncTraversal"]["budget"], judge.SYNC_TRAVERSAL_BUDGET)
+
+    def test_sync_traversals_over_the_budget_violate(self):
+        result = judge.count_invariants(
+            self.build(
+                {6: {"sync_traversals": judge.SYNC_TRAVERSAL_BUDGET + 1}},
+                extra=judge.RESERVED_FIELDS,
+            )
+        )
+        self.assertEqual(len(result["violations"]), 1)
+        self.assertEqual(result["violations"][0]["field"], "sync_traversals")
+        self.assertEqual(
+            result["violations"][0]["limit"], judge.SYNC_TRAVERSAL_BUDGET
+        )
+        self.assertEqual(result["syncTraversal"]["max"], judge.SYNC_TRAVERSAL_BUDGET + 1)
 
     def test_invalid_probe_value_fails_closed(self):
         with self.assertRaises(judge.JudgeError):

@@ -36,6 +36,14 @@ PROBE_FIELDS = (
     "materialized_line_bytes",
 )
 RESERVED_FIELDS = ("sync_traversals", "sse_buffer_copies")
+# V110-07 (R4.3.1 / R1.2): children the transcript height indexes examine on
+# one frame must stay bounded by the children that changed plus the per-frame
+# floor (nested documents and untrusted blocks), never by the transcript. The
+# suite's transcripts hold at most a dozen direct children and three nested
+# documents, so a frame that examined more than this budget re-walked the
+# child list; the unit tests (`container_sequence::tests`) and the #9549
+# alt-screen anchor pin the zero on an unchanged frame.
+SYNC_TRAVERSAL_BUDGET = 16
 # Rendered labels for a probe field that the running build does not report.
 # A `null` value (field defined, not yet instrumented) and an absent key are
 # both reported as missing, never scored as a measured zero.
@@ -283,12 +291,29 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
         "totals": {},
         "maxPerFrame": {},
         "probeDerivationMismatch": 0,
+        "syncTraversal": {"max": None, "budget": SYNC_TRAVERSAL_BUDGET, "frames": 0},
     }
     any_value = {field: False for field in (*PROBE_FIELDS, *RESERVED_FIELDS)}
     any_null = {field: False for field in (*PROBE_FIELDS, *RESERVED_FIELDS)}
     previous: dict[str, Any] | None = None
     for frame in frames:
         derived = frame["derived"]
+        # V110-07: the sync traversal count is judged on every frame with a
+        # value (streaming or not), against a constant budget.
+        sync_status, sync_value = _probe(frame, "sync_traversals")
+        if sync_status == "value":
+            sync = result["syncTraversal"]
+            sync["frames"] += 1
+            sync["max"] = int(sync_value) if sync["max"] is None else max(sync["max"], int(sync_value))
+            if int(sync_value) > SYNC_TRAVERSAL_BUDGET:
+                result["violations"].append(
+                    {
+                        "sequence": frame["sequence"],
+                        "field": "sync_traversals",
+                        "value": int(sync_value),
+                        "limit": SYNC_TRAVERSAL_BUDGET,
+                    }
+                )
         if derived["lines"] > 0 and not derived["streaming"]:
             # The message is complete: the block is no longer the active block.
             previous = derived
@@ -517,6 +542,13 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
             "observations": [item for count in counts for item in count["observations"]],
             "totals": counts[0]["totals"],
             "maxPerFrame": counts[0]["maxPerFrame"],
+            "syncTraversal": {
+                "max": max(
+                    (item["syncTraversal"]["max"] for item in counts if item["syncTraversal"]["max"] is not None),
+                    default=None,
+                ),
+                "budget": SYNC_TRAVERSAL_BUDGET,
+            },
             "probeDerivationMismatch": sum(item["probeDerivationMismatch"] for item in counts),
             "slopeGate": gate,
             "selfCheck": self_check,
@@ -682,6 +714,12 @@ def render_judgment(judgment: dict[str, Any]) -> str:
             + ("PASS" if row["countsPass"] else "FAIL")
         )
         lines.append(f"  fields: {fields}; reserved: {reserved}")
+        sync = row["syncTraversal"]["max"]
+        lines.append(
+            "  sync traversals max per frame: "
+            + ("-" if sync is None else str(sync))
+            + f" (budget {row['syncTraversal']['budget']}, V110-07)"
+        )
         if row["maxPerFrame"]:
             lines.append(f"  max per frame: {row['maxPerFrame']}")
             lines.append(f"  totals: {row['totals']}")
