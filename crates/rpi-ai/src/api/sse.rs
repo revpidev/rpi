@@ -194,9 +194,10 @@ impl SseDecoder {
     }
 
     /// Bytes examined by line-break searches since the decoder was built:
-    /// every fed byte is examined exactly once (plus the peeked LF of each
-    /// CRLF), never the pending buffer times the chunk count (R4.4.1 linear
-    /// scan).
+    /// every fed byte is examined at most once (plus the peeked LF of each
+    /// CRLF; an LF dropped by the CRLF-across-chunks rule and a tail line
+    /// read by `finish` are not searched), never the pending buffer times
+    /// the chunk count (R4.4.1 linear scan).
     pub fn bytes_scanned(&self) -> u64 {
         self.bytes_scanned
     }

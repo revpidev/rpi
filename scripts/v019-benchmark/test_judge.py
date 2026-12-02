@@ -239,22 +239,28 @@ class CountInvariants(unittest.TestCase):
             self.assertFalse(judgment["countsPass"], "an sse suite without the field fails closed")
             self.assertEqual(judgment["transport"], "sse")
 
-    def test_run_suite_refuses_slope_or_r13_judgment_of_an_sse_suite(self):
+    def test_run_suite_refuses_gate_judgments_of_an_sse_suite(self):
         # The `--sse` round trip is harness cost: only the count judgment may
-        # run on such a suite (`run_suite.py --suite-report ... --slope` must
-        # fail closed).
+        # run on such a suite. `--slope` and `--baseline-suite` share the
+        # refusal branch and are each checked (`run_suite.py --suite-report
+        # ...` must exit 2 with the count-run message).
         import contextlib
         import io
         from unittest import mock
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            path, _ = SuiteVerification().write_suite(root, transport="sse")
-            argv = ["run_suite.py", "--suite-report", str(path), "--slope"]
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),                     mock.patch.object(sys, "argv", argv):
-                code = run_suite.main()
-            self.assertEqual(code, 2)
-            self.assertIn("count run", err.getvalue())
+        for flags in (["--slope"], ["--baseline-suite", "/nonexistent/suite.json"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path, _ = SuiteVerification().write_suite(root, transport="sse")
+                argv = ["run_suite.py", "--suite-report", str(path), *flags]
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                    mock.patch.object(sys, "argv", argv),
+                ):
+                    code = run_suite.main()
+                self.assertEqual(code, 2)
+                self.assertIn("count run", err.getvalue())
 
     def test_invalid_probe_value_fails_closed(self):
         with self.assertRaises(judge.JudgeError):
