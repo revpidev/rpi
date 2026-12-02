@@ -1094,13 +1094,19 @@ pub struct DirtyCursor {
 /// Announce a revision bump of the component with `instance_id` (every
 /// registered component calls this wherever it bumps its revision).
 pub fn mark_dirty(instance_id: u64) {
-    REVISION_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The id enters the log before the clock moves, under the same lock: a
+    // consumer that reads the new clock then locks the log always finds the
+    // id (it reads the clock first and the log second). Moving the clock
+    // first would let a sync between the two steps consume a log without the
+    // id and record the new clock, after which the fast path would skip the
+    // changed child for good (V110-07 review round 1, P1-1).
     let mut log = DIRTY_LOG.lock().unwrap_or_else(|error| error.into_inner());
     if log.ids.len() >= DIRTY_LOG_CAPACITY {
         log.ids.clear();
         log.epoch = log.epoch.wrapping_add(1);
     }
     log.ids.push(instance_id);
+    REVISION_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Move the revision clock without marking a component: a structural change

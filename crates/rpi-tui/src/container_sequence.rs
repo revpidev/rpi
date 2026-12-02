@@ -460,7 +460,8 @@ impl SequenceState {
                 }
             }
         }
-        if structure_changed || self.slots.len() != children.len() {
+        let realigned = structure_changed || self.slots.len() != children.len();
+        if realigned {
             self.realign(children);
             dirty = None;
             self.dirty_cursor = crate::tui::current_dirty_cursor();
@@ -586,8 +587,13 @@ impl SequenceState {
         self.starts = starts;
         self.total_height = total;
         self.flat_count = flat_count;
-        if changed {
-            self.stamp = self.stamp.wrapping_add(1);
+        if changed || realigned {
+            if changed {
+                self.stamp = self.stamp.wrapping_add(1);
+            }
+            // A structural change re-measures the list even when every
+            // carried-over slot kept its height: the shared heights slice
+            // must follow the new order and length (review round 1, P2-1).
             self.heights = Arc::from(self.child_heights());
         }
         self.stats.blocks = flat_count;
@@ -1301,6 +1307,26 @@ mod tests {
             2,
             "the old and the new block once each"
         );
+    }
+
+    #[test]
+    fn a_structural_change_rebuilds_the_shared_heights_slice() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("a", 0, 0, None)));
+        children.push(Box::new(Text::new("b", 0, 0, None)));
+        let mut state = SequenceState::default();
+        assert_eq!(sync(&mut state, &children).0.height, 2);
+        let heights = state.child_heights_shared();
+        assert_eq!(heights.len(), 2);
+        // Removing a child keeps the other slot's height (identity
+        // carry-over): the slice must still follow the new structure.
+        children.remove(0);
+        let (out, _) = sync(&mut state, &children);
+        assert_eq!(out.height, 1);
+        let heights = state.child_heights_shared();
+        assert_eq!(heights.len(), 1, "a removal rebuilds the heights slice");
+        assert_eq!(state.child_heights(), vec![1]);
     }
 
     #[test]

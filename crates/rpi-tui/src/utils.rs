@@ -1698,6 +1698,12 @@ impl TextWrapResume {
             Some(open) => open.start + open.consumed,
             None => self.text.len(),
         };
+        // A shortened rewrite (the new text is a strict prefix of the old
+        // one, still long enough to cover the pause point) is not an append:
+        // whole-text wrap (review round 1, P2-2).
+        if normalized.len() < self.text.len() {
+            return false;
+        }
         if normalized.len() < consumed
             || normalized.as_bytes()[..consumed] != self.text.as_bytes()[..consumed]
         {
@@ -1749,6 +1755,7 @@ impl TextWrapResume {
                 .find('\n')
                 .map_or(self.text.len(), |index| from + index);
             self.continue_open_line(from, line_end);
+            // Invariant: `continue_open_line` always puts the open line back.
             let open = self.open.take().expect("the open line stays open");
             if line_end < self.text.len() {
                 // The newline at `line_end` closes the line.
@@ -1794,6 +1801,7 @@ impl TextWrapResume {
                         let leading = open.prefix.len();
                         self.open = Some(open);
                         self.run_paused(tokens, cursor, leading);
+                        // Invariant: `run_paused` never drops the open line.
                         open = self.open.take().expect("run_paused keeps the open line");
                     }
                     self.open = Some(open);
@@ -2529,7 +2537,9 @@ pub fn slice_with_width(
 /// right before a non-ASCII character is left to the segmenter; every other
 /// byte yields `(byte, 1)` directly. Yields exactly `graphemes(true)` +
 /// [`grapheme_width`] (checked against the reference implementations on
-/// random ANSI/CJK/emoji text by `run_graphemes_match_the_reference_implementation`).
+/// random ANSI/CJK/emoji text by
+/// `column_slicing_matches_the_reference_implementations` and
+/// `printable_ascii_bytes_are_single_cell_graphemes`).
 struct RunGraphemes<'a> {
     run: &'a str,
     pos: usize,
@@ -7393,13 +7403,43 @@ mod tests {
                 assert!(wrapped.rewrapped_lines <= expected.len() as u64);
             }
             let _ = (resumes, fulls);
-            // A different width is a full wrap that still matches.
+            // A different width is a full wrap that still matches; so is a
+            // rewrite, and so is a shortened text that still covers the pause
+            // point (a strict prefix of the old text is not an append).
             let other = widths[(next() as usize) % widths.len()];
             assert_eq!(
                 wrap_state.wrap(&text, other).lines,
                 wrap_text_with_ansi(&text, other),
                 "case {case} width {other} text {text:?}"
             );
+            for drops in [1usize, 2, text.len() / 2] {
+                let mut shortened = text.clone();
+                for _ in 0..drops.min(text.len().saturating_sub(1)) {
+                    shortened.pop();
+                }
+                if shortened.len() == text.len() {
+                    continue;
+                }
+                // Each shortened text starts from a state that describes the
+                // full text (a fresh state seeded at the same width).
+                let fresh = TextWrapState::default();
+                fresh.wrap(&text, width);
+                let wrapped = fresh.wrap(&shortened, width);
+                // (A text with CR normalizes to fewer bytes, so a one-byte
+                // shorter raw text can carry the same normalized content;
+                // only a real content change must take the whole-text path.)
+                if !shortened.contains('\r') {
+                    assert!(
+                        !wrapped.resumed,
+                        "a shortened prefix must not resume: text {text:?} shortened {shortened:?} width {width}"
+                    );
+                }
+                assert_eq!(
+                    wrapped.lines,
+                    wrap_text_with_ansi(&shortened, width),
+                    "case {case} shortened {shortened:?}"
+                );
+            }
         }
     }
 
