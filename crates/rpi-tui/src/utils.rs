@@ -7425,9 +7425,10 @@ mod tests {
                 let fresh = TextWrapState::default();
                 fresh.wrap(&text, width);
                 let wrapped = fresh.wrap(&shortened, width);
-                // (A text with CR normalizes to fewer bytes, so a one-byte
-                // shorter raw text can carry the same normalized content;
-                // only a real content change must take the whole-text path.)
+                // (`TextWrapState::wrap` already takes the whole-text path
+                // for any CR payload; this corpus has no CR, so the guard
+                // only spells out `can_resume`'s normalization contract: a
+                // CR-normalized text of equal length is not a shortening.)
                 if !shortened.contains('\r') {
                     assert!(
                         !wrapped.resumed,

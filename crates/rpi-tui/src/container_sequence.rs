@@ -395,9 +395,11 @@ impl SequenceState {
     /// examined as before. When the revision clock did not move since the
     /// last sync, the structure is the same and the document (with its
     /// nested documents) holds no untrusted block, no child is examined at
-    /// all — a scroll frame touches nothing. `starts` is recomputed from the
-    /// first slot whose height changed (or rebuilt on a structural change);
-    /// the shared `heights` slice is rebuilt only when a height changed.
+    /// all — a scroll frame touches nothing. Every sync that leaves the fast
+    /// path recomputes `starts`; the shared `heights` slice is rebuilt when
+    /// a height or the structure changed, and a structural change moves the
+    /// content stamp too (a reordered document is new content for the
+    /// full-text corpus).
     pub(crate) fn sync(&mut self, children: &Children, width: usize) -> TranscriptSync {
         self.frame = self.frame.wrapping_add(1);
         if !self.synced || self.width != width {
@@ -588,12 +590,12 @@ impl SequenceState {
         self.total_height = total;
         self.flat_count = flat_count;
         if changed || realigned {
-            if changed {
-                self.stamp = self.stamp.wrapping_add(1);
-            }
             // A structural change re-measures the list even when every
             // carried-over slot kept its height: the shared heights slice
-            // must follow the new order and length (review round 1, P2-1).
+            // must follow the new order and length (review round 1, P2-1),
+            // and the content stamp moves as well so a materialized corpus
+            // is never reused in the old order (review round 2, O-d).
+            self.stamp = self.stamp.wrapping_add(1);
             self.heights = Arc::from(self.child_heights());
         }
         self.stats.blocks = flat_count;
@@ -1327,6 +1329,38 @@ mod tests {
         let heights = state.child_heights_shared();
         assert_eq!(heights.len(), 1, "a removal rebuilds the heights slice");
         assert_eq!(state.child_heights(), vec![1]);
+    }
+
+    #[test]
+    fn a_same_count_reorder_moves_the_stamp_and_the_corpus() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let first = std::sync::Arc::new(std::sync::Mutex::new(Text::new("first", 0, 0, None)));
+        let second = std::sync::Arc::new(std::sync::Mutex::new(Text::new("second", 0, 0, None)));
+        let mut children = Children::default();
+        children.push(Box::new(SharedText(std::sync::Arc::clone(&first))));
+        children.push(Box::new(SharedText(std::sync::Arc::clone(&second))));
+        let mut state = SequenceState::default();
+        let (initial, _) = sync(&mut state, &children);
+        let corpus = state.materialize(&children, 80);
+        assert_eq!(corpus.len(), 2);
+        let rebuilds = state.stats().corpus_rebuilds;
+        // Swap the two children in place: same count, same identities, so
+        // every slot stays `unchanged`. The old order's corpus must not be
+        // served for the new one.
+        let moved = children.replace(0, Box::new(SharedText(std::sync::Arc::clone(&second))));
+        let _returned = children.replace(1, moved);
+        let (out, examined) = sync(&mut state, &children);
+        assert_eq!(out.height, 2);
+        assert_eq!(state.child_heights(), vec![1, 1]);
+        // The clock moved with the structure: no fast path, every child
+        // re-validated, none re-rendered.
+        assert_eq!(examined, 2);
+        assert_ne!(out.stamp, initial.stamp, "a reorder is new content");
+        let corpus = state.materialize(&children, 80);
+        assert_eq!(corpus.len(), 2);
+        assert!(state.stats().corpus_rebuilds > rebuilds);
+        assert_eq!(corpus[0].trim_end(), "second");
+        assert_eq!(corpus[1].trim_end(), "first");
     }
 
     #[test]
