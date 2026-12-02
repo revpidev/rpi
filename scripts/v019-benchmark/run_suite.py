@@ -65,6 +65,13 @@ def main() -> int:
         help="apply the R1.3.4 long-arguments target instead of the transitional bound",
     )
     parser.add_argument(
+        "--sse",
+        action="store_true",
+        help="round-trip provider events through the production SSE decoder "
+        "(RPI_V19_REPLAY_SSE) so frames carry sse_buffer_copies; a count "
+        "run whose CPU numbers never count towards the gate",
+    )
+    parser.add_argument(
         "--suite-report",
         type=Path,
         help="judge this existing suite report instead of running the suite",
@@ -133,6 +140,8 @@ def main() -> int:
             # The backpressure report is a separate measurement: the driver's
             # tick-driven schedule with adaptive 60/30/20 fps tiers enabled.
             command.extend(["--render-mode", "throttled"])
+        if args.sse:
+            command.extend(["--transport", "sse"])
         if args.arena is not None:
             command.extend(["--arena", args.arena])
         command.extend(["--extension-dir", str(args.extension_dir.resolve())])
@@ -158,6 +167,7 @@ def main() -> int:
             "pureComputeP95Ns": report["pureComputeP95Ns"],
             "frameIntervalP95NsMedian": report["frameIntervalP95NsMedian"],
             "inputFirstVisibleP95NsMedian": report["inputFirstVisibleP95NsMedian"],
+            "transport": report.get("transport", "direct"),
         }
         if args.suite == "backpressure":
             entry["backpressurePerRun"] = report["backpressurePerRun"]
@@ -212,6 +222,10 @@ def main() -> int:
         "cargoLock": str((args.cargo_lock or ROOT / "Cargo.lock").resolve()),
         "cargoLockSha256": hash_file(args.cargo_lock or ROOT / "Cargo.lock"),
         "buildProfile": "release",
+        # V110-08: `sse` suites round-trip provider events through the SSE
+        # decoder (count runs); their CPU numbers never count towards the
+        # gate.
+        "transport": "sse" if args.sse else "direct",
         # The CPU gate runs at a fixed cadence with adaptive backpressure
         # disabled; the backpressure suite is the separate throttled report.
         "fixedCadence": args.suite != "backpressure",

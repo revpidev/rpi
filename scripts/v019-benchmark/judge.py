@@ -35,7 +35,9 @@ PROBE_FIELDS = (
     "rewrapped_lines",
     "materialized_line_bytes",
 )
-RESERVED_FIELDS = ("sync_traversals", "sse_buffer_copies")
+# Per-frame counters outside the five-key schema, each judged on every frame
+# that carries a value against a constant budget (V110-07 / V110-08).
+PER_FRAME_FIELDS = ("sync_traversals", "sse_buffer_copies")
 # V110-07 (R4.3.1 / R1.2): children the transcript height indexes examine on
 # one frame must stay bounded by the children that changed plus the per-frame
 # floor (nested documents and untrusted blocks), never by the transcript. The
@@ -44,11 +46,23 @@ RESERVED_FIELDS = ("sync_traversals", "sse_buffer_copies")
 # child list; the unit tests (`container_sequence::tests`) and the #9549
 # alt-screen anchor pin the zero on an unchanged frame.
 SYNC_TRAVERSAL_BUDGET = 16
+# V110-08 (R4.4.1 / R1.2): moves of the SSE decoder's remaining buffer noted
+# before a frame. The fixed-cadence suite feeds exactly one SSE chunk per
+# provider event frame (`--sse`), and the cursor decoder moves the tail at
+# most once per chunk, so a frame above 1 rescanned per line; the unit
+# tests (`api::sse::linear_read_tests`) pin the bound for every chunking.
+SSE_BUFFER_COPIES_BUDGET = 1
+PER_FRAME_BUDGETS = {
+    "sync_traversals": SYNC_TRAVERSAL_BUDGET,
+    "sse_buffer_copies": SSE_BUFFER_COPIES_BUDGET,
+}
 # Rendered labels for a probe field that the running build does not report.
 # A `null` value (field defined, not yet instrumented) and an absent key are
 # both reported as missing, never scored as a measured zero.
 MISSING = "字段缺失（v0.1.9 基线 / 该任务未落地）"
-RESERVED = "预留（阈值由 V110-07/V110-08 定义）"
+# A per-frame counter that the suite never produced: the build does not
+# report it, or (for `sse_buffer_copies`) the suite ran without `--sse`.
+NOT_IN_SUITE = "本套件无该字段（非 --sse 套件 / 该构建未上报）"
 
 # R1.3 relative thresholds: candidate/baseline ratio of the process CPU median
 # and the pooled pure-compute p95. Unlisted scenarios fall back to the generic
@@ -283,7 +297,7 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
     """
     result: dict[str, Any] = {
         "fields": {field: "missing" for field in PROBE_FIELDS},
-        "reserved": {field: "missing" for field in RESERVED_FIELDS},
+        "perFrame": {field: "missing" for field in PER_FRAME_FIELDS},
         "appendFrames": 0,
         "nonAppendFrames": [],
         "violations": [],
@@ -292,34 +306,38 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
         "maxPerFrame": {},
         "probeDerivationMismatch": 0,
         "syncTraversal": {"max": None, "budget": SYNC_TRAVERSAL_BUDGET, "frames": 0},
+        "sseBufferCopies": {"max": None, "budget": SSE_BUFFER_COPIES_BUDGET, "frames": 0},
     }
-    any_value = {field: False for field in (*PROBE_FIELDS, *RESERVED_FIELDS)}
-    any_null = {field: False for field in (*PROBE_FIELDS, *RESERVED_FIELDS)}
+    any_value = {field: False for field in (*PROBE_FIELDS, *PER_FRAME_FIELDS)}
+    any_null = {field: False for field in (*PROBE_FIELDS, *PER_FRAME_FIELDS)}
     previous: dict[str, Any] | None = None
     for frame in frames:
         derived = frame["derived"]
-        # V110-07: the sync traversal count is judged on every frame with a
-        # value (streaming or not), against a constant budget.
-        sync_status, sync_value = _probe(frame, "sync_traversals")
-        if sync_status == "value":
-            sync = result["syncTraversal"]
-            sync["frames"] += 1
-            sync["max"] = int(sync_value) if sync["max"] is None else max(sync["max"], int(sync_value))
-            if int(sync_value) > SYNC_TRAVERSAL_BUDGET:
-                result["violations"].append(
-                    {
-                        "sequence": frame["sequence"],
-                        "field": "sync_traversals",
-                        "value": int(sync_value),
-                        "limit": SYNC_TRAVERSAL_BUDGET,
-                    }
-                )
+        # V110-07 / V110-08: the per-frame counters are judged on every frame
+        # with a value (streaming or not), against a constant budget.
+        for field, summary in (
+            ("sync_traversals", result["syncTraversal"]),
+            ("sse_buffer_copies", result["sseBufferCopies"]),
+        ):
+            status, value = _probe(frame, field)
+            if status == "value":
+                summary["frames"] += 1
+                summary["max"] = int(value) if summary["max"] is None else max(summary["max"], int(value))
+                if int(value) > PER_FRAME_BUDGETS[field]:
+                    result["violations"].append(
+                        {
+                            "sequence": frame["sequence"],
+                            "field": field,
+                            "value": int(value),
+                            "limit": PER_FRAME_BUDGETS[field],
+                        }
+                    )
         if derived["lines"] > 0 and not derived["streaming"]:
             # The message is complete: the block is no longer the active block.
             previous = derived
             continue
         values: dict[str, float | None] = {}
-        for field in (*PROBE_FIELDS, *RESERVED_FIELDS):
+        for field in (*PROBE_FIELDS, *PER_FRAME_FIELDS):
             status, value = _probe(frame, field)
             values[field] = value
             if status == "value":
@@ -409,8 +427,8 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
                 }
             )
         previous = derived
-    for field in (*PROBE_FIELDS, *RESERVED_FIELDS):
-        target = result["fields"] if field in PROBE_FIELDS else result["reserved"]
+    for field in (*PROBE_FIELDS, *PER_FRAME_FIELDS):
+        target = result["fields"] if field in PROBE_FIELDS else result["perFrame"]
         if any_value[field]:
             target[field] = "value"
         elif any_null[field]:
@@ -420,10 +438,10 @@ def count_invariants(frames: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def field_label(status: str, reserved: bool = False) -> str:
+def field_label(status: str, per_frame: bool = False) -> str:
     if status == "value":
         return "value"
-    label = RESERVED if reserved else MISSING
+    label = NOT_IN_SUITE if per_frame else MISSING
     return f"{status}：{label}"
 
 
@@ -488,6 +506,11 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
         )
     manifest = json.loads(manifest_path.read_text())
     notes = verify_suite(suite, manifest)
+    # V110-08: an `--sse` suite round-trips every provider event through the
+    # SSE decoder, so every scenario with provider deltas must carry
+    # `sse_buffer_copies` values; a missing field there means the harness
+    # switch or the probe plumbing broke, and fails closed.
+    sse_suite = suite.get("transport") == "sse"
     rows = []
     for report in suite["reports"]:
         bundle = json.loads((BUNDLES / f"{report['scenario']}.json").read_text())
@@ -500,6 +523,14 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
         slopes = [slope_judgment(frames) for frames in run_frames]
         counts = [count_invariants(frames) for frames in run_frames]
         violations = sum(len(item["violations"]) for item in counts)
+        provider_events = any(
+            event.get("kind")
+            in ("message_start", "text_delta", "thinking_delta", "tool_call_delta", "message_end")
+            for event in bundle["events"]
+        )
+        sse_values = sum(item["sseBufferCopies"]["frames"] for item in counts)
+        if sse_suite and provider_events and sse_values == 0:
+            violations += 1
         gate = report["scenario"] == SLOPE_SCENARIO
         self_check = report["scenario"] == SELF_CHECK_SCENARIO
         row = {
@@ -535,7 +566,7 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
             "layoutMeanNs": statistics.fmean([item["layoutMeanNs"] for item in slopes]),
             "lastFirstP95Ratio": [item["lastFirstP95Ratio"] for item in slopes],
             "fields": counts[0]["fields"],
-            "reserved": counts[0]["reserved"],
+            "perFrame": counts[0]["perFrame"],
             "appendFrames": counts[0]["appendFrames"],
             "nonAppendFrames": counts[0]["nonAppendFrames"],
             "violations": [item for count in counts for item in count["violations"]],
@@ -548,6 +579,14 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
                     default=None,
                 ),
                 "budget": SYNC_TRAVERSAL_BUDGET,
+            },
+            "sseBufferCopies": {
+                "max": max(
+                    (item["sseBufferCopies"]["max"] for item in counts if item["sseBufferCopies"]["max"] is not None),
+                    default=None,
+                ),
+                "budget": SSE_BUFFER_COPIES_BUDGET,
+                "frames": sse_values,
             },
             "probeDerivationMismatch": sum(item["probeDerivationMismatch"] for item in counts),
             "slopeGate": gate,
@@ -569,6 +608,7 @@ def judge_suite(suite_path: Path, manifest_path: Path = BUNDLES / "manifest.json
         "sourceCommit": suite.get("sourceCommit"),
         "binarySha256": suite.get("binarySha256"),
         "fixedCadence": suite.get("fixedCadence"),
+        "transport": suite.get("transport", "direct"),
         "notes": notes,
         "rows": rows,
         "slopeGate": {
@@ -703,9 +743,9 @@ def render_judgment(judgment: dict[str, Any]) -> str:
         fields = ", ".join(
             f"{field}={field_label(row['fields'][field])}" for field in PROBE_FIELDS
         )
-        reserved = ", ".join(
-            f"{field}={field_label(row['reserved'][field], reserved=True)}"
-            for field in RESERVED_FIELDS
+        per_frame = ", ".join(
+            f"{field}={field_label(row['perFrame'][field], per_frame=True)}"
+            for field in PER_FRAME_FIELDS
         )
         lines.append(
             f"{row['scenario']}: append frames {row['appendFrames']}, non-append frames "
@@ -713,12 +753,18 @@ def render_judgment(judgment: dict[str, Any]) -> str:
             f"probe/derivation mismatch {row['probeDerivationMismatch']} -> "
             + ("PASS" if row["countsPass"] else "FAIL")
         )
-        lines.append(f"  fields: {fields}; reserved: {reserved}")
+        lines.append(f"  fields: {fields}; per-frame: {per_frame}")
         sync = row["syncTraversal"]["max"]
         lines.append(
             "  sync traversals max per frame: "
             + ("-" if sync is None else str(sync))
             + f" (budget {row['syncTraversal']['budget']}, V110-07)"
+        )
+        sse = row["sseBufferCopies"]
+        lines.append(
+            "  sse buffer copies max per frame: "
+            + ("-" if sse["max"] is None else str(sse["max"]))
+            + f" over {sse['frames']} frames (budget {sse['budget']}, V110-08)"
         )
         if row["maxPerFrame"]:
             lines.append(f"  max per frame: {row['maxPerFrame']}")

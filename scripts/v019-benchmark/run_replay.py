@@ -278,6 +278,7 @@ def run_one(
     arena: str | None,
     render_mode: str = "fixed",
     extension_dir: Path = DEFAULT_EXTENSION_DIR,
+    transport: str = "direct",
 ) -> dict[str, object]:
     run_dir.mkdir(parents=True)
     agent, cwd, extension_binaries = prepare_agent(bundle, sandbox, extension_dir)
@@ -302,6 +303,11 @@ def run_one(
         "RPI_V19_DISABLE_ADAPTIVE_BACKPRESSURE": "1" if render_mode == "fixed" else "0",
         "RPI_V19_REPLAY_RENDER_MODE": render_mode,
     }
+    if transport == "sse":
+        # V110-08 count-invariant runs: provider events round-trip through
+        # the production SSE decoder so frames carry `sse_buffer_copies`.
+        # Harness cost only; never used for the CPU gate.
+        env["RPI_V19_REPLAY_SSE"] = "1"
     if arena is not None:
         env["MALLOC_ARENA_MAX"] = arena
     sample_dir = run_dir / "samples"
@@ -388,6 +394,7 @@ def run_one(
         {
             "command": command,
             "renderMode": render_mode,
+            "transport": transport,
             "backpressure": backpressure_summary(frames),
             "statuslineWorkerCpuSeconds": statusline_cpu,
             "wallSeconds": wall,
@@ -436,6 +443,7 @@ def aggregate(scenario: str, input_hash: str, runs: list[dict[str, object]]) -> 
         "scenario": scenario,
         "inputSha256": input_hash,
         "renderMode": runs[0].get("renderMode", "fixed"),
+        "transport": runs[0].get("transport", "direct"),
         "runs": len(runs),
         "processCpuSecondsMedian": median([float(run["processCpuSeconds"]) for run in runs]),
         "wallSecondsMedian": median([float(run["wallSeconds"]) for run in runs]),
@@ -502,6 +510,14 @@ def main() -> int:
         help="fixed: one render per replay event (CPU gate); throttled: the "
         "driver's tick schedule with adaptive backpressure (separate report)",
     )
+    parser.add_argument(
+        "--transport",
+        choices=("direct", "sse"),
+        default="direct",
+        help="sse: round-trip provider events through the production SSE "
+        "decoder so frames carry sse_buffer_copies (V110-08 count runs; the "
+        "extra decode is harness cost, never part of the CPU gate)",
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -537,6 +553,7 @@ def main() -> int:
                 args.arena,
                 args.render_mode,
                 args.extension_dir.resolve(),
+                args.transport,
             )
         )
     report = aggregate(str(bundle["scenario"]), expected_hash, runs)

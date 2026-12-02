@@ -20,6 +20,24 @@ python3 scripts/v019-benchmark/run_replay.py \
   --output-dir "$OUT/smoke" \
   --repeat 2 >"$OUT/smoke.log"
 
+# V110-08: the SSE count run round-trips provider events through the
+# production decoder; the frames must equal the direct run's byte for byte
+# and carry sse_buffer_copies on the provider frames.
+python3 scripts/v019-benchmark/run_replay.py \
+  --binary "$BINARY" \
+  --bundle fixtures/v019-benchmark/bundles/smoke-text-regular.json \
+  --output-dir "$OUT/smoke-sse" \
+  --repeat 1 --transport sse >"$OUT/smoke-sse.log"
+cmp "$OUT/smoke/run-1/terminal.bytes" "$OUT/smoke-sse/run-1/terminal.bytes"
+python3 - "$OUT/smoke-sse/run-1/frames.jsonl" <<'PY'
+import json, sys
+frames = [json.loads(line) for line in open(sys.argv[1]) if line.startswith("{")]
+frames = [frame for frame in frames if frame.get("type") == "frame"]
+with_copies = [frame for frame in frames if "sse_buffer_copies" in frame]
+assert with_copies, "no frame carries sse_buffer_copies"
+assert all(frame["sse_buffer_copies"] <= 1 for frame in with_copies), with_copies[:3]
+PY
+
 # Evidence paths must not leak into the logical cwd or the frame hashes. This
 # is the stable/candidate A/B case, not merely two repeats in one directory.
 for root in cross-a cross-b; do

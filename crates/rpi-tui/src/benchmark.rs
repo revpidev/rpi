@@ -13,6 +13,10 @@
 //! all three once any of them fired); V110-06 reports `rewrapped_lines` and
 //! `materialized_line_bytes` through [`note_rewrapped_lines`] /
 //! [`note_materialized_line_bytes`] (a frame writes both once either fired).
+//! V110-08 adds the process-wide [`note_sse_buffer_copies`]: the SSE decoder
+//! runs off the render thread, so a frame writes `sse_buffer_copies` (moves
+//! of the remaining decoder buffer since the previous frame) whenever a
+//! decoder chunk was fed, absent otherwise.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -20,6 +24,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -90,8 +95,9 @@ pub(crate) fn enable_probe_for_test() {
 /// filled by V110-05; `rewrapped_lines` and `materialized_line_bytes` by
 /// V110-06 (the preview's re-wrapped lines add to `rewrapped_lines`,
 /// V110-07); `sync_traversals` is written by V110-07 on frames where a
-/// transcript sync ran (see [`note_sync_traversals`]) and is not part of
-/// this schema; `sse_buffer_copies` (V110-08) is added by its own task.
+/// transcript sync ran (see [`note_sync_traversals`]) and `sse_buffer_copies`
+/// by V110-08 on frames preceded by an SSE decoder chunk (see
+/// [`note_sse_buffer_copies`]); neither is part of this schema.
 pub const COUNT_FIELDS: [&str; 5] = [
     "active_block_lines",
     "parse_line_calls",
@@ -263,6 +269,30 @@ pub fn take_sync_traversals() -> u64 {
     SYNC_TRAVERSALS.with(std::cell::Cell::take)
 }
 
+/// Moves of the SSE decoder's remaining buffer noted since the previous
+/// frame (process-wide: the decoder runs on the stream consumer thread).
+static SSE_BUFFER_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Whether any [`note_sse_buffer_copies`] happened since the previous frame
+/// (so a chunk that moved nothing still writes a measured 0).
+static SSE_CHUNK_FED: AtomicBool = AtomicBool::new(false);
+
+/// Report the moves of the remaining decoder buffer of an SSE chunk decoded
+/// before the frame being rendered (V110-08 R4.4.1 / R1.2: O(1) per chunk —
+/// the cursor decoder moves the tail once per chunk). Several chunks may
+/// precede one frame; the counts add up and the frame writes the sum.
+pub fn note_sse_buffer_copies(count: u64) {
+    SSE_BUFFER_COPIES.fetch_add(count, Ordering::Relaxed);
+    SSE_CHUNK_FED.store(true, Ordering::Relaxed);
+}
+
+fn take_sse_buffer_copies() -> Option<u64> {
+    if SSE_CHUNK_FED.swap(false, Ordering::Relaxed) {
+        Some(SSE_BUFFER_COPIES.swap(0, Ordering::Relaxed))
+    } else {
+        None
+    }
+}
+
 fn count_fields(counts: &FrameCounts) -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::from_iter([
         (
@@ -314,6 +344,8 @@ struct FrameTiming {
     sync_ran: bool,
     /// Children the transcript height indexes examined in the frame.
     sync_traversals: Option<u64>,
+    /// SSE remaining-buffer moves noted since the previous frame (V110-08).
+    sse_buffer_copies: Option<u64>,
 }
 
 impl FrameTiming {
@@ -334,6 +366,7 @@ impl FrameTiming {
             preview: PreviewActivity::default(),
             sync_ran: false,
             sync_traversals: None,
+            sse_buffer_copies: None,
         }
     }
 }
@@ -392,6 +425,7 @@ impl Drop for FrameProbe {
             if traversals > 0 || timing.sync_ran {
                 timing.sync_traversals = Some(traversals);
             }
+            timing.sse_buffer_copies = take_sse_buffer_copies();
             record(timing);
         }
     }
@@ -515,6 +549,9 @@ fn record(frame: FrameTiming) {
         }
         if let Some(traversals) = frame.sync_traversals {
             object.insert("sync_traversals".to_owned(), serde_json::json!(traversals));
+        }
+        if let Some(copies) = frame.sse_buffer_copies {
+            object.insert("sse_buffer_copies".to_owned(), serde_json::json!(copies));
         }
         if frame.lines.touched {
             // V110-06 fields, likewise.
@@ -715,6 +752,42 @@ mod tests {
             value["sync_traversals"],
             serde_json::json!(0),
             "a sync that examined nothing writes 0"
+        );
+    }
+
+    #[test]
+    fn sse_buffer_copies_are_reported_on_frames_after_a_decoder_chunk() {
+        // V110-08: the SSE decoder's remaining-buffer moves are process-wide
+        // (the decoder runs off the render thread); a frame preceded by a
+        // chunk writes the sum (0 when the chunk moved nothing) and a frame
+        // without a chunk leaves the key absent.
+        enable_probe_for_test();
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let none: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert!(none.get("sse_buffer_copies").is_none());
+        note_sse_buffer_copies(1);
+        note_sse_buffer_copies(0);
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let value: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(value["sse_buffer_copies"], serde_json::json!(1));
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let consumed: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert!(consumed.get("sse_buffer_copies").is_none());
+        note_sse_buffer_copies(0);
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let zero: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(
+            zero["sse_buffer_copies"],
+            serde_json::json!(0),
+            "a chunk that moved nothing writes a measured 0"
         );
     }
 

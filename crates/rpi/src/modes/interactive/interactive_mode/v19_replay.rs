@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rpi_agent::messages::AgentMessage;
+use rpi_ai::api::sse::SseDecoder;
 use rpi_ai::types::{
     ApiKind, AssistantContent, AssistantMessage, AssistantRole, ImageContent,
     SharedAssistantMessage, StopReason, TextContent, ThinkingContent, ToolCall, Usage, UserContent,
@@ -19,7 +20,7 @@ use rpi_ai::types::{
 };
 use rpi_tui::test_vt::VirtualTerminal;
 use rpi_tui::tui::TuiMode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -50,6 +51,74 @@ fn replay_render_mode() -> ReplayRenderMode {
         Ok("throttled") => ReplayRenderMode::Throttled,
         _ => ReplayRenderMode::Fixed,
     }
+}
+
+/// `RPI_V19_REPLAY_SSE=1` (V110-08 count-invariant runs): every provider
+/// event (`message_start`, `text_delta`, `thinking_delta`, `tool_call_delta`,
+/// `message_end`) is first encoded as one server-sent event and decoded with
+/// the production [`SseDecoder`], the way the adapters read a provider body.
+/// The decoded event must equal the bundle event — the applied delta is
+/// byte-identical, so the frames match the non-SSE oracle — and the decoder's
+/// remaining-buffer moves are noted for the frame probe (`sse_buffer_copies`,
+/// R4.4.1 / R1.2). The extra encode/decode is harness cost and never part of
+/// the CPU gate: the fixed-cadence CPU suites run without this switch.
+fn replay_sse() -> bool {
+    std::env::var_os("RPI_V19_REPLAY_SSE").is_some()
+}
+
+/// The `data:` payload of a replay SSE event: the bundle event's fields.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SseEventPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arguments: Option<Value>,
+}
+
+/// Rounds one provider event through the SSE decoder and returns the event
+/// the adapters would see; fails the replay if the round trip changes it.
+fn through_sse(decoder: &mut SseDecoder, event: &ReplayEvent) -> Result<ReplayEvent, String> {
+    let payload = serde_json::to_string(&SseEventPayload {
+        text: event.text.clone(),
+        id: event.id.clone(),
+        name: event.name.clone(),
+        arguments: event.arguments.clone(),
+    })
+    .map_err(|error| format!("encode replay SSE event: {error}"))?;
+    let frame = format!("event: {}\ndata: {payload}\n\n", event.kind);
+    let before = decoder.buffer_copies();
+    let events = decoder
+        .feed(frame.as_bytes())
+        .map_err(|error| format!("decode replay SSE event: {error}"))?;
+    rpi_tui::benchmark::note_sse_buffer_copies(decoder.buffer_copies() - before);
+    if events.len() != 1
+        || events[0].event.as_deref() != Some(event.kind.as_str())
+        || events[0].data != payload
+    {
+        return Err(format!(
+            "SSE round trip changed the replay event {}: {events:?}",
+            event.kind
+        ));
+    }
+    let decoded: SseEventPayload = serde_json::from_str(&events[0].data)
+        .map_err(|error| format!("decode replay SSE payload: {error}"))?;
+    Ok(ReplayEvent {
+        at_ms: event.at_ms,
+        kind: event.kind.clone(),
+        text: decoded.text,
+        id: decoded.id,
+        name: decoded.name,
+        arguments: decoded.arguments,
+        result: event.result.clone(),
+        columns: event.columns,
+        rows: event.rows,
+        count: event.count,
+    })
 }
 
 /// Upper bound for driving the schedule until an input's frame is visible
@@ -532,12 +601,27 @@ async fn replay(args: &ReplayArgs, bytes: &[u8]) -> Result<Value, String> {
     let mut last_session_path = None;
     let mut samples = Vec::new();
     let mut result = Ok(());
+    let mut sse_decoder = replay_sse().then(SseDecoder::new);
 
-    for event in &bundle.events {
-        let due = started + Duration::from_millis(event.at_ms);
+    for bundle_event in &bundle.events {
+        let due = started + Duration::from_millis(bundle_event.at_ms);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         let input_started = Instant::now();
         let mut keyboard_expected = None;
+        // Provider events pass through the SSE decoder when a count run asks
+        // for it; every other event is applied as recorded.
+        let decoded_event;
+        let event: &ReplayEvent = match (&mut sse_decoder, bundle_event.kind.as_str()) {
+            (
+                Some(decoder),
+                "message_start" | "text_delta" | "thinking_delta" | "tool_call_delta"
+                | "message_end",
+            ) => {
+                decoded_event = through_sse(decoder, bundle_event)?;
+                &decoded_event
+            }
+            _ => bundle_event,
+        };
         let outcome = async {
             match event.kind.as_str() {
                 "agent_start" => ui.push(UiCommand::AgentStart),

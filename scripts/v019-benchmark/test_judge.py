@@ -144,7 +144,7 @@ class CountInvariants(unittest.TestCase):
     def test_missing_fields_are_reported_not_scored(self):
         result = judge.count_invariants(self.build({}))
         self.assertEqual(set(result["fields"].values()), {"missing"})
-        self.assertEqual(set(result["reserved"].values()), {"missing"})
+        self.assertEqual(set(result["perFrame"].values()), {"missing"})
         self.assertEqual(result["violations"], [])
 
     def test_null_fields_are_reported_not_scored(self):
@@ -184,22 +184,26 @@ class CountInvariants(unittest.TestCase):
         result = judge.count_invariants(self.build({6: {"active_block_lines": 99}}))
         self.assertEqual(result["probeDerivationMismatch"], 1)
 
-    def test_reserved_fields_are_only_reported(self):
-        result = judge.count_invariants(self.build({6: {"sync_traversals": 5}}, extra=judge.RESERVED_FIELDS))
-        self.assertEqual(result["reserved"]["sync_traversals"], "value")
-        self.assertEqual(result["reserved"]["sse_buffer_copies"], "value")
+    def test_per_frame_fields_are_judged_on_frames_with_a_value(self):
+        result = judge.count_invariants(
+            self.build({6: {"sync_traversals": 5}}, extra=judge.PER_FRAME_FIELDS)
+        )
+        self.assertEqual(result["perFrame"]["sync_traversals"], "value")
+        self.assertEqual(result["perFrame"]["sse_buffer_copies"], "value")
         self.assertEqual(result["totals"]["sync_traversals"], 5)
         self.assertEqual(result["violations"], [])
         # V110-07: the traversal count is judged on every frame with a value
         # against a constant budget.
         self.assertEqual(result["syncTraversal"]["max"], 5)
         self.assertEqual(result["syncTraversal"]["budget"], judge.SYNC_TRAVERSAL_BUDGET)
+        self.assertEqual(result["sseBufferCopies"]["max"], 0)
+        self.assertEqual(result["sseBufferCopies"]["budget"], judge.SSE_BUFFER_COPIES_BUDGET)
 
     def test_sync_traversals_over_the_budget_violate(self):
         result = judge.count_invariants(
             self.build(
                 {6: {"sync_traversals": judge.SYNC_TRAVERSAL_BUDGET + 1}},
-                extra=judge.RESERVED_FIELDS,
+                extra=judge.PER_FRAME_FIELDS,
             )
         )
         self.assertEqual(len(result["violations"]), 1)
@@ -208,6 +212,31 @@ class CountInvariants(unittest.TestCase):
             result["violations"][0]["limit"], judge.SYNC_TRAVERSAL_BUDGET
         )
         self.assertEqual(result["syncTraversal"]["max"], judge.SYNC_TRAVERSAL_BUDGET + 1)
+
+    def test_sse_buffer_copies_are_missing_outside_an_sse_suite_and_judged_within(self):
+        # V110-08: a direct suite never carries the field (reported, not
+        # scored); an `--sse` suite must carry it on the provider frames and
+        # judges each value against one move per chunk.
+        result = judge.count_invariants(self.build({}))
+        self.assertEqual(result["perFrame"]["sse_buffer_copies"], "missing")
+        self.assertEqual(result["sseBufferCopies"]["frames"], 0)
+        result = judge.count_invariants(
+            self.build({6: {"sse_buffer_copies": 1}}, extra=judge.PER_FRAME_FIELDS)
+        )
+        self.assertEqual(result["sseBufferCopies"]["max"], 1)
+        self.assertEqual(result["violations"], [])
+        result = judge.count_invariants(
+            self.build({6: {"sse_buffer_copies": 2}}, extra=judge.PER_FRAME_FIELDS)
+        )
+        self.assertEqual(result["violations"], [
+            {"sequence": 6, "field": "sse_buffer_copies", "value": 2, "limit": 1}
+        ])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path, _ = SuiteVerification().write_suite(root, transport="sse")
+            judgment = judge.judge_suite(path)
+            self.assertFalse(judgment["countsPass"], "an sse suite without the field fails closed")
+            self.assertEqual(judgment["transport"], "sse")
 
     def test_invalid_probe_value_fails_closed(self):
         with self.assertRaises(judge.JudgeError):
@@ -378,12 +407,12 @@ class JsonSafetyAndLabels(unittest.TestCase):
         self.assertIsNone(safe["c"]["d"])
         json.dumps(safe, allow_nan=False)
 
-    def test_missing_and_reserved_labels_are_rendered(self):
+    def test_missing_and_per_frame_labels_are_rendered(self):
         self.assertEqual(judge.field_label("value"), "value")
         self.assertIn(judge.MISSING, judge.field_label("missing"))
         self.assertIn(judge.MISSING, judge.field_label("null"))
-        self.assertIn(judge.RESERVED, judge.field_label("missing", reserved=True))
-        self.assertEqual(judge.field_label("value", reserved=True), "value")
+        self.assertIn(judge.NOT_IN_SUITE, judge.field_label("missing", per_frame=True))
+        self.assertEqual(judge.field_label("value", per_frame=True), "value")
 
 
 class BundleGenerators(unittest.TestCase):
