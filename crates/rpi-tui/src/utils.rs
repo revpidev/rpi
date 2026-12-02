@@ -855,7 +855,10 @@ fn extract_sgr_params(ansi_code: &str) -> Option<&str> {
 
 /// Track active ANSI SGR codes to preserve styling across line breaks
 /// (utils.ts:390-610, class `AnsiCodeTracker`).
-#[derive(Default)]
+///
+/// `Clone` (V110-07): the resumable wrap saves a snapshot of the tracker at
+/// its pause point (see [`TextWrapResume`]).
+#[derive(Default, Clone, Debug)]
 struct AnsiCodeTracker {
     // Track individual attributes separately so we can reset them specifically
     bold: bool,
@@ -1251,7 +1254,7 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
     tokens
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SegmentKind {
     Space,
     Word,
@@ -1362,75 +1365,107 @@ fn wrap_single_line(line: &str, width: usize) -> Vec<String> {
         return vec![line.to_string()];
     }
 
-    let mut wrapped: Vec<String> = Vec::new();
-    let mut tracker = AnsiCodeTracker::default();
+    let mut state = LineLoop::start();
     let tokens = split_into_tokens_with_ansi(line);
+    run_tokens(&tokens, width, &mut state);
+    finish_line(state)
+}
 
-    let mut current_line = String::new();
-    let mut current_visible_length = 0usize;
+/// The loop variables of `wrapSingleLine`'s token loop (V110-07): the lines
+/// already emitted by this input line (untrimmed; `finish_line` trims them
+/// like the original does at the end), the open output line with its visible
+/// width, and the ANSI tracker. [`run_tokens`] is the original loop body and
+/// [`TextWrapResume`] pauses and resumes it.
+#[derive(Clone, Debug)]
+struct LineLoop {
+    wrapped: Vec<String>,
+    current_line: String,
+    current_visible_length: usize,
+    tracker: AnsiCodeTracker,
+}
 
+impl LineLoop {
+    fn start() -> Self {
+        LineLoop {
+            wrapped: Vec::new(),
+            current_line: String::new(),
+            current_visible_length: 0,
+            tracker: AnsiCodeTracker::default(),
+        }
+    }
+}
+
+/// The token loop of `wrapSingleLine` (utils.ts:760-813).
+fn run_tokens(tokens: &[String], width: usize, state: &mut LineLoop) {
     for token in tokens {
-        let token_visible_length = visible_width(&token);
-        let is_whitespace = is_all_js_whitespace(&token);
+        let token_visible_length = visible_width(token);
+        let is_whitespace = is_all_js_whitespace(token);
 
         // Token itself is too long - break it character by character
         if token_visible_length > width && !is_whitespace {
-            if !current_line.is_empty() {
+            if !state.current_line.is_empty() {
                 // Add specific reset for underline only (preserves background)
-                let line_end_reset = tracker.get_line_end_reset();
+                let line_end_reset = state.tracker.get_line_end_reset();
                 if !line_end_reset.is_empty() {
-                    current_line.push_str(&line_end_reset);
+                    state.current_line.push_str(&line_end_reset);
                 }
-                wrapped.push(std::mem::take(&mut current_line));
+                state.wrapped.push(std::mem::take(&mut state.current_line));
                 // (upstream also assigns currentVisibleLength = 0 here; the
                 // value is overwritten below before being read, so it is dropped)
             }
 
             // Break long token - breakLongWord handles its own resets
-            let broken = break_long_word(&token, width, &mut tracker);
+            let broken = break_long_word(token, width, &mut state.tracker);
             for broken_line in &broken[..broken.len() - 1] {
-                wrapped.push(broken_line.clone());
+                state.wrapped.push(broken_line.clone());
             }
-            current_line = broken.last().cloned().unwrap_or_default();
-            current_visible_length = visible_width(&current_line);
+            state.current_line = broken.last().cloned().unwrap_or_default();
+            state.current_visible_length = visible_width(&state.current_line);
             continue;
         }
 
         // Check if adding this token would exceed width
-        let total_needed = current_visible_length + token_visible_length;
+        let total_needed = state.current_visible_length + token_visible_length;
 
-        if total_needed > width && current_visible_length > 0 {
+        if total_needed > width && state.current_visible_length > 0 {
             // Trim trailing whitespace, then add underline reset (not full
             // reset, to preserve background)
-            let mut line_to_wrap = trim_end_js(&current_line).to_string();
-            let line_end_reset = tracker.get_line_end_reset();
+            let mut line_to_wrap = trim_end_js(&state.current_line).to_string();
+            let line_end_reset = state.tracker.get_line_end_reset();
             if !line_end_reset.is_empty() {
                 line_to_wrap.push_str(&line_end_reset);
             }
-            wrapped.push(line_to_wrap);
+            state.wrapped.push(line_to_wrap);
             if is_whitespace {
                 // Don't start new line with whitespace
-                current_line = tracker.get_active_codes();
-                current_visible_length = 0;
+                state.current_line = state.tracker.get_active_codes();
+                state.current_visible_length = 0;
             } else {
-                current_line = tracker.get_active_codes() + &token;
-                current_visible_length = token_visible_length;
+                state.current_line = state.tracker.get_active_codes() + token;
+                state.current_visible_length = token_visible_length;
             }
         } else {
             // Add to current line
-            current_line.push_str(&token);
-            current_visible_length += token_visible_length;
+            state.current_line.push_str(token);
+            state.current_visible_length += token_visible_length;
         }
 
-        update_tracker_from_text(&token, &mut tracker);
+        update_tracker_from_text(token, &mut state.tracker);
     }
+}
 
+/// The end of `wrapSingleLine`: push the open line, keep at least one
+/// line, and trim what this input line emitted (utils.ts:813-819).
+fn finish_line(state: LineLoop) -> Vec<String> {
+    let LineLoop {
+        mut wrapped,
+        current_line,
+        ..
+    } = state;
     if !current_line.is_empty() {
         // No reset at end of final line - let caller handle it
         wrapped.push(current_line);
     }
-
-    // Trailing whitespace can cause lines to exceed the requested width
     if wrapped.is_empty() {
         wrapped.push(String::new());
     }
@@ -1461,7 +1496,38 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> V
     let mut lines: Vec<String> = Vec::new();
     let mut current_line = tracker.get_active_codes();
     let mut current_width = 0usize;
+    break_long_word_into(
+        word,
+        width,
+        &mut current_line,
+        &mut current_width,
+        tracker,
+        &mut lines,
+    );
+    if !current_line.is_empty() {
+        // No reset at end of final segment - caller handles continuation
+        lines.push(current_line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
 
+/// The grapheme loop of `breakLongWord` over `word`, continuing from an open
+/// line (`current_line`, `current_width` — the tracker's active codes and
+/// width 0 where `break_long_word` starts) and pushing every line it
+/// completes to `lines`; the remainder stays in `current_line`/`current_width`
+/// (V110-07: [`TextWrapResume`] pauses a long word here).
+#[allow(clippy::too_many_arguments)]
+fn break_long_word_into(
+    word: &str,
+    width: usize,
+    current_line: &mut String,
+    current_width: &mut usize,
+    tracker: &mut AnsiCodeTracker,
+    lines: &mut Vec<String>,
+) {
     // ANSI codes and visible content are handled differently (ANSI codes are
     // not graphemes), so walk the non-ANSI runs between the codes and
     // process each run's graphemes as it is found. This is the same pass
@@ -1483,32 +1549,22 @@ fn break_long_word(word: &str, width: usize, tracker: &mut AnsiCodeTracker) -> V
         for grapheme in word[i..end].graphemes(true) {
             let grapheme_width = visible_width(grapheme);
 
-            if current_width + grapheme_width > width {
+            if *current_width + grapheme_width > width {
                 // Add specific reset for underline only (preserves background)
                 let line_end_reset = tracker.get_line_end_reset();
                 if !line_end_reset.is_empty() {
                     current_line.push_str(&line_end_reset);
                 }
-                lines.push(std::mem::take(&mut current_line));
-                current_line = tracker.get_active_codes();
-                current_width = 0;
+                lines.push(std::mem::take(current_line));
+                *current_line = tracker.get_active_codes();
+                *current_width = 0;
             }
 
             current_line.push_str(grapheme);
-            current_width += grapheme_width;
+            *current_width += grapheme_width;
         }
         i = end;
     }
-
-    if !current_line.is_empty() {
-        // No reset at end of final segment - caller handles continuation
-        lines.push(current_line);
-    }
-
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
 }
 
 /// First byte at or after `from` where [`extract_ansi_code`] starts a code, or
@@ -1532,6 +1588,667 @@ fn next_ansi_start(text: &str, from: usize) -> usize {
         }
     }
     bytes.len()
+}
+
+/// The newline normalization of `wrapTextWithAnsi` (utils.ts:715-719): CRLF
+/// and lone CR become LF.
+fn normalize_wrap_text(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Resumable state of [`wrap_text_with_ansi`] for one growing text (V110-07
+/// R4.1.1: "只换行新增尾部").
+///
+/// The wrap is a left-to-right loop over the normalized text: every input
+/// line before the last one is closed (its output is final and the
+/// cross-line ANSI tracker is advanced past it), and the open (last) input
+/// line pauses at a breakpoint — right before its last token, or inside a
+/// long word right after its last processed grapheme — keeping the loop
+/// variables ([`LineLoop`]) and how far the text was consumed. A text that
+/// extends the consumed prefix at the same width continues from there: the
+/// paused token is re-tokenized together with the appended bytes (so a word
+/// that grows is seen whole), then every new line runs through the original
+/// loop. The output equals a full wrap of the new text —
+/// `resumed_wrap_matches_the_full_wrap` checks it against
+/// `wrap_text_with_ansi` on random append sequences — because the
+/// continuation is the same loop resumed from its own variables; the only
+/// bytes it re-reads are the ones after the pause point.
+///
+/// A width change, a non-append rewrite, or an appended character that
+/// merges with the grapheme before the pause point (a combining mark, ZWJ,
+/// variation selector, ...) falls back to a full wrap.
+#[derive(Debug, Clone)]
+pub struct TextWrapResume {
+    width: usize,
+    /// The normalized text the state describes.
+    text: String,
+    /// Final output lines of every closed input line.
+    lines: Vec<String>,
+    /// The open input line; `None` when the text ended with a newline.
+    open: Option<OpenLine>,
+    /// Cross-line tracker after the last closed input line.
+    tracker: AnsiCodeTracker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// `prefix + line` fit in one line so far: the short path of
+    /// `wrap_single_line`, which returns the line untrimmed.
+    Unstarted,
+    /// Paused right before the line's last token (a short one), which is
+    /// kept unapplied in [`OpenLine::paused`]; `consumed` is its start.
+    Tokens,
+    /// Paused inside a long word after its last processed grapheme;
+    /// `consumed` is the end of the processed input.
+    Word,
+}
+
+#[derive(Debug, Clone)]
+struct OpenLine {
+    /// Byte offset of this input line in `TextWrapResume::text`.
+    start: usize,
+    /// Bytes of the input line consumed so far (the pause offset).
+    consumed: usize,
+    /// Active codes of the previous lines, prepended to this input line by
+    /// `wrap_text_with_ansi`; empty for the first line.
+    prefix: String,
+    phase: Phase,
+    /// The loop variables at the pause point (`wrapped` holds the lines
+    /// this input line already completed, trimmed).
+    state: LineLoop,
+    /// The paused last token of [`Phase::Tokens`].
+    paused: Option<String>,
+    /// Kind of the last visible grapheme of a paused long word ([`Phase::Word`]):
+    /// the appended bytes continue the word only while their first grapheme
+    /// is of the same kind (`splitIntoTokensWithAnsi` ends a token at a kind
+    /// change and at every CJK segment, which is always a token of its own).
+    word_tail_kind: Option<TailKind>,
+}
+
+impl TextWrapResume {
+    /// Full wrap of `text` at `width` that also records the pause state.
+    /// `text` is the input of [`wrap_text_with_ansi`] (not yet normalized).
+    pub fn wrap(text: &str, width: usize) -> (Vec<String>, Self) {
+        let normalized = normalize_wrap_text(text);
+        let mut resume = TextWrapResume {
+            width,
+            text: normalized.clone(),
+            lines: Vec::new(),
+            open: None,
+            tracker: AnsiCodeTracker::default(),
+        };
+        resume.run_over_new_lines(0);
+        let lines = resume.output();
+        (lines, resume)
+    }
+
+    /// Whether `text` extends this state at the same width: the normalized
+    /// bytes up to the pause point are unchanged and the grapheme before the
+    /// pause point does not merge with the first appended character.
+    pub fn can_resume(&self, text: &str, width: usize) -> bool {
+        if width != self.width {
+            return false;
+        }
+        let normalized = normalize_wrap_text(text);
+        let consumed = match &self.open {
+            Some(open) => open.start + open.consumed,
+            None => self.text.len(),
+        };
+        if normalized.len() < consumed
+            || normalized.as_bytes()[..consumed] != self.text.as_bytes()[..consumed]
+        {
+            return false;
+        }
+        // An unterminated escape sequence anywhere in the old text (a CSI
+        // without its final byte, an OSC without BEL/ST) could be completed
+        // by the appended bytes and would then swallow the bytes the state
+        // already read as text — `extract_ansi_code` scans a CSI up to its
+        // final byte across anything in between. Such texts always take the
+        // full wrap.
+        if has_incomplete_escape(&self.text) {
+            return false;
+        }
+        // The first appended character must not merge with the last grapheme
+        // of the old text: that would re-segment the last token (its kind
+        // and width), which the state already classified.
+        let Some(next) = normalized[self.text.len()..].chars().next() else {
+            return true;
+        };
+        let Some(previous) = normalized[..self.text.len()].graphemes(true).next_back() else {
+            return true;
+        };
+        let joined = format!("{previous}{next}");
+        joined.graphemes(true).count() == 2
+    }
+
+    /// Wrap `text` by continuing from the pause point (the caller checked
+    /// [`Self::can_resume`]).
+    pub fn resume(&mut self, text: &str) -> Vec<String> {
+        let normalized = normalize_wrap_text(text);
+        let from = match &self.open {
+            Some(open) => open.start + open.consumed,
+            None => self.text.len(),
+        };
+        self.text = normalized.clone();
+        self.run_over_new_lines(from);
+        self.output()
+    }
+
+    /// Continue the open line from `from` (a byte offset into `self.text`),
+    /// close it if the text goes on with a newline, and run every further
+    /// line through the outer loop of `wrap_text_with_ansi`.
+    fn run_over_new_lines(&mut self, from: usize) {
+        let mut cursor = from;
+        if let Some(open) = self.open.take() {
+            self.open = Some(open);
+            let line_end = self.text[from..]
+                .find('\n')
+                .map_or(self.text.len(), |index| from + index);
+            self.continue_open_line(from, line_end);
+            let open = self.open.take().expect("the open line stays open");
+            if line_end < self.text.len() {
+                // The newline at `line_end` closes the line.
+                let line_start = open.start;
+                self.close_open_line(open, line_end);
+                update_tracker_from_text(&self.text[line_start..line_end], &mut self.tracker);
+                cursor = line_end + 1;
+            } else {
+                self.open = Some(open);
+                return;
+            }
+        }
+        while cursor < self.text.len() {
+            let rest = &self.text[cursor..];
+            let prefix: String = if self.lines.is_empty() {
+                String::new()
+            } else {
+                self.tracker.get_active_codes()
+            };
+            match rest.find('\n') {
+                Some(newline) => {
+                    let input_line = &rest[..newline];
+                    let wrapped_lines = wrap_single_line(&(prefix + input_line), self.width);
+                    self.lines.extend(wrapped_lines);
+                    update_tracker_from_text(input_line, &mut self.tracker);
+                    cursor += newline + 1;
+                }
+                None => {
+                    let mut open = OpenLine {
+                        start: cursor,
+                        consumed: 0,
+                        prefix,
+                        phase: Phase::Unstarted,
+                        state: LineLoop::start(),
+                        paused: None,
+                        word_tail_kind: None,
+                    };
+                    if line_fits(&open.prefix, rest, self.width) {
+                        open.consumed = rest.len();
+                    } else {
+                        let tokens = split_into_tokens_with_ansi(&(open.prefix.clone() + rest));
+                        open.phase = Phase::Tokens;
+                        let leading = open.prefix.len();
+                        self.open = Some(open);
+                        self.run_paused(tokens, cursor, leading);
+                        open = self.open.take().expect("run_paused keeps the open line");
+                    }
+                    self.open = Some(open);
+                    return;
+                }
+            }
+        }
+        // The text ends with a newline: `split('\n')` yields a trailing
+        // empty input line, which is the open line (it wraps to the active
+        // codes, or to an empty line).
+        let prefix: String = if self.lines.is_empty() {
+            String::new()
+        } else {
+            self.tracker.get_active_codes()
+        };
+        self.open = Some(OpenLine {
+            start: self.text.len(),
+            consumed: 0,
+            prefix,
+            phase: Phase::Unstarted,
+            state: LineLoop::start(),
+            paused: None,
+            word_tail_kind: None,
+        });
+    }
+
+    /// Continue the open line over `self.text[from..line_end]`.
+    fn continue_open_line(&mut self, from: usize, line_end: usize) {
+        let Some(mut open) = self.open.take() else {
+            return;
+        };
+        let width = self.width;
+        let line_start = open.start;
+        let line_rest = self.text[from..line_end].to_owned();
+        match open.phase {
+            Phase::Unstarted => {
+                let input_line = self.text[line_start..line_end].to_owned();
+                if line_fits(&open.prefix, &input_line, width) {
+                    open.consumed = input_line.len();
+                    self.open = Some(open);
+                } else {
+                    let tokens = split_into_tokens_with_ansi(&(open.prefix.clone() + &input_line));
+                    open.phase = Phase::Tokens;
+                    open.consumed = 0;
+                    let leading = open.prefix.len();
+                    self.open = Some(open);
+                    self.run_paused(tokens, line_start, leading);
+                }
+            }
+            Phase::Tokens => {
+                let tokens = split_into_tokens_with_ansi(&line_rest);
+                self.open = Some(open);
+                self.run_paused(tokens, from, 0);
+            }
+            Phase::Word => {
+                let tokens = split_into_tokens_with_ansi(&line_rest);
+                self.open = Some(open);
+                self.continue_word(tokens, from);
+            }
+        }
+    }
+
+    /// The paused token loop over `tokens` (the tokens of the input line
+    /// from `from`): every token but the last runs through [`run_tokens`];
+    /// a long last token pauses inside the word ([`Phase::Word`]), a short
+    /// one stays unapplied ([`Phase::Tokens`]) so an append can extend it.
+    ///
+    /// `leading` is the number of leading bytes of `tokens` that are not
+    /// part of the text (the active-code prefix a whole line is tokenized
+    /// with); they do not count towards `consumed`.
+    fn run_paused(&mut self, tokens: Vec<String>, from: usize, leading: usize) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let width = self.width;
+        let Some((last, head)) = tokens.split_last() else {
+            return;
+        };
+        run_tokens(head, width, &mut open.state);
+        // The prefix (if any) is the head of the first token; it is not
+        // text and does not count towards `consumed`.
+        let last_is_first = head.is_empty();
+        let head_bytes: usize =
+            head.iter().map(String::len).sum::<usize>() - if last_is_first { 0 } else { leading };
+        let (word, _trailing_codes) = split_trailing_codes(last);
+        let word_bytes = word.len() - if last_is_first { leading } else { 0 };
+        let last_visible = visible_width(word);
+        // Classified by its visible part: codes after the last grapheme
+        // are pending in a full wrap of a longer text, and an all-space
+        // token never breaks as a long word (the paused output below still
+        // applies the token with its codes, as `wrap_single_line` does).
+        if last_visible > width && !is_all_js_whitespace(word) {
+            // The long-word branch of `run_tokens`, paused after the word's
+            // last visible grapheme instead of finishing `break_long_word`.
+            // Codes after that grapheme stay unconsumed: the next append
+            // re-tokenizes them with the appended bytes, exactly as a full
+            // wrap would attach them to whatever visible character follows.
+            if !open.state.current_line.is_empty() {
+                let line_end_reset = open.state.tracker.get_line_end_reset();
+                if !line_end_reset.is_empty() {
+                    open.state.current_line.push_str(&line_end_reset);
+                }
+                open.state
+                    .wrapped
+                    .push(std::mem::take(&mut open.state.current_line));
+            }
+            let mut current_line = open.state.tracker.get_active_codes();
+            let mut current_width = 0usize;
+            break_long_word_into(
+                word,
+                width,
+                &mut current_line,
+                &mut current_width,
+                &mut open.state.tracker,
+                &mut open.state.wrapped,
+            );
+            open.state.current_line = current_line;
+            open.state.current_visible_length = current_width;
+            open.phase = Phase::Word;
+            open.paused = None;
+            open.word_tail_kind = last_visible_kind(word);
+            open.consumed = from + head_bytes + word_bytes - open.start;
+        } else {
+            open.phase = Phase::Tokens;
+            open.paused = Some(last.clone());
+            open.consumed = from + head_bytes - open.start;
+        }
+        trim_wrapped(&mut open.state.wrapped);
+    }
+
+    /// Continue a paused long word with the tokens of the rest of the input
+    /// line: a first token that extends the word (its first visible grapheme
+    /// is neither a space nor a CJK break — the two ways
+    /// `splitIntoTokensWithAnsi` ends a word) continues `break_long_word`;
+    /// otherwise the word ends as `break_long_word` ends it and the loop
+    /// takes the tokens from there.
+    fn continue_word(&mut self, tokens: Vec<String>, from: usize) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let mut tokens = tokens;
+        let mut cursor = from;
+        let tail_kind = open.word_tail_kind;
+        let continuation = tokens.first().and_then(|first| {
+            continues_word(first, tail_kind).then(|| {
+                let (word, trailing_codes) = split_trailing_codes(first);
+                (word.to_owned(), trailing_codes.len())
+            })
+        });
+        if let Some((word, trailing_codes)) = continuation {
+            // Only the visible part of the continuation is consumed; codes
+            // after its last grapheme wait for the next append (see
+            // `run_paused`).
+            if word.is_empty() {
+                return;
+            }
+            break_long_word_into(
+                &word,
+                self.width,
+                &mut open.state.current_line,
+                &mut open.state.current_visible_length,
+                &mut open.state.tracker,
+                &mut open.state.wrapped,
+            );
+            cursor += word.len();
+            open.consumed = cursor - open.start;
+            tokens.remove(0);
+            trim_wrapped(&mut open.state.wrapped);
+            if tokens.is_empty() || trailing_codes != 0 {
+                return;
+            }
+        }
+        end_word(&mut open.state);
+        open.phase = Phase::Tokens;
+        self.run_paused(tokens, cursor, 0);
+    }
+
+    /// The line closes: apply the paused token / end the word as the loop
+    /// would, finish the line like `wrap_single_line` and keep its lines.
+    fn close_open_line(&mut self, open: OpenLine, line_end: usize) {
+        let width = self.width;
+        let mut open = open;
+        match open.phase {
+            Phase::Unstarted => {
+                // The short path returns the line untrimmed.
+                let input_line = &self.text[open.start..open.start + open.consumed];
+                self.lines.push(format!("{}{}", open.prefix, input_line));
+            }
+            Phase::Tokens => {
+                if let Some(paused) = open.paused.take() {
+                    run_tokens(std::slice::from_ref(&paused), width, &mut open.state);
+                }
+                self.lines.extend(finish_line(open.state));
+            }
+            Phase::Word => {
+                // The codes after the word's last grapheme (left unconsumed
+                // for the next append) are appended as `break_long_word`
+                // would, then the line finishes.
+                open.state
+                    .current_line
+                    .push_str(&self.text[open.start + open.consumed..line_end]);
+                end_word(&mut open.state);
+                self.lines.extend(finish_line(open.state));
+            }
+        }
+        self.open = None;
+    }
+
+    /// The current output: the closed lines, then the open line as
+    /// `wrap_single_line` would emit it right now.
+    fn output(&self) -> Vec<String> {
+        let mut result = self.lines.clone();
+        match &self.open {
+            None => {
+                if result.is_empty() {
+                    result.push(String::new());
+                }
+            }
+            Some(open) => match open.phase {
+                Phase::Unstarted => {
+                    let input_line = &self.text[open.start..];
+                    result.push(format!("{}{}", open.prefix, input_line));
+                }
+                _ => result.extend(open_output(
+                    open,
+                    self.width,
+                    &self.text[open.start + open.consumed..],
+                )),
+            },
+        }
+        result
+    }
+}
+
+/// The short path of `wrap_single_line` for a line that carries a prefix of
+/// active codes.
+fn line_fits(prefix: &str, line: &str, width: usize) -> bool {
+    let visible_length = if prefix.is_empty() {
+        visible_width(line)
+    } else {
+        visible_width(&format!("{prefix}{line}"))
+    };
+    visible_length <= width
+}
+
+/// `wrap_single_line` trims every line it emits at the end; the open line's
+/// completed lines are trimmed as soon as they are complete.
+fn trim_wrapped(wrapped: &mut [String]) {
+    for line in wrapped.iter_mut() {
+        *line = trim_end_js(line).to_string();
+    }
+}
+
+/// Whether `text` contains an ESC byte that does not start a complete code
+/// (see [`TextWrapResume::can_resume`]).
+fn has_incomplete_escape(text: &str) -> bool {
+    let mut i = 0;
+    while let Some(offset) = text[i..].find('\x1b') {
+        let position = i + offset;
+        match extract_ansi_code(text, position) {
+            Some(ansi) => i = position + ansi.length,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Split a token into its visible part and the ANSI codes after its last
+/// visible grapheme. Codes at the end of a text are pending in
+/// `splitIntoTokensWithAnsi` — a full wrap of a longer text attaches them to
+/// the next visible character, whatever token that lands in — so the
+/// resumable wrap never consumes them.
+fn split_trailing_codes(token: &str) -> (&str, &str) {
+    let mut visible_end = 0;
+    let mut i = 0;
+    while i < token.len() {
+        if let Some(ansi) = extract_ansi_code(token, i) {
+            i += ansi.length;
+            continue;
+        }
+        i = next_ansi_start(token, i);
+        visible_end = i;
+    }
+    (&token[..visible_end], &token[visible_end..])
+}
+
+/// `splitIntoTokensWithAnsi`'s kind of a visible grapheme: a CJK segment is
+/// a token of its own, spaces and everything else group by kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TailKind {
+    Space,
+    Word,
+    Cjk,
+}
+
+/// Whether `token` continues a paused long word: a token made of codes only
+/// continues it; otherwise its first visible grapheme must not be a CJK
+/// segment, the word must not have ended on one, and the two must be of the
+/// same kind (`space` or `word`) — the ways `splitIntoTokensWithAnsi` ends
+/// a token.
+fn continues_word(token: &str, tail_kind: Option<TailKind>) -> bool {
+    let mut i = 0;
+    while let Some(ansi) = extract_ansi_code(token, i) {
+        i += ansi.length;
+    }
+    let Some(grapheme) = token[i..].graphemes(true).next() else {
+        return true;
+    };
+    match (visible_kind(grapheme), tail_kind) {
+        (TailKind::Cjk, _) | (_, Some(TailKind::Cjk)) | (_, None) => false,
+        (kind, Some(tail)) => kind == tail,
+    }
+}
+
+/// `splitIntoTokensWithAnsi`'s segment kind of a visible grapheme.
+fn visible_kind(grapheme: &str) -> TailKind {
+    if grapheme == " " {
+        TailKind::Space
+    } else if cjk_break_regex(grapheme) {
+        TailKind::Cjk
+    } else {
+        TailKind::Word
+    }
+}
+
+/// Kind of the last visible grapheme of `word` (None when it has none).
+fn last_visible_kind(word: &str) -> Option<TailKind> {
+    let mut i = 0;
+    let mut last = None;
+    while i < word.len() {
+        if let Some(ansi) = extract_ansi_code(word, i) {
+            i += ansi.length;
+            continue;
+        }
+        let end = next_ansi_start(word, i);
+        if let Some(grapheme) = word[i..end].graphemes(true).next_back() {
+            last = Some(visible_kind(grapheme));
+        }
+        i = end;
+    }
+    last
+}
+
+/// The end of a long word: `break_long_word`'s final push followed by
+/// `run_tokens` taking its last element as the open line — a word whose last
+/// line is exactly full leaves that line open instead.
+fn end_word(state: &mut LineLoop) {
+    if state.current_line.is_empty()
+        && let Some(last) = state.wrapped.pop()
+    {
+        state.current_line = last;
+    }
+    state.current_visible_length = visible_width(&state.current_line);
+}
+
+/// The lines of a tokenized open line: what `finish_line` would return for
+/// the line's loop state right now, computed without consuming the pause
+/// point (the paused token is applied on a copy of the small state).
+fn open_output(open: &OpenLine, width: usize, rest: &str) -> Vec<String> {
+    let mut state = LineLoop {
+        wrapped: Vec::new(),
+        current_line: open.state.current_line.clone(),
+        current_visible_length: open.state.current_visible_length,
+        tracker: open.state.tracker.clone(),
+    };
+    let mut result = open.state.wrapped.clone();
+    match open.phase {
+        Phase::Tokens => {
+            if let Some(paused) = &open.paused {
+                run_tokens(std::slice::from_ref(paused), width, &mut state);
+            }
+        }
+        Phase::Word => {
+            end_word(&mut state);
+            // Codes after the word's last grapheme were left unconsumed;
+            // `break_long_word` would have appended them to its open line.
+            state.current_line.push_str(rest);
+        }
+        Phase::Unstarted => {}
+    }
+    for line in state.wrapped {
+        result.push(trim_end_js(&line).to_string());
+    }
+    if !state.current_line.is_empty() {
+        result.push(trim_end_js(&state.current_line).to_string());
+    }
+    if result.is_empty() {
+        result.push(String::new());
+    }
+    result
+}
+
+/// Shared append-wrap state for a `Text` whose text grows by appends while
+/// it streams (V110-07): owned by the renderer that rebuilds the component
+/// on every update, attached with `Text::new_with_wrap_state`.
+///
+/// Every wrap goes through [`TextWrapResume`]: a text that extends the
+/// previous one at the same width resumes from the pause point, anything
+/// else is a full wrap that restarts the state.
+#[derive(Debug, Default)]
+pub struct TextWrapState {
+    resume: std::sync::Mutex<Option<TextWrapResume>>,
+}
+
+/// Result of [`TextWrapState::wrap`].
+pub struct WrappedText {
+    pub lines: Vec<String>,
+    /// `true` when the lines came from the resumable path.
+    pub resumed: bool,
+    /// Lines the continuation laid out again: the open line plus every line
+    /// it completed (the preview's share of the `rewrapped_lines` probe).
+    pub rewrapped_lines: u64,
+}
+
+impl TextWrapState {
+    /// Wrap `text` (the input of [`wrap_text_with_ansi`]) at `width`.
+    pub fn wrap(&self, text: &str, width: usize) -> WrappedText {
+        let mut guard = self
+            .resume
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // A CR payload falls back to the whole-line path (R4.1 R2): the
+        // normalized-prefix check would be sound for it, but the resume is
+        // opt-in for plain appends only.
+        if let Some(resume) = guard.as_mut()
+            && !text.contains('\r')
+            && resume.can_resume(text, width)
+        {
+            let before = completed_lines(resume);
+            let lines = resume.resume(text);
+            let after = completed_lines(resume);
+            return WrappedText {
+                lines,
+                resumed: true,
+                rewrapped_lines: after.saturating_sub(before) + 1,
+            };
+        }
+        let (lines, resume) = TextWrapResume::wrap(text, width);
+        *guard = Some(resume);
+        WrappedText {
+            lines,
+            resumed: false,
+            rewrapped_lines: 0,
+        }
+    }
+}
+
+/// Completed output lines of a state (closed lines plus the open line's).
+fn completed_lines(resume: &TextWrapResume) -> u64 {
+    let open = resume.lines.len()
+        + resume
+            .open
+            .as_ref()
+            .map_or(0, |open| open.state.wrapped.len());
+    open as u64
 }
 
 /// Apply background color to a line, padding to full width (utils.ts:914-923,
@@ -6596,6 +7313,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Random append sequences: the resumable wrap (resume whenever the
+    /// state accepts the append, full wrap otherwise) yields the same lines
+    /// as `wrap_text_with_ansi` on the whole text at every step, for text
+    /// with words, spaces, CJK, emoji clusters, combining marks, codes,
+    /// newlines and long single words at every width.
+    #[test]
+    fn resumed_wrap_matches_the_full_wrap() {
+        let pieces: [&str; 30] = [
+            "a",
+            "bc",
+            "word",
+            "longerword",
+            " ",
+            "  ",
+            "   ",
+            "\n",
+            "\n\n",
+            " \n",
+            "é",
+            "e\u{301}",
+            "中",
+            "日本語",
+            "ｶ",
+            "Ａ",
+            "👍",
+            "👍🏽",
+            "🇯🇵",
+            "\u{200d}👍",
+            "\u{fe0f}",
+            "。",
+            "\x1b[31m",
+            "\x1b[1;4m",
+            "\x1b[0m",
+            "\x1b[38;2;1;2;3m",
+            "\x1b[31",
+            "\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "                                  ",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let widths = [1usize, 2, 3, 5, 8, 13, 21, 40, 80];
+        for case in 0..12_000 {
+            let width = widths[(next() as usize) % widths.len()];
+            let steps = 1 + (next() % 12) as usize;
+            let mut text = String::new();
+            let wrap_state = TextWrapState::default();
+            let mut resumes = 0usize;
+            let mut fulls = 0usize;
+            for _ in 0..steps {
+                let pool: &[&str] = if next() % 3 == 0 {
+                    &pieces[21..29]
+                } else {
+                    &pieces
+                };
+                let piece = pool[(next() % pool.len() as u64) as usize];
+                text.push_str(piece);
+                let expected = wrap_text_with_ansi(&text, width);
+                let wrapped = wrap_state.wrap(&text, width);
+                assert!(
+                    wrapped.lines == expected,
+                    "case {case} width {width} resumed {} text {text:?}\n  expected {expected:?}\n  actual   {:?}",
+                    wrapped.resumed,
+                    wrapped.lines
+                );
+                if wrapped.resumed {
+                    resumes += 1;
+                } else {
+                    fulls += 1;
+                }
+                assert!(wrapped.rewrapped_lines <= expected.len() as u64);
+            }
+            let _ = (resumes, fulls);
+            // A different width is a full wrap that still matches.
+            let other = widths[(next() as usize) % widths.len()];
+            assert_eq!(
+                wrap_state.wrap(&text, other).lines,
+                wrap_text_with_ansi(&text, other),
+                "case {case} width {other} text {text:?}"
+            );
+        }
+    }
+
+    /// The `long-arguments` shape: one word that grows by appends resumes
+    /// every step, re-wraps only the open line, and matches the full wrap.
+    #[test]
+    fn growing_single_word_resumes_every_step() {
+        let width = 80usize;
+        let wrap_state = TextWrapState::default();
+        let mut text = String::new();
+        let mut resumed_steps = 0usize;
+        for step in 0..200 {
+            text.push_str(&"x".repeat(257));
+            let expected = wrap_text_with_ansi(&text, width);
+            let wrapped = wrap_state.wrap(&text, width);
+            assert_eq!(wrapped.lines, expected, "step {step}");
+            if step > 0 {
+                assert!(wrapped.resumed, "step {step} resumes");
+                // The open line plus the lines the 257 appended bytes
+                // completed (about three): never proportional to the text.
+                assert!(
+                    wrapped.rewrapped_lines <= 257 / width as u64 + 2,
+                    "step {step}: {}",
+                    wrapped.rewrapped_lines
+                );
+                resumed_steps += 1;
+            }
+        }
+        assert_eq!(resumed_steps, 199);
+        assert_eq!(
+            wrap_state.wrap(&format!("{text}\nnext"), width).lines,
+            wrap_text_with_ansi(&format!("{text}\nnext"), width)
+        );
+        // A non-append rewrite restarts the state.
+        let rewritten = format!("y{}", &text[1..]);
+        assert!(!wrap_state.wrap(&rewritten, width).resumed);
+        assert_eq!(
+            wrap_state.wrap(&rewritten, width).lines,
+            wrap_text_with_ansi(&rewritten, width)
+        );
+        // A combining mark that merges with the last grapheme falls back.
+        let merged = format!("{rewritten}\u{301}");
+        assert!(!wrap_state.wrap(&merged, width).resumed);
+        assert_eq!(
+            wrap_state.wrap(&merged, width).lines,
+            wrap_text_with_ansi(&merged, width)
+        );
     }
 
     /// The pre-V110-07 `sliceWithWidth` (per-byte ANSI scan + one

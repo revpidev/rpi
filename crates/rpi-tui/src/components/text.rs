@@ -8,9 +8,10 @@
 //!   of the upstream TS `(text: string) => string` type.
 
 use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex};
 
 use crate::tui::Component;
-use crate::utils::{apply_background_to_line, visible_width, wrap_text_with_ansi};
+use crate::utils::{TextWrapState, apply_background_to_line, visible_width, wrap_text_with_ansi};
 
 /// Color callback type, mirroring the upstream TS `(text: string) => string`
 /// functions (e.g. `chalk.cyan`).
@@ -30,6 +31,10 @@ pub struct Text {
     revision: Cell<u64>,
     /// Process-unique instance id (V19-06).
     instance_id: u64,
+    /// Shared append-wrap state (V110-07 R4.1.1): set by
+    /// [`Text::new_with_wrap_state`] for a text that grows by appends while
+    /// it streams; `None` keeps the whole-text wrap.
+    wrap_state: Option<Arc<Mutex<TextWrapState>>>,
 }
 
 struct TextCache {
@@ -45,6 +50,25 @@ impl Text {
         padding_y: usize,
         custom_bg_fn: Option<ColorFn>,
     ) -> Self {
+        Self::new_with_wrap_state(text, padding_x, padding_y, custom_bg_fn, None)
+    }
+
+    /// `Text::new` with a shared append-wrap state (V110-07 R4.1.1). The
+    /// owner keeps the state across the per-update rebuilds of a streaming
+    /// preview component (tool-call previews are rebuilt on every update,
+    /// T17), so a text that extends the previous one at the same width only
+    /// wraps its new tail: a growing 25–41 KiB single-line `write` preview
+    /// re-wraps its open line instead of the whole text. The output is
+    /// byte-identical to the whole-text wrap (`resumed_wrap_matches_the_full_wrap`);
+    /// a non-append rewrite, a width change or a CR payload wraps the whole
+    /// text and restarts the state.
+    pub fn new_with_wrap_state(
+        text: impl Into<String>,
+        padding_x: usize,
+        padding_y: usize,
+        custom_bg_fn: Option<ColorFn>,
+        wrap_state: Option<Arc<Mutex<TextWrapState>>>,
+    ) -> Self {
         Self {
             text: text.into(),
             padding_x,
@@ -53,7 +77,13 @@ impl Text {
             cache: RefCell::new(None),
             revision: Cell::new(0),
             instance_id: crate::tui::next_cache_instance_id(),
+            wrap_state,
         }
+    }
+
+    /// The shared append-wrap state, if any (V110-07).
+    pub fn wrap_state(&self) -> Option<&Arc<Mutex<TextWrapState>>> {
+        self.wrap_state.as_ref()
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
@@ -124,8 +154,22 @@ impl Text {
         // Calculate content width (subtract left/right margins)
         let content_width = width.saturating_sub(padding_x * 2).max(1);
 
-        // Wrap text (this preserves ANSI codes but does NOT pad)
-        let wrapped_lines = wrap_text_with_ansi(&normalized_text, content_width);
+        // Wrap text (this preserves ANSI codes but does NOT pad). A text
+        // with a shared append-wrap state resumes from its previous wrap
+        // when it only grew (V110-07); the resumed lines are the same bytes.
+        let wrapped_lines = match &self.wrap_state {
+            Some(state) => {
+                let wrapped = state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .wrap(&normalized_text, content_width);
+                if wrapped.resumed {
+                    crate::benchmark::note_preview_rewrapped_lines(wrapped.rewrapped_lines);
+                }
+                wrapped.lines
+            }
+            None => wrap_text_with_ansi(&normalized_text, content_width),
+        };
 
         // Add margins and background to each line
         let left_margin = " ".repeat(padding_x);
@@ -380,5 +424,48 @@ mod tests {
 
         text.invalidate();
         assert!(text.cache_revision().expect("revision") > fourth);
+    }
+
+    #[test]
+    fn wrap_state_resumes_a_growing_text_and_matches_the_whole_text_wrap() {
+        // V110-07 R4.1.1: a Text rebuilt on every update with a shared wrap
+        // state renders the same bytes as a fresh Text without one, and the
+        // resumed frames re-wrap only the open line (the probe counter stays
+        // bounded by the appended bytes, not the text length).
+        let state = Arc::new(Mutex::new(TextWrapState::default()));
+        let mut text = String::from("write /tmp/f.txt\n\n");
+        for step in 0..120 {
+            text.push_str(&"z".repeat(300));
+            let resumed =
+                Text::new_with_wrap_state(text.clone(), 0, 0, None, Some(Arc::clone(&state)));
+            let whole = Text::new(text.clone(), 0, 0, None);
+            let before = crate::benchmark::take_preview_rewrapped_lines();
+            assert_eq!(resumed.render(80), whole.render(80), "step {step}");
+            let rewrapped = crate::benchmark::take_preview_rewrapped_lines();
+            let _ = before;
+            if step == 0 {
+                assert_eq!(rewrapped, 0);
+            } else {
+                assert!(rewrapped <= 300 / 80 + 2, "step {step}: {rewrapped}");
+            }
+        }
+        // A width change is a full wrap that still matches; so is a rewrite.
+        let text2 = format!("{text} tail");
+        assert_eq!(
+            Text::new_with_wrap_state(text2.clone(), 0, 0, None, Some(Arc::clone(&state)))
+                .render(40),
+            Text::new(text2.clone(), 0, 0, None).render(40)
+        );
+        assert_eq!(
+            Text::new_with_wrap_state(
+                text2.replace('z', "q"),
+                0,
+                0,
+                None,
+                Some(Arc::clone(&state))
+            )
+            .render(80),
+            Text::new(text2.replace('z', "q"), 0, 0, None).render(80)
+        );
     }
 }

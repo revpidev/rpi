@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use rpi_tui::components::text::Text;
 use rpi_tui::tui::Component;
-use rpi_tui::utils::{truncate_to_width, visible_width, wrap_text_with_ansi};
+use rpi_tui::utils::{TextWrapState, truncate_to_width, visible_width, wrap_text_with_ansi};
 use serde_json::Value;
 
 use super::render_utils::{ToolTimerState, invalid_arg_text, str_value};
@@ -49,6 +49,10 @@ pub struct BashRenderState {
     timer: ToolTimerState,
     /// rpi#78 A4/0.3: incremental styling for the 100 ms partial snapshots.
     output: Mutex<BashOutputCache>,
+    /// Resumable wrap of the `$ command` call line (V110-07 R4.1.1): a
+    /// command that streams in grows by appends, so only its open line is
+    /// re-wrapped while the argument arrives.
+    wrap_state: Arc<Mutex<TextWrapState>>,
 }
 
 /// Per-call output styling + visual-line cache.
@@ -379,11 +383,12 @@ impl ToolDefinition for BashToolRenderer {
         // bash.ts:463-467: first render after execution start records
         // `startedAt` (and resets `endedAt`).
         state.timer.start(context.execution_started);
-        Some(Box::new(Text::new(
+        Some(Box::new(Text::new_with_wrap_state(
             format_bash_call(args, theme),
             0,
             0,
             None,
+            Some(Arc::clone(&state.wrap_state)),
         )))
     }
 
@@ -959,5 +964,47 @@ mod tests {
         // the cache path.
         let _ = state;
         assert_eq!(render(80), render(0));
+    }
+
+    /// V110-07 R4.1.1: a `command` argument that grows by appends wraps
+    /// incrementally — the same bytes as the whole-text path at every step,
+    /// and the lines laid out again per step stay bounded by the appended
+    /// bytes (the open line plus the lines they complete).
+    #[test]
+    fn growing_command_argument_resumes_the_wrap_byte_identically() {
+        let theme = theme();
+        let state = RendererStateSlot::default();
+        let renderer = BashToolRenderer;
+        let mut ctx = context(&state);
+        ctx.args_complete = false;
+        let mut command = String::new();
+        rpi_tui::benchmark::take_preview_rewrapped_lines();
+        for step in 0..80 {
+            command.push_str(&format!("echo{step} "));
+            command.push_str(&"y".repeat(100));
+            ctx.args = json!({"command": command});
+            let incremental = renderer
+                .render_call(&ctx.args, &theme, &ctx)
+                .expect("call component")
+                .render(80);
+            let fresh = RendererStateSlot::default();
+            let mut whole_ctx = context(&fresh);
+            whole_ctx.args_complete = false;
+            whole_ctx.args = ctx.args.clone();
+            let whole = renderer
+                .render_call(&whole_ctx.args, &theme, &whole_ctx)
+                .expect("call component")
+                .render(80);
+            assert_eq!(incremental, whole, "step {step}");
+            let rewrapped = rpi_tui::benchmark::take_preview_rewrapped_lines();
+            if step > 0 {
+                // 106 appended bytes complete at most two 80-column lines,
+                // plus the open line.
+                assert!(
+                    rewrapped <= 106 / 80 + 2,
+                    "step {step}: {rewrapped} lines re-wrapped"
+                );
+            }
+        }
     }
 }

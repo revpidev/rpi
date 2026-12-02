@@ -88,7 +88,8 @@ pub(crate) fn enable_probe_for_test() {
 /// The R1.2 counter keys of each frame record, in report order (design §5.5).
 /// `active_block_lines`, `parse_line_calls` and `highlight_fallbacks` are
 /// filled by V110-05; `rewrapped_lines` and `materialized_line_bytes` by
-/// V110-06. `sync_traversals` is written by V110-07 on frames where a
+/// V110-06 (the preview's re-wrapped lines add to `rewrapped_lines`,
+/// V110-07); `sync_traversals` is written by V110-07 on frames where a
 /// transcript sync ran (see [`note_sync_traversals`]) and is not part of
 /// this schema; `sse_buffer_copies` (V110-08) is added by its own task.
 pub const COUNT_FIELDS: [&str; 5] = [
@@ -111,7 +112,9 @@ pub struct FrameCounts {
     pub highlight_fallbacks: Option<u64>,
     /// Complete lines of the active code block this frame wrapped or padded
     /// again although their width/style generation was unchanged (a width or
-    /// style change lays every line out again and is not counted).
+    /// style change lays every line out again and is not counted), plus
+    /// (V110-07) the open line and the completed lines a resumable preview
+    /// wrap laid out again after its pause point.
     pub rewrapped_lines: Option<u64>,
     /// Bytes of rendered lines deep-copied on the internal layout path to
     /// assemble frame and block line sets. The one owning copy of the
@@ -198,6 +201,43 @@ pub fn note_materialized_line_bytes(bytes: u64) {
     });
 }
 
+/// V110-07 preview activity accumulated over one frame by
+/// [`note_preview_rewrapped_lines`]: the resumable wrap of a streaming
+/// tool-call preview (`Text::new_with_wrap_state`) counts the open line plus
+/// every line the appended bytes completed. Reported through the
+/// `rewrapped_lines` key — bounded by the appended lines plus one, never by
+/// the text length — and written as a measured value only when a resumed wrap
+/// happened in the frame; `materialized_line_bytes` is left to V110-06.
+#[derive(Debug, Default, Clone, Copy)]
+struct PreviewActivity {
+    rewrapped_lines: u64,
+    touched: bool,
+}
+
+/// Report lines the resumable preview wrap laid out again in the frame being
+/// rendered (V110-07 R4.1.1: the open line plus the lines the appended bytes
+/// completed).
+pub fn note_preview_rewrapped_lines(count: u64) {
+    PREVIEW_REWRAPPED_LINES.with(|total| total.set(total.get() + count));
+    with_frame(|frame, _| {
+        frame.preview.rewrapped_lines += count;
+        frame.preview.touched = true;
+    });
+}
+
+thread_local! {
+    /// Cumulative count of preview lines re-wrapped by resumed wraps on this
+    /// thread, read by the renderer count-invariant tests of the `rpi` crate
+    /// (the frame probe itself is only active inside a frame).
+    static PREVIEW_REWRAPPED_LINES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The preview lines re-wrapped by resumed wraps on this thread since the
+/// last call (V110-07 R4.1 count invariant; test support, inert otherwise).
+pub fn take_preview_rewrapped_lines() -> u64 {
+    PREVIEW_REWRAPPED_LINES.with(std::cell::Cell::take)
+}
+
 /// Report how many direct children the transcript height indexes examined
 /// in the frame being rendered (V110-07 R4.3.1 / R1.2: the count grows with
 /// the children that changed — nested documents and untrusted blocks on
@@ -268,6 +308,8 @@ struct FrameTiming {
     highlight: HighlightActivity,
     /// V110-06 line-cache and assembly activity (see [`LineActivity`]).
     lines: LineActivity,
+    /// V110-07 preview wrap activity (see [`PreviewActivity`]).
+    preview: PreviewActivity,
     /// Whether a transcript sync ran in the frame (V110-07).
     sync_ran: bool,
     /// Children the transcript height indexes examined in the frame.
@@ -289,6 +331,7 @@ impl FrameTiming {
             counts: FrameCounts::default(),
             highlight: HighlightActivity::default(),
             lines: LineActivity::default(),
+            preview: PreviewActivity::default(),
             sync_ran: false,
             sync_traversals: None,
         }
@@ -484,6 +527,17 @@ fn record(frame: FrameTiming) {
                 serde_json::json!(frame.lines.materialized_line_bytes),
             );
         }
+        if frame.preview.touched {
+            // V110-07: the preview's re-wrapped lines add to the same key
+            // (the code-block and preview paths never meet in one frame of
+            // the suite, and a sum stays within the shared budget).
+            let rewrapped = object
+                .get("rewrapped_lines")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                + frame.preview.rewrapped_lines;
+            object.insert("rewrapped_lines".to_owned(), serde_json::json!(rewrapped));
+        }
     }
     #[cfg(test)]
     LAST_FRAME_EVENT.with(|slot| *slot.borrow_mut() = Some(event.to_string()));
@@ -608,6 +662,29 @@ mod tests {
                 .unwrap();
         assert_eq!(value["rewrapped_lines"], serde_json::json!(4));
         assert_eq!(value["materialized_line_bytes"], serde_json::json!(1264));
+    }
+
+    #[test]
+    fn preview_activity_reports_through_rewrapped_lines() {
+        // V110-07: a resumed preview wrap writes `rewrapped_lines` (the
+        // open line plus the completed lines) and leaves the V110-06
+        // `materialized_line_bytes` field `null` when no Markdown reported.
+        enable_probe_for_test();
+        let probe = FrameProbe::new("regular");
+        note_preview_rewrapped_lines(2);
+        drop(probe);
+        let value: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(value["rewrapped_lines"], serde_json::json!(2));
+        assert_eq!(value["materialized_line_bytes"], serde_json::Value::Null);
+        let probe = FrameProbe::new("regular");
+        note_rewrapped_lines(1);
+        note_preview_rewrapped_lines(4);
+        drop(probe);
+        let value: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(value["rewrapped_lines"], serde_json::json!(5));
+        assert_eq!(value["materialized_line_bytes"], serde_json::json!(0));
     }
 
     #[test]

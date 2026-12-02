@@ -20,10 +20,11 @@
 //!   and print `Successfully wrote N bytes` (upstream write/edit show no
 //!   result line on success).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rpi_tui::components::text::Text;
 use rpi_tui::tui::{Component, Container};
+use rpi_tui::utils::TextWrapState;
 use serde_json::Value;
 
 use super::render_utils::{normalize_display_text, render_tool_path, replace_tabs, str_value};
@@ -87,6 +88,11 @@ pub struct WriteRenderState {
     /// Reuses the whole-file highlighting of a completed call across update
     /// and expand/collapse renders (V19-04 FR-D, upstream `CodeHighlighter`).
     highlighter: CodeHighlighter,
+    /// Resumable wrap of the call preview (V110-07 R4.1.1): the call
+    /// component is rebuilt on every update (T17), so the "wrapped up to
+    /// byte X" cursor lives here; a content that only grew re-wraps its
+    /// open line instead of the 25–41 KiB single-line preview.
+    wrap_state: Arc<Mutex<TextWrapState>>,
 }
 
 /// `highlightSingleLine` (write.ts:65-68): `highlightCode(line, lang)[0] ?? ""`.
@@ -474,7 +480,7 @@ impl ToolDefinition for WriteToolRenderer {
                 context.args_complete || context.expanded,
             );
         }
-        Some(Box::new(Text::new(
+        Some(Box::new(Text::new_with_wrap_state(
             format_write_call_with(
                 args,
                 context.expanded,
@@ -486,6 +492,7 @@ impl ToolDefinition for WriteToolRenderer {
             0,
             0,
             None,
+            Some(Arc::clone(&state.wrap_state)),
         )))
     }
 
@@ -1315,6 +1322,71 @@ mod tests {
             highlight_call_count(),
             calls,
             "unchanged completed content must not re-run syntect"
+        );
+    }
+
+    /// V110-07 R4.1.1: a single-line `content` that grows by appends is
+    /// wrapped incrementally — every frame's bytes equal the whole-text wrap
+    /// of the same content, and the lines laid out again per frame stay
+    /// bounded by the appended bytes (never by the content length). The
+    /// `long-arguments` replay shape: 160 deltas of 257 bytes, 41 KiB.
+    #[test]
+    fn growing_single_line_preview_resumes_the_wrap_byte_identically() {
+        let theme = theme();
+        let state = RendererStateSlot::default();
+        let renderer = WriteToolRenderer;
+        let mut ctx = context(&state);
+        ctx.args_complete = false;
+        let mut content = String::new();
+        let mut resumed_frames = 0usize;
+        rpi_tui::benchmark::take_preview_rewrapped_lines();
+        for step in 0..160 {
+            content.push_str(&"x".repeat(257));
+            ctx.args = json!({"path": "/tmp/rpi-v19-replay.txt", "content": content});
+            let incremental = renderer
+                .render_call(&ctx.args, &theme, &ctx)
+                .expect("call component")
+                .render(80);
+            // The whole-text path: a fresh state slot per frame.
+            let fresh = RendererStateSlot::default();
+            let mut whole_ctx = context(&fresh);
+            whole_ctx.args_complete = false;
+            whole_ctx.args = ctx.args.clone();
+            let whole = renderer
+                .render_call(&whole_ctx.args, &theme, &whole_ctx)
+                .expect("call component")
+                .render(80);
+            assert_eq!(incremental, whole, "step {step}");
+            let rewrapped = rpi_tui::benchmark::take_preview_rewrapped_lines();
+            if step == 0 {
+                assert_eq!(rewrapped, 0, "the first frame is a full wrap");
+            } else {
+                resumed_frames += 1;
+                // 257 appended bytes complete about three 80-column lines
+                // plus the open line; the whole 41 KiB is never re-wrapped.
+                assert!(
+                    rewrapped <= 257 / 80 + 2,
+                    "step {step}: {rewrapped} preview lines re-wrapped"
+                );
+            }
+        }
+        assert_eq!(resumed_frames, 159);
+        // The completed call (argsComplete) and the expanded view keep the
+        // whole-text bytes.
+        ctx.args_complete = true;
+        let completed = renderer
+            .render_call(&ctx.args, &theme, &ctx)
+            .expect("call component")
+            .render(80);
+        let fresh = RendererStateSlot::default();
+        let mut whole_ctx = context(&fresh);
+        whole_ctx.args = ctx.args.clone();
+        assert_eq!(
+            completed,
+            renderer
+                .render_call(&whole_ctx.args, &theme, &whole_ctx)
+                .expect("call component")
+                .render(80)
         );
     }
 }
