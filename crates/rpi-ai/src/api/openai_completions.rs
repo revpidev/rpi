@@ -2968,7 +2968,8 @@ async fn run(
         &grammar_tool_input_properties,
         compat.supports_finish_reason,
     );
-    let mut decoder = SseDecoder::new();
+    // Raw lines are never reported on this path (R4.4.1): no copy per line.
+    let mut decoder = SseDecoder::without_raw_lines();
     // Inter-chunk idle timeout (upstream bodyTimeout; see
     // api::stream_timeouts).
     let mut byte_stream =

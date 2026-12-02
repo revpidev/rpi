@@ -1545,7 +1545,8 @@ async fn run(
             resolve_service_tier: Some(resolve_codex_service_tier),
         },
     );
-    let mut decoder = SseDecoder::new();
+    // Raw lines are never reported on this path (R4.4.1): no copy per line.
+    let mut decoder = SseDecoder::without_raw_lines();
     let mut byte_stream = response.bytes_stream();
     let mut terminal_seen = false;
     let mut codex_end_turn: Option<bool> = None;

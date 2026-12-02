@@ -713,12 +713,18 @@ fn parse_rpi_messages_event(data: &str) -> Result<Option<RpiMessagesEvent>, Stri
 
 /// Read events with the shared SSE decoder (v1.7.0, #12224): multi-line
 /// `data:` fields join with `\n`, CRLF and lone CR terminate lines.
-#[derive(Default)]
 struct RpiMessagesEventReader {
     decoder: crate::api::sse::SseDecoder,
 }
 
 impl RpiMessagesEventReader {
+    /// Raw lines are never reported on this path (R4.4.1): no copy per line.
+    fn new() -> Self {
+        Self {
+            decoder: crate::api::sse::SseDecoder::without_raw_lines(),
+        }
+    }
+
     fn feed(&mut self, bytes: &[u8]) -> Result<Vec<RpiMessagesEvent>, String> {
         let events = self.decoder.feed(bytes)?;
         Self::convert(events)
@@ -929,7 +935,7 @@ async fn run(
     }
 
     let mut converter = EventConverter::new(model);
-    let mut reader = RpiMessagesEventReader::default();
+    let mut reader = RpiMessagesEventReader::new();
     // Inter-chunk idle timeout (upstream bodyTimeout; see
     // api::stream_timeouts).
     let mut byte_stream =
@@ -1199,7 +1205,7 @@ mod tests {
 
     #[test]
     fn test_reader_joins_multiline_data_and_accepts_lone_cr() {
-        let mut reader = RpiMessagesEventReader::default();
+        let mut reader = RpiMessagesEventReader::new();
         let events = reader
             .feed(
                 b"data: {\"type\":\"text_delta\",\rdata: \"contentIndex\":0,\"delta\":\"hi\"}\r\r",
@@ -1216,7 +1222,7 @@ mod tests {
 
     #[test]
     fn test_reader_crlf_split_chunks_and_trailing_block() {
-        let mut reader = RpiMessagesEventReader::default();
+        let mut reader = RpiMessagesEventReader::new();
         // CRLF normalizes; an event split across chunks completes on the
         // blank line; the final block has no trailing blank line.
         let first = reader
@@ -1249,7 +1255,7 @@ mod tests {
         let full = "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"🙈\"}\n\n";
         let bytes = full.as_bytes();
         let cut = bytes.len() / 2;
-        let mut reader = RpiMessagesEventReader::default();
+        let mut reader = RpiMessagesEventReader::new();
         assert!(reader.feed(&bytes[..cut]).expect("feed").is_empty());
         let events = reader.feed(&bytes[cut..]).expect("feed");
         assert_eq!(

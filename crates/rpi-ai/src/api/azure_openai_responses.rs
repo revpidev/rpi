@@ -636,7 +636,8 @@ async fn run(
             resolve_service_tier: None,
         },
     );
-    let mut decoder = SseDecoder::new();
+    // Raw lines are never reported on this path (R4.4.1): no copy per line.
+    let mut decoder = SseDecoder::without_raw_lines();
     // Inter-chunk idle timeout (upstream bodyTimeout; see
     // api::stream_timeouts).
     let mut byte_stream =

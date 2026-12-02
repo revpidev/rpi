@@ -1453,7 +1453,8 @@ async fn run(
     });
 
     let mut processor = StreamProcessor::new(output, model);
-    let mut decoder = SseDecoder::new();
+    // Raw lines are never reported on this path (R4.4.1): no copy per line.
+    let mut decoder = SseDecoder::without_raw_lines();
     // Inter-chunk idle timeout (see api::stream_timeouts).
     let mut byte_stream =
         crate::api::stream_timeouts::wrap(response.bytes_stream(), Some(timeout_ms));
