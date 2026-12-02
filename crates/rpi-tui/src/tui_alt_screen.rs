@@ -4875,7 +4875,10 @@ mod tests {
                 .any(|line| line.contains("1/2"))
         );
 
-        // ctrl+g → the new match, revealed.
+        // ctrl+g → the new match, revealed. (rpi's search binds ctrl+g to
+        // `\x07` and ctrl+shift+g to the kitty CSI-u `\x1b[103;6u`, the
+        // key the upstream test sends for "previous"; both navigate, this
+        // anchor takes the next match.)
         send_input(&terminal, &tui, "\x07");
         settle(&tui);
         let viewport = terminal.get_viewport();
@@ -4885,6 +4888,112 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("line 11 needle two"))
         );
+        stop(&tui);
+    }
+
+    /// V110-07 R4.3.1 (review round 1, O-3): the full-text consumers keep
+    /// reading the transcript while the height index skips unchanged frames.
+    /// A selection made across view-only scroll frames on a transcript
+    /// document copies the rows it covers, the copy does not render, and a
+    /// content change after a scroll still reaches the selection source.
+    #[test]
+    fn selection_and_copy_across_view_only_scroll_frames_read_the_document() {
+        let _caps = CapsGuard::lock_only();
+        let terminal = RecordingTerminal::new(40, 4);
+        let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let copied_handle = Arc::clone(&copied);
+        let tui = TuiAltScreen::with_options(
+            Box::new(terminal.clone()),
+            None,
+            None,
+            TuiAltScreenOptions {
+                copy_selection: Some(Arc::new(move |text: &str| {
+                    lock_shared(&copied_handle).push(text.to_string());
+                    CopySelectionOutcome::Copied
+                })),
+                // Copies happen only through the explicit call below.
+                copy_on_select: Some(false),
+                ..TuiAltScreenOptions::default()
+            },
+        );
+        let (block, text, renders) = counted_text(&numbered_lines(12));
+        let scroll_view = shared_component(ScrollView::new(
+            block,
+            ScrollViewOptions {
+                follow: Follow::End,
+                primary: true,
+                ..ScrollViewOptions::default()
+            },
+        ));
+        tui.set_layout_root(Some(scroll_view.clone()));
+        tui.start();
+        settle(&tui);
+        // View-only scroll frames: follow-end shows lines 9–12.
+        assert_eq!(
+            trimmed_viewport(&terminal),
+            vec!["line 9", "line 10", "line 11", "line 12"]
+        );
+        for _ in 0..6 {
+            send_input(&terminal, &tui, "\x1b[<64;1;4M");
+        }
+        settle(&tui);
+        let top = with_sv(&scroll_view, ScrollView::scroll_top);
+        let renders_before = renders.load(Ordering::SeqCst);
+        // Select two visible rows (release at row 3) and copy.
+        send_input(&terminal, &tui, "\x1b[<0;1;1M");
+        send_input(&terminal, &tui, "\x1b[<32;4;3M");
+        send_input(&terminal, &tui, "\x1b[<0;4;3m");
+        settle(&tui);
+        assert!(tui.has_active_selection());
+        assert!(tui.copy_active_selection_to_clipboard());
+        settle(&tui);
+        let copied_rows = lock_shared(&copied).clone();
+        assert_eq!(copied_rows.len(), 1, "{copied_rows:?}");
+        let first_line = copied_rows[0].lines().next().unwrap_or_default().to_owned();
+        assert!(
+            first_line.starts_with("line "),
+            "the copied rows come from the scrolled transcript: {copied_rows:?}"
+        );
+        let number: usize = first_line
+            .trim_start_matches("line ")
+            .trim_end()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            (1..=12).contains(&number),
+            "row {number} is a transcript line: {copied_rows:?}"
+        );
+        // Rows 1–3 of the viewport (the release row included); the third
+        // row is cut at the release column.
+        assert_eq!(
+            copied_rows[0].lines().count(),
+            3,
+            "the three selected rows: {copied_rows:?}"
+        );
+        let viewport_first = trimmed_viewport(&terminal)[0].clone();
+        let copied_first = copied_rows[0].lines().next().unwrap_or_default();
+        assert!(
+            viewport_first.starts_with(copied_first),
+            "the copied rows are the scrolled viewport's rows: {copied_rows:?} vs {viewport_first:?}"
+        );
+        // Selection, copy and the scroll frames rendered nothing.
+        assert_eq!(renders.load(Ordering::SeqCst), renders_before);
+        assert!(top > 0);
+        // A content change after the scroll reaches the selection source:
+        // the same screen rows now copy the changed lines.
+        let mut changed = numbered_lines(12);
+        for (index, line) in changed.iter_mut().enumerate() {
+            *line = format!("row {} changed", index + 1);
+        }
+        lock_shared(&text).set_text(changed.join("\n"));
+        tui.request_render(false);
+        settle(&tui);
+        assert!(renders.load(Ordering::SeqCst) > renders_before);
+        lock_shared(&copied).clear();
+        assert!(tui.copy_active_selection_to_clipboard());
+        settle(&tui);
+        let copied = lock_shared(&copied).clone();
+        assert!(copied[0].contains("changed"), "{copied:?}");
         stop(&tui);
     }
 
