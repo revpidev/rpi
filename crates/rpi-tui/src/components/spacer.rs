@@ -30,6 +30,7 @@ impl Spacer {
         }
         self.lines = lines;
         self.revision.set(self.revision.get().wrapping_add(1));
+        crate::tui::mark_dirty(self.instance_id);
     }
 }
 
@@ -51,6 +52,10 @@ impl Component for Spacer {
 
     fn cache_instance_id(&self) -> Option<u64> {
         Some(self.instance_id)
+    }
+
+    fn cache_revision_marks_dirty(&self) -> bool {
+        true
     }
 }
 

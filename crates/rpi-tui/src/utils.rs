@@ -1776,13 +1776,9 @@ pub fn slice_with_width(
             continue;
         }
 
-        let mut text_end = i;
-        while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
-            text_end += 1;
-        }
+        let text_end = next_ansi_start(line, i);
 
-        for segment in line[i..text_end].graphemes(true) {
-            let w = grapheme_width(segment);
+        for (segment, w) in run_graphemes(&line[i..text_end]) {
             let in_range = current_col >= start_col && current_col < end_col;
             let fits = !strict || current_col + w <= end_col;
             if in_range && fits {
@@ -1804,6 +1800,46 @@ pub fn slice_with_width(
         }
     }
     (result, result_width)
+}
+
+/// Graphemes of a text run (a stretch of a line that contains no ANSI code)
+/// with their cell widths, for the column-slicing passes (V110-07; upstream
+/// #11968 skipped `Intl.Segmenter` for the same runs: "This was 88% of a
+/// scroll frame after the other fixes, because the scrollbar slices every
+/// visible row"). A printable ASCII byte (0x20..=0x7e) is always its own
+/// single-cell grapheme unless the character after it could join it (a
+/// combining mark, ZWJ, variation selector, spacing mark, ...), so the byte
+/// right before a non-ASCII character is left to the segmenter; every other
+/// byte yields `(byte, 1)` directly. Yields exactly `graphemes(true)` +
+/// [`grapheme_width`] (checked against the reference implementations on
+/// random ANSI/CJK/emoji text by `run_graphemes_match_the_reference_implementation`).
+struct RunGraphemes<'a> {
+    run: &'a str,
+    pos: usize,
+}
+
+fn run_graphemes(run: &str) -> RunGraphemes<'_> {
+    RunGraphemes { run, pos: 0 }
+}
+
+impl<'a> Iterator for RunGraphemes<'a> {
+    type Item = (&'a str, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.run.len() {
+            return None;
+        }
+        let rest = &self.run[self.pos..];
+        let bytes = rest.as_bytes();
+        if (0x20..=0x7e).contains(&bytes[0]) && !bytes.get(1).is_some_and(|&next| next >= 0x80) {
+            self.pos += 1;
+            return Some((&rest[..1], 1));
+        }
+        let segment = rest.graphemes(true).next()?;
+        let width = grapheme_width(segment);
+        self.pos += segment.len();
+        Some((segment, width))
+    }
 }
 
 /// "before" and "after" segments of a line (`extractSegments`, utils.ts:1138-1209).
@@ -1856,14 +1892,9 @@ pub fn extract_segments(
             continue;
         }
 
-        let mut text_end = i;
-        while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
-            text_end += 1;
-        }
+        let text_end = next_ansi_start(line, i);
 
-        for segment in line[i..text_end].graphemes(true) {
-            let w = grapheme_width(segment);
-
+        for (segment, w) in run_graphemes(&line[i..text_end]) {
             if current_col < before_end && current_col + w <= before_end {
                 if !pending_ansi_before.is_empty() {
                     before.push_str(&pending_ansi_before);
@@ -1979,12 +2010,8 @@ pub fn get_grapheme_cell_range(line: &str, column: usize) -> Option<GraphemeCell
             i += ansi.length;
             continue;
         }
-        let mut text_end = i;
-        while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
-            text_end += 1;
-        }
-        for segment in line[i..text_end].graphemes(true) {
-            let width = grapheme_width(segment);
+        let text_end = next_ansi_start(line, i);
+        for (_segment, width) in run_graphemes(&line[i..text_end]) {
             if width > 0 && column >= current_col && column < current_col + width {
                 return Some(GraphemeCellRange {
                     start: current_col,
@@ -6567,6 +6594,385 @@ mod tests {
                     wrap_single_line_reference(&text, width),
                     "long line width {width} injected {injected:?}"
                 );
+            }
+        }
+    }
+
+    /// The pre-V110-07 `sliceWithWidth` (per-byte ANSI scan + one
+    /// `graphemes(true)` pass): the reference for the ASCII fast path.
+    fn slice_with_width_reference(
+        line: &str,
+        start_col: usize,
+        length: usize,
+        strict: bool,
+    ) -> (String, usize) {
+        if length == 0 {
+            return (String::new(), 0);
+        }
+        let end_col = start_col + length;
+        let mut result = String::new();
+        let mut result_width = 0usize;
+        let mut current_col = 0usize;
+        let mut i = 0;
+        let mut pending_ansi = String::new();
+
+        while i < line.len() {
+            if let Some(ansi) = extract_ansi_code(line, i) {
+                if current_col >= start_col && current_col < end_col {
+                    result.push_str(&pending_ansi);
+                    result.push_str(ansi.code);
+                    pending_ansi.clear();
+                } else if current_col < start_col {
+                    pending_ansi.push_str(ansi.code);
+                }
+                i += ansi.length;
+                continue;
+            }
+
+            let mut text_end = i;
+            while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
+                text_end += 1;
+            }
+
+            for segment in line[i..text_end].graphemes(true) {
+                let w = grapheme_width(segment);
+                let in_range = current_col >= start_col && current_col < end_col;
+                let fits = !strict || current_col + w <= end_col;
+                if in_range && fits {
+                    if !pending_ansi.is_empty() {
+                        result.push_str(&pending_ansi);
+                        pending_ansi.clear();
+                    }
+                    result.push_str(segment);
+                    result_width += w;
+                }
+                current_col += w;
+                if current_col >= end_col {
+                    break;
+                }
+            }
+            i = text_end;
+            if current_col >= end_col {
+                break;
+            }
+        }
+        (result, result_width)
+    }
+
+    /// The pre-V110-07 `extractSegments`.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_segments_reference(
+        line: &str,
+        before_end: usize,
+        after_start: usize,
+        after_len: usize,
+        strict_after: bool,
+    ) -> Segments {
+        let mut before = String::new();
+        let mut before_width = 0usize;
+        let mut after = String::new();
+        let mut after_width = 0usize;
+        let mut current_col = 0usize;
+        let mut i = 0;
+        let mut pending_ansi_before = String::new();
+        let mut after_started = false;
+        let after_end = after_start + after_len;
+        let mut style_tracker = AnsiCodeTracker::default();
+
+        while i < line.len() {
+            if let Some(ansi) = extract_ansi_code(line, i) {
+                style_tracker.process(ansi.code);
+                if current_col < before_end {
+                    pending_ansi_before.push_str(ansi.code);
+                } else if current_col >= after_start && current_col < after_end && after_started {
+                    after.push_str(ansi.code);
+                }
+                i += ansi.length;
+                continue;
+            }
+
+            let mut text_end = i;
+            while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
+                text_end += 1;
+            }
+
+            for segment in line[i..text_end].graphemes(true) {
+                let w = grapheme_width(segment);
+
+                if current_col < before_end && current_col + w <= before_end {
+                    if !pending_ansi_before.is_empty() {
+                        before.push_str(&pending_ansi_before);
+                        pending_ansi_before.clear();
+                    }
+                    before.push_str(segment);
+                    before_width += w;
+                } else if current_col >= after_start && current_col < after_end {
+                    let fits = !strict_after || current_col + w <= after_end;
+                    if fits {
+                        if !after_started {
+                            after.push_str(&style_tracker.get_active_codes());
+                            after_started = true;
+                        }
+                        after.push_str(segment);
+                        after_width += w;
+                    }
+                }
+
+                current_col += w;
+                let done_at = if after_len == 0 {
+                    before_end
+                } else {
+                    after_end
+                };
+                if current_col >= done_at {
+                    break;
+                }
+            }
+            i = text_end;
+            let done_at = if after_len == 0 {
+                before_end
+            } else {
+                after_end
+            };
+            if current_col >= done_at {
+                break;
+            }
+        }
+
+        Segments {
+            before,
+            before_width,
+            after,
+            after_width,
+        }
+    }
+
+    /// The pre-V110-07 `getGraphemeCellRange`.
+    fn get_grapheme_cell_range_reference(line: &str, column: usize) -> Option<GraphemeCellRange> {
+        let mut current_col = 0usize;
+        let mut i = 0;
+        while i < line.len() {
+            if let Some(ansi) = extract_ansi_code(line, i) {
+                i += ansi.length;
+                continue;
+            }
+            let mut text_end = i;
+            while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
+                text_end += 1;
+            }
+            for segment in line[i..text_end].graphemes(true) {
+                let width = grapheme_width(segment);
+                if width > 0 && column >= current_col && column < current_col + width {
+                    return Some(GraphemeCellRange {
+                        start: current_col,
+                        end: current_col + width,
+                    });
+                }
+                current_col += width;
+            }
+            i = text_end;
+        }
+        None
+    }
+
+    fn random_piece_text(cases: usize, seed: u64) -> Vec<String> {
+        let pieces: [&str; 25] = [
+            "a",
+            "bc",
+            "word",
+            "longerword",
+            " ",
+            "  ",
+            "   ",
+            "\t",
+            "é",
+            "e\u{301}",
+            "中",
+            "日本語",
+            "한국어",
+            "ｶ",
+            "Ａ",
+            "👍",
+            "👍🏽",
+            "🇯🇵",
+            "\u{200b}",
+            "。",
+            "\x1b[31m",
+            "\x1b[1;4m",
+            "\x1b[0m",
+            "\x1b[38;2;1;2;3m",
+            "\x1b[31",
+        ];
+        let hyperlinks: [&str; 5] = [
+            "\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07",
+            "\x1b_apc\x07",
+            "\x1b[?25l",
+            "\x1b[K",
+            "\x07",
+        ];
+        let mut state = seed;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        (0..cases)
+            .map(|_| {
+                let count = 1 + (next() % 28) as usize;
+                let mut text = String::new();
+                for _ in 0..count {
+                    let pool: &[&str] = if next() % 4 == 0 {
+                        &hyperlinks
+                    } else {
+                        &pieces
+                    };
+                    text.push_str(pool[(next() % pool.len() as u64) as usize]);
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// Every printable ASCII byte is its own single-cell grapheme, the
+    /// property the [`run_graphemes`] fast path relies on.
+    #[test]
+    fn printable_ascii_bytes_are_single_cell_graphemes() {
+        for byte in 0x20u8..=0x7e {
+            let text = (byte as char).to_string();
+            assert_eq!(grapheme_width(&text), 1, "U+{byte:04X}");
+            let mut segmented = text.graphemes(true);
+            assert_eq!(segmented.next(), Some(text.as_str()), "U+{byte:04X}");
+            assert_eq!(segmented.next(), None, "U+{byte:04X}");
+        }
+        for byte in 0x20u8..=0x7e {
+            for tail in [
+                "\u{301}",
+                "\u{200d}👍",
+                "\u{fe0f}",
+                "中",
+                "\u{0e33}",
+                "🇯",
+                "\u{0600}",
+            ] {
+                let text = format!("{}{tail}", byte as char);
+                let mut split = text.graphemes(true);
+                let first = split.next().expect("a grapheme");
+                // Either the ASCII byte stands alone or the joiner merged with
+                // it; the fast path must never split a merged cluster.
+                let first_byte_alone = first.len() == 1;
+                let mut fast = run_graphemes(&text);
+                let (got, width) = fast.next().expect("a grapheme");
+                if first_byte_alone {
+                    assert_eq!(got, first, "U+{byte:04X} + {tail:?}");
+                    assert_eq!(width, 1);
+                } else {
+                    assert_eq!(got, first, "U+{byte:04X} + {tail:?} merged");
+                    assert_eq!(width, grapheme_width(first));
+                }
+                let expected: Vec<(&str, usize)> = text
+                    .graphemes(true)
+                    .map(|g| (g, grapheme_width(g)))
+                    .collect();
+                let actual: Vec<(&str, usize)> = run_graphemes(&text).collect();
+                assert_eq!(actual, expected, "U+{byte:04X} + {tail:?}");
+            }
+        }
+    }
+
+    /// The ASCII fast path of the three column-slicing passes produces the
+    /// same bytes, widths and cell ranges as the pre-V110-07 implementations
+    /// on random ANSI/CJK/emoji/tab text for every column range.
+    #[test]
+    fn column_slicing_matches_the_reference_implementations() {
+        for (case, text) in random_piece_text(6000, 0x9e37_79b9_7f4a_7c15)
+            .into_iter()
+            .enumerate()
+        {
+            let visible = visible_width(&text);
+            for &start in &[
+                0usize,
+                1,
+                2,
+                3,
+                5,
+                8,
+                13,
+                visible / 2,
+                visible.saturating_sub(1),
+                visible,
+            ] {
+                for &length in &[0usize, 1, 2, 3, 5, 8, 13, 21, visible + 3] {
+                    for &strict in &[true, false] {
+                        assert_eq!(
+                            slice_with_width(&text, start, length, strict),
+                            slice_with_width_reference(&text, start, length, strict),
+                            "case {case} text {text:?} start {start} len {length} strict {strict}"
+                        );
+                    }
+                }
+                for &after_len in &[0usize, 1, 3, 8, visible + 2] {
+                    for &strict in &[true, false] {
+                        assert_eq!(
+                            extract_segments(&text, start, start + 2, after_len, strict),
+                            extract_segments_reference(&text, start, start + 2, after_len, strict),
+                            "case {case} text {text:?} before {start} after {after_len} strict {strict}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    get_grapheme_cell_range(&text, start),
+                    get_grapheme_cell_range_reference(&text, start),
+                    "case {case} text {text:?} column {start}"
+                );
+            }
+        }
+        // The shapes the scrollbar paints every visible row of: styled
+        // ASCII lines padded to the width, with the cut at the last column.
+        for width in [20usize, 40, 80, 200] {
+            let styled = format!("{}{}", "\x1b[38;2;1;2;3mfn main() {}", "x".repeat(width));
+            for line in [
+                format!(
+                    "{styled}{}",
+                    " ".repeat(width.saturating_sub(visible_width(&styled)))
+                ),
+                format!(
+                    "\x1b[33m{styled}{}",
+                    " ".repeat(width.saturating_sub(visible_width(&styled)))
+                ),
+                format!("\x1b[31m中\u{301}{}", " ".repeat(width - 2)),
+            ] {
+                for column in 0..width + 2 {
+                    assert_eq!(
+                        get_grapheme_cell_range(&line, column),
+                        get_grapheme_cell_range_reference(&line, column),
+                        "width {width} column {column} line {line:?}"
+                    );
+                    for &(start, length) in &[(0, column), (column, 1), (column + 1, width)] {
+                        assert_eq!(
+                            slice_with_width(&line, start, length, true),
+                            slice_with_width_reference(&line, start, length, true),
+                            "width {width} start {start} len {length} line {line:?}"
+                        );
+                    }
+                    assert_eq!(
+                        extract_segments(
+                            &line,
+                            column,
+                            column + 1,
+                            width.saturating_sub(column + 1),
+                            true
+                        ),
+                        extract_segments_reference(
+                            &line,
+                            column,
+                            column + 1,
+                            width.saturating_sub(column + 1),
+                            true
+                        ),
+                        "width {width} column {column} line {line:?}"
+                    );
+                }
             }
         }
     }

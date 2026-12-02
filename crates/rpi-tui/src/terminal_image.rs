@@ -128,6 +128,9 @@ pub fn capabilities_generation() -> u64 {
 
 fn bump_capabilities_generation() {
     CAPABILITIES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Components fold the generation into their revision lazily (V110-07):
+    // tell every transcript index to re-verify its registered children.
+    crate::tui::mark_all_dirty();
 }
 
 /// `capabilityOverrides` (terminal-image.ts:29) — programmatic overrides

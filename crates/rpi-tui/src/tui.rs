@@ -266,6 +266,21 @@ pub trait Component: Send {
         None
     }
 
+    /// Whether this component announces every revision bump through
+    /// [`mark_dirty`] with its [`cache_instance_id`](Self::cache_instance_id)
+    /// (V110-07 additive, R4.3.1). A transcript height index asks each
+    /// trusted child once; a registered child is then re-examined only when
+    /// its id was marked, so a frame's sync cost grows with the children
+    /// that changed rather than with the child count. `false` (the default)
+    /// keeps the child on the per-frame identity check — correct for any
+    /// component, including third-party ones that return a revision without
+    /// marking. The promise covers every path that bumps the revision
+    /// (`invalidate`, text/padding/background setters, lazy streaming and
+    /// transform state, image/capability generations).
+    fn cache_revision_marks_dirty(&self) -> bool {
+        false
+    }
+
     /// A document that is a vertical sequence of independently cacheable
     /// blocks (V19-06 additive, FR-B): scroll views measure it through a
     /// height index instead of rendering every off-screen block each frame.
@@ -425,11 +440,151 @@ impl std::fmt::Debug for RenderHandle {
     }
 }
 
+/// The children of a [`Container`] (V110-07 R4.3.1): a `Vec<Box<dyn Component>>`
+/// whose structural changes are observable. Every mutation bumps a
+/// generation that the transcript height index compares against its last
+/// sync ([`crate::container_sequence`]), so a replaced, reordered or removed
+/// child is re-measured even when the count stays the same. Read access is a
+/// plain slice through `Deref`; there is deliberately no `DerefMut` — a
+/// same-count replacement must go through [`Children::replace`] (bumping the
+/// generation), never through a `&mut Vec`. In-place mutation of a child
+/// (`iter_mut`, `get_mut`) hands out `&mut dyn Component`, which cannot
+/// replace the box; a component that changes state bumps its own revision.
+#[derive(Default)]
+pub struct Children {
+    items: Vec<Box<dyn Component>>,
+    generation: u64,
+}
+
+impl Children {
+    /// Structural generation: changes on every mutation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        // A document above this container must sync it again to see the
+        // change (see [`bump_revision_clock`]).
+        bump_revision_clock();
+    }
+
+    pub fn push(&mut self, child: Box<dyn Component>) {
+        self.bump();
+        self.items.push(child);
+    }
+
+    pub fn insert(&mut self, index: usize, child: Box<dyn Component>) {
+        self.bump();
+        self.items.insert(index, child);
+    }
+
+    pub fn remove(&mut self, index: usize) -> Box<dyn Component> {
+        self.bump();
+        self.items.remove(index)
+    }
+
+    pub fn clear(&mut self) {
+        self.bump();
+        self.items.clear();
+    }
+
+    pub fn extend(&mut self, children: impl IntoIterator<Item = Box<dyn Component>>) {
+        self.bump();
+        self.items.extend(children);
+    }
+
+    pub fn split_off(&mut self, at: usize) -> Vec<Box<dyn Component>> {
+        self.bump();
+        self.items.split_off(at)
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.bump();
+        self.items.truncate(len);
+    }
+
+    /// Keeps the children for which `keep` returns true (in place; the
+    /// structure changes, so the generation moves).
+    pub fn retain(&mut self, mut keep: impl FnMut(&mut dyn Component) -> bool) {
+        self.bump();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for child in self.items.iter_mut() {
+            kept.push(keep(&mut **child));
+        }
+        let mut index = 0;
+        self.items.retain(|_| {
+            let keep = kept[index];
+            index += 1;
+            keep
+        });
+    }
+
+    /// Replaces the child at `index`, returning the previous one.
+    pub fn replace(&mut self, index: usize, child: Box<dyn Component>) -> Box<dyn Component> {
+        self.bump();
+        std::mem::replace(&mut self.items[index], child)
+    }
+
+    /// Replaces every child.
+    pub fn replace_all(&mut self, children: Vec<Box<dyn Component>>) {
+        self.bump();
+        self.items = children;
+    }
+
+    /// Mutable access to each child (the structure is unchanged).
+    pub fn iter_mut(&mut self) -> ChildrenIterMut<'_> {
+        self.items.iter_mut().map(as_component_mut)
+    }
+
+    /// Mutable access to the child at `index` (the structure is unchanged).
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut dyn Component> {
+        self.items.get_mut(index).map(as_component_mut)
+    }
+}
+
+/// What [`Children::iter_mut`] yields: every child as `&mut dyn Component`
+/// (the box itself cannot be replaced through it).
+pub type ChildrenIterMut<'a> = std::iter::Map<
+    std::slice::IterMut<'a, Box<dyn Component>>,
+    fn(&mut Box<dyn Component>) -> &mut dyn Component,
+>;
+
+fn as_component_mut(child: &mut Box<dyn Component>) -> &mut dyn Component {
+    &mut **child
+}
+
+impl std::ops::Deref for Children {
+    type Target = [Box<dyn Component>];
+
+    fn deref(&self) -> &[Box<dyn Component>] {
+        &self.items
+    }
+}
+
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Box<dyn Component>;
+    type IntoIter = std::slice::Iter<'a, Box<dyn Component>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl FromIterator<Box<dyn Component>> for Children {
+    fn from_iter<I: IntoIterator<Item = Box<dyn Component>>>(iter: I) -> Self {
+        Children {
+            items: iter.into_iter().collect(),
+            generation: 0,
+        }
+    }
+}
+
 /// Container - a component that contains other components
 /// (upstream `Container`, tui.ts:256).
 #[derive(Default)]
 pub struct Container {
-    pub children: Vec<Box<dyn Component>>,
+    pub children: Children,
     /// `mouseLayout` (tui.ts:321 @ 9841914): per-child rendered heights at
     /// the width of the last `render`, reused by `handle_mouse` hit-testing;
     /// invalidated by width changes. Interior mutability because upstream
@@ -445,7 +600,7 @@ pub struct Container {
 /// stores only the heights — the children are owned in order.
 struct MouseLayout {
     width: usize,
-    heights: Vec<usize>,
+    heights: Arc<[usize]>,
 }
 
 impl Container {
@@ -484,12 +639,15 @@ impl Component for Container {
             lines.extend(child_lines);
         }
         // `this.mouseLayout = { width, children: mouseChildren }` (tui.ts:376).
-        *self.mouse_layout.borrow_mut() = Some(MouseLayout { width, heights });
+        *self.mouse_layout.borrow_mut() = Some(MouseLayout {
+            width,
+            heights: Arc::from(heights),
+        });
         lines
     }
 
     fn invalidate(&mut self) {
-        for child in &mut self.children {
+        for child in self.children.iter_mut() {
             child.invalidate();
         }
         // Theme/transform invalidation: drop the retained lines and heights
@@ -525,34 +683,36 @@ impl Component for Container {
             .borrow()
             .as_ref()
             .is_some_and(|layout| layout.width == width);
-        let heights = if cached_width_matches {
+        let heights: Arc<[usize]> = if cached_width_matches {
             self.mouse_layout
                 .borrow()
                 .as_ref()
-                .map(|layout| layout.heights.clone())
+                .map(|layout| Arc::clone(&layout.heights))
                 .unwrap_or_default()
         } else {
             self.children
                 .iter()
                 .map(|child| child.render(width).len())
                 .collect::<Vec<_>>()
+                .into()
         };
         // Stale-cache guard (rc.12 review nit): children added/removed
         // since the last render must not be zipped with the old heights —
         // that would dispatch to the WRONG child. Upstream pairs the old
         // component with its old height; with owned children the closest
         // equivalent is to treat a count mismatch as a cache miss.
-        let heights = if heights.len() != self.children.len() {
+        let heights: Arc<[usize]> = if heights.len() != self.children.len() {
             self.children
                 .iter()
                 .map(|child| child.render(width).len())
                 .collect::<Vec<_>>()
+                .into()
         } else {
             heights
         };
         let mut child_y: isize = 0;
-        for (child, child_height) in self.children.iter_mut().zip(heights) {
-            let child_height = child_height as isize;
+        for (child, child_height) in self.children.iter_mut().zip(heights.iter()) {
+            let child_height = *child_height as isize;
             if event.y >= child_y && event.y < child_y + child_height {
                 let child_event =
                     event.with_local(event.x, event.y - child_y, event.width, child_height);
@@ -576,8 +736,15 @@ impl TranscriptDocument for Container {
         let sync = self.sequence.borrow_mut().sync(&self.children, width);
         // `render` records the per-child heights for `handleMouse`; the
         // virtual path never calls it, so keep the hit-test cache fed here.
-        let heights = self.sequence.borrow().child_heights();
-        *self.mouse_layout.borrow_mut() = Some(MouseLayout { width, heights });
+        // The slice is shared and only changes when a height did (V110-07).
+        let heights = self.sequence.borrow().child_heights_shared();
+        let mut mouse_layout = self.mouse_layout.borrow_mut();
+        if mouse_layout
+            .as_ref()
+            .is_none_or(|layout| layout.width != width || !Arc::ptr_eq(&layout.heights, &heights))
+        {
+            *mouse_layout = Some(MouseLayout { width, heights });
+        }
         sync
     }
 
@@ -645,6 +812,7 @@ impl TranscriptDocument for Container {
                 let nested = document.stats();
                 stats.trusted_blocks += nested.trusted_blocks;
                 stats.fallback_blocks += nested.fallback_blocks;
+                stats.unregistered_blocks += nested.unregistered_blocks;
                 stats.trusted_hits += nested.trusted_hits;
                 stats.trusted_renders += nested.trusted_renders;
                 stats.fallback_renders += nested.fallback_renders;
@@ -894,6 +1062,98 @@ pub fn shared_component(component: impl Component + 'static) -> SharedComponent 
 pub fn next_cache_instance_id() -> u64 {
     static NEXT_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Revision bumps announced by registered components (V110-07 R4.3.1, see
+/// [`Component::cache_revision_marks_dirty`]): a clock that moves on every
+/// bump, and an append-only log of the marked instance ids that consumers
+/// read with a `(epoch, cursor)` pair. The log is process-wide because a
+/// component may be invalidated from the session thread while the driver
+/// renders; it is compacted once it outgrows [`DIRTY_LOG_CAPACITY`], and the
+/// epoch bump tells every consumer to re-verify all of its children (a
+/// degraded full traversal, never a missed change).
+static REVISION_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIRTY_LOG: std::sync::Mutex<DirtyLog> = std::sync::Mutex::new(DirtyLog {
+    epoch: 0,
+    ids: Vec::new(),
+});
+const DIRTY_LOG_CAPACITY: usize = 16_384;
+
+struct DirtyLog {
+    epoch: u64,
+    ids: Vec<u64>,
+}
+
+/// Position of a consumer in the dirty log ([`dirty_ids_since`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyCursor {
+    pub epoch: u64,
+    pub len: usize,
+}
+
+/// Announce a revision bump of the component with `instance_id` (every
+/// registered component calls this wherever it bumps its revision).
+pub fn mark_dirty(instance_id: u64) {
+    REVISION_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut log = DIRTY_LOG.lock().unwrap_or_else(|error| error.into_inner());
+    if log.ids.len() >= DIRTY_LOG_CAPACITY {
+        log.ids.clear();
+        log.epoch = log.epoch.wrapping_add(1);
+    }
+    log.ids.push(instance_id);
+}
+
+/// Move the revision clock without marking a component: a structural change
+/// of a [`Children`] list (V110-07). A nested document observes its own
+/// structure through its generation, but the documents above it only skip
+/// their nested syncs while the clock stands still, so the clock moves.
+pub fn bump_revision_clock() {
+    REVISION_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Announce that an external input of registered revisions changed (a
+/// settings, terminal-capability or transcoder generation that components
+/// fold into their revision lazily): every consumer re-verifies all of its
+/// registered children on its next sync, once.
+pub fn mark_all_dirty() {
+    REVISION_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut log = DIRTY_LOG.lock().unwrap_or_else(|error| error.into_inner());
+    log.ids.clear();
+    log.epoch = log.epoch.wrapping_add(1);
+}
+
+/// The current revision clock: unchanged since a previous reading means no
+/// registered component anywhere bumped its revision in between.
+pub fn revision_clock() -> u64 {
+    REVISION_CLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The current end of the dirty log (a cursor that has consumed every mark
+/// so far).
+pub fn current_dirty_cursor() -> DirtyCursor {
+    let log = DIRTY_LOG.lock().unwrap_or_else(|error| error.into_inner());
+    DirtyCursor {
+        epoch: log.epoch,
+        len: log.ids.len(),
+    }
+}
+
+/// Ids marked since `cursor`, and the cursor to store for the next call.
+/// `None` when the log was compacted since `cursor`: every registered child
+/// must be re-verified.
+pub fn dirty_ids_since(cursor: DirtyCursor) -> Option<(DirtyCursor, Vec<u64>)> {
+    let log = DIRTY_LOG.lock().unwrap_or_else(|error| error.into_inner());
+    if log.epoch != cursor.epoch {
+        return None;
+    }
+    let ids = log.ids[cursor.len.min(log.ids.len())..].to_vec();
+    Some((
+        DirtyCursor {
+            epoch: log.epoch,
+            len: log.ids.len(),
+        },
+        ids,
+    ))
 }
 
 /// Wrap an already-boxed component into a [`SharedComponent`].

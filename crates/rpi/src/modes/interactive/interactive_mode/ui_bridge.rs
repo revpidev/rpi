@@ -363,7 +363,7 @@ impl InteractiveUiBridge {
                 let mut container = lock(container);
                 let new_address = match super::child_index_by_address(&container, address) {
                     Some(index) => {
-                        container.children[index] = built;
+                        container.children.replace(index, built);
                         super::child_address(&*container.children[index])
                     }
                     // Stale address (vacated by a concurrent removal):

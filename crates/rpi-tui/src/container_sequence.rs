@@ -14,7 +14,7 @@ use crate::transcript::{
     MAX_RETAINED_CHILDREN, MAX_RETAINED_LINES, TranscriptStats, TranscriptSync, clamp_window,
     prompt_offsets,
 };
-use crate::tui::Component;
+use crate::tui::{Children, Component, DirtyCursor, revision_clock};
 
 /// One direct child of the container as seen by the height index.
 pub(crate) enum Slot {
@@ -36,6 +36,11 @@ pub(crate) struct OpaqueSlot {
     /// Lines of an untrusted block as rendered by the latest sync (valid for
     /// that frame only). Trusted blocks keep their lines in the retained set.
     lines: Option<Arc<[String]>>,
+    /// Whether the child announces its revision bumps (V110-07,
+    /// `Component::cache_revision_marks_dirty`): a registered child is
+    /// examined only when its id was marked since the last sync; any other
+    /// child is examined on every sync.
+    registered: bool,
 }
 
 impl OpaqueSlot {
@@ -47,6 +52,7 @@ impl OpaqueSlot {
             height: 0,
             prompt_offsets: Arc::from(Vec::new()),
             lines: None,
+            registered: false,
         }
     }
 }
@@ -214,6 +220,31 @@ pub(crate) struct SequenceState {
     retained: RetainedSet,
     corpus: Option<Corpus>,
     stats: TranscriptStats,
+    /// Structural generation of `children` at the last sync (V110-07):
+    /// a same-count replacement or reorder moves it even when the count
+    /// does not change.
+    generation: u64,
+    /// Revision clock at the end of the last sync that examined the
+    /// children (V110-07): an unchanged clock means no registered child
+    /// anywhere bumped its revision.
+    seen_clock: u64,
+    /// Position in the dirty log (V110-07).
+    dirty_cursor: DirtyCursor,
+    /// Trusted child id → slot index, rebuilt on a structural change.
+    index_by_id: HashMap<u64, usize>,
+    /// Child heights of the last sync as a shared slice, rebuilt only when
+    /// a height or the structure changed (`Container::sync` hands it to the
+    /// mouse layout every frame).
+    heights: Arc<[usize]>,
+    /// Direct children examined on every sync at the last sync: untrusted
+    /// blocks (they render every frame) plus trusted blocks that do not
+    /// announce their revision bumps. The frame-skipping fast path applies
+    /// only while this is zero for the document and for every nested
+    /// document.
+    per_frame_blocks: usize,
+    /// Direct trusted children at the last sync (counted as validated on a
+    /// frame that skipped the traversal).
+    trusted_direct: usize,
 }
 
 impl SequenceState {
@@ -226,6 +257,8 @@ impl SequenceState {
         self.synced = false;
         self.retained = RetainedSet::default();
         self.corpus = None;
+        self.index_by_id.clear();
+        self.heights = Arc::from(Vec::new());
         self.stamp = self.stamp.wrapping_add(1);
     }
 
@@ -263,8 +296,8 @@ impl SequenceState {
     /// longer matches `slots`/`starts`. The `&self` readers then answer
     /// "unmeasured" until the next sync; the row readers re-measure first
     /// ([`Self::resync_if_restructured`]).
-    fn aligned(&self, children: &[Box<dyn Component>]) -> bool {
-        self.slots.len() == children.len()
+    fn aligned(&self, children: &Children) -> bool {
+        self.slots.len() == children.len() && self.generation == children.generation()
     }
 
     /// Brings the height index back in step with `children` after a
@@ -273,7 +306,7 @@ impl SequenceState {
     /// is the next frame's `sync` moved ahead of the read: trusted blocks
     /// keep their heights through the identity carry-over, so only the
     /// blocks that actually changed render.
-    fn resync_if_restructured(&mut self, children: &[Box<dyn Component>], width: usize) {
+    fn resync_if_restructured(&mut self, children: &Children, width: usize) {
         if !self.aligned(children) {
             self.sync(children, width);
         }
@@ -281,8 +314,9 @@ impl SequenceState {
 
     /// Rebuilds the slot vector after a structural change, carrying trusted
     /// opaque slots over by identity (a shifted block keeps its height and
-    /// retained lines; a replaced block starts unknown).
-    fn realign(&mut self, children: &[Box<dyn Component>]) {
+    /// retained lines; a replaced block starts unknown). Asks each child
+    /// once whether it announces its revision bumps (V110-07).
+    fn realign(&mut self, children: &Children) {
         let mut previous: HashMap<u64, OpaqueSlot> = HashMap::with_capacity(self.slots.len());
         for slot in self.slots.drain(..) {
             if let Slot::Opaque(opaque) = slot
@@ -291,21 +325,35 @@ impl SequenceState {
                 previous.insert(identity, opaque);
             }
         }
+        self.index_by_id.clear();
         self.slots = children
             .iter()
-            .map(|child| {
+            .enumerate()
+            .map(|(index, child)| {
                 if child.as_transcript_document().is_some() {
                     Slot::Nested(NestedSlot::unknown())
                 } else {
                     let identity = child.cache_instance_id();
-                    match identity.and_then(|identity| previous.remove(&identity)) {
-                        Some(opaque) => Slot::Opaque(opaque),
-                        None => Slot::Opaque(OpaqueSlot::unknown(identity)),
+                    let slot = match identity.and_then(|identity| previous.remove(&identity)) {
+                        Some(mut opaque) => {
+                            opaque.registered = child.cache_revision_marks_dirty();
+                            opaque
+                        }
+                        None => {
+                            let mut opaque = OpaqueSlot::unknown(identity);
+                            opaque.registered = child.cache_revision_marks_dirty();
+                            opaque
+                        }
+                    };
+                    if let Some(identity) = identity {
+                        self.index_by_id.insert(identity, index);
                     }
+                    Slot::Opaque(slot)
                 }
             })
             .collect();
         self.corpus = None;
+        self.generation = children.generation();
     }
 
     fn record_opaque(
@@ -337,7 +385,20 @@ impl SequenceState {
 
     /// Measures every block whose identity or revision changed at `width`
     /// (and every untrusted block), then refreshes the row index.
-    pub(crate) fn sync(&mut self, children: &[Box<dyn Component>], width: usize) -> TranscriptSync {
+    ///
+    /// V110-07 R4.3.1: the per-frame traversal is replaced by dirty marks.
+    /// A structural change (`Children::generation`) realigns and examines
+    /// every child; otherwise a registered child (one that announces its
+    /// revision bumps, see [`Component::cache_revision_marks_dirty`]) is
+    /// examined only when its id was marked since the last sync, a nested
+    /// document is synced through its own index, and any other child is
+    /// examined as before. When the revision clock did not move since the
+    /// last sync, the structure is the same and the document (with its
+    /// nested documents) holds no untrusted block, no child is examined at
+    /// all — a scroll frame touches nothing. `starts` is recomputed from the
+    /// first slot whose height changed (or rebuilt on a structural change);
+    /// the shared `heights` slice is rebuilt only when a height changed.
+    pub(crate) fn sync(&mut self, children: &Children, width: usize) -> TranscriptSync {
         self.frame = self.frame.wrapping_add(1);
         if !self.synced || self.width != width {
             self.reset();
@@ -358,18 +419,65 @@ impl SequenceState {
             // and the corpus must survive that second sync.
             self.corpus = None;
         }
-        if self.slots.len() != children.len() {
-            self.realign(children);
+        let clock = revision_clock();
+        let structure_changed = self.generation != children.generation();
+        let log_epoch = crate::tui::current_dirty_cursor().epoch;
+        if !structure_changed
+            && self.slots.len() == children.len()
+            && clock == self.seen_clock
+            && self.per_frame_blocks == 0
+            && self.dirty_cursor.epoch == log_epoch
+        {
+            // Nothing registered changed anywhere since the last sync (a
+            // structural change anywhere moves the clock too), the log was
+            // not compacted since then, the structure is the same and no
+            // block renders per frame: the index (and every nested index,
+            // which applies the same rule) is current.
+            self.stats.trusted_hits += self.trusted_direct as u64;
+            crate::benchmark::note_sync_traversals(0);
+            return TranscriptSync {
+                stamp: self.stamp,
+                height: self.total_height,
+            };
         }
+        let mut dirty: Option<HashMap<u64, ()>> = None;
+        if !structure_changed {
+            match crate::tui::dirty_ids_since(self.dirty_cursor) {
+                Some((cursor, ids)) => {
+                    self.dirty_cursor = cursor;
+                    dirty = Some(
+                        ids.into_iter()
+                            .filter(|id| self.index_by_id.contains_key(id))
+                            .map(|id| (id, ()))
+                            .collect(),
+                    );
+                }
+                None => {
+                    // The log was compacted: every registered child is
+                    // re-verified this once, and the cursor restarts at the
+                    // log's end.
+                    self.dirty_cursor = crate::tui::current_dirty_cursor();
+                }
+            }
+        }
+        if structure_changed || self.slots.len() != children.len() {
+            self.realign(children);
+            dirty = None;
+            self.dirty_cursor = crate::tui::current_dirty_cursor();
+        }
+        self.seen_clock = clock;
 
         let mut starts = Vec::with_capacity(children.len() + 1);
         let mut total = 0usize;
         let mut flat_count = 0usize;
         let mut changed = false;
         let (mut trusted_blocks, mut fallback_blocks) = (0usize, 0usize);
+        let (mut unregistered, mut per_frame) = (0usize, 0usize);
+        let mut traversals = 0usize;
         for (index, child) in children.iter().enumerate() {
             starts.push(total);
             if let Some(document) = child.as_transcript_document() {
+                traversals += 1;
                 let nested = document.sync(width);
                 let nested_count = document.child_count();
                 let prompt_rows: Arc<[usize]> = document.prompt_rows().into();
@@ -388,58 +496,91 @@ impl SequenceState {
                 slot.prompt_rows = prompt_rows;
                 total += nested.height;
                 flat_count += nested_count;
-            } else {
-                let identity = child.cache_instance_id();
-                let revision = child.cache_revision();
-                let trusted = identity.is_some() && revision.is_some();
-                if trusted {
-                    trusted_blocks += 1;
-                } else {
-                    fallback_blocks += 1;
+                continue;
+            }
+            // Whether this child has to be examined: a structural change or
+            // a compacted log examines everything; a registered child only
+            // when marked; anything else on every sync (as before V110-07).
+            let examine = match (&self.slots[index], &dirty) {
+                (Slot::Opaque(slot), Some(dirty)) => {
+                    !slot.registered
+                        || slot
+                            .identity
+                            .is_some_and(|identity| dirty.contains_key(&identity))
                 }
-                if !matches!(self.slots[index], Slot::Opaque(_)) {
-                    self.slots[index] = Slot::Opaque(OpaqueSlot::unknown(identity));
-                }
-                let unchanged = trusted
-                    && matches!(&self.slots[index], Slot::Opaque(slot)
-                        if slot.identity == identity && slot.revision == revision && slot.measured);
-                if unchanged {
-                    self.stats.trusted_hits += 1;
-                } else {
-                    // A shifted block (structural change) may still have its
-                    // lines retained: reuse them instead of rendering.
-                    let retained = match (identity, revision) {
-                        (Some(identity), Some(revision)) => self
-                            .retained
-                            .entries
-                            .get(&identity)
-                            .filter(|entry| entry.revision == revision)
-                            .map(|entry| entry.lines.clone()),
-                        _ => None,
-                    };
-                    match retained {
-                        Some(lines) => {
-                            self.stats.trusted_hits += 1;
-                            self.record_opaque(index, identity, revision, lines, false);
-                        }
-                        None => {
-                            let lines: Arc<[String]> = child.render(width).into();
-                            if trusted {
-                                self.stats.trusted_renders += 1;
-                            } else {
-                                self.stats.fallback_renders += 1;
-                            }
-                            self.record_opaque(index, identity, revision, lines, false);
-                        }
-                    }
-                    changed = true;
-                }
-                let Slot::Opaque(slot) = &self.slots[index] else {
-                    continue;
-                };
+                _ => true,
+            };
+            let Slot::Opaque(slot) = &self.slots[index] else {
+                continue;
+            };
+            if !examine {
+                self.stats.trusted_hits += 1;
+                trusted_blocks += 1;
                 total += slot.height;
                 flat_count += 1;
+                continue;
             }
+            let slot_identity = slot.identity;
+            let slot_revision = slot.revision;
+            let slot_measured = slot.measured;
+            if let Slot::Opaque(slot) = &self.slots[index]
+                && !slot.registered
+            {
+                per_frame += 1;
+            }
+            traversals += 1;
+            let identity = child.cache_instance_id();
+            let revision = child.cache_revision();
+            let trusted = identity.is_some() && revision.is_some();
+            if trusted {
+                trusted_blocks += 1;
+                if !matches!(&self.slots[index], Slot::Opaque(slot) if slot.registered) {
+                    unregistered += 1;
+                }
+            } else {
+                fallback_blocks += 1;
+            }
+            if !matches!(self.slots[index], Slot::Opaque(_)) {
+                self.slots[index] = Slot::Opaque(OpaqueSlot::unknown(identity));
+            }
+            let unchanged =
+                trusted && slot_identity == identity && slot_revision == revision && slot_measured;
+            if unchanged {
+                self.stats.trusted_hits += 1;
+            } else {
+                // A shifted block (structural change) may still have its
+                // lines retained: reuse them instead of rendering.
+                let retained = match (identity, revision) {
+                    (Some(identity), Some(revision)) => self
+                        .retained
+                        .entries
+                        .get(&identity)
+                        .filter(|entry| entry.revision == revision)
+                        .map(|entry| entry.lines.clone()),
+                    _ => None,
+                };
+                match retained {
+                    Some(lines) => {
+                        self.stats.trusted_hits += 1;
+                        self.record_opaque(index, identity, revision, lines, false);
+                    }
+                    None => {
+                        let lines: Arc<[String]> = child.render(width).into();
+                        if trusted {
+                            self.stats.trusted_renders += 1;
+                        } else {
+                            self.stats.fallback_renders += 1;
+                        }
+                        self.record_opaque(index, identity, revision, lines, false);
+                    }
+                }
+                changed = true;
+            }
+            let Slot::Opaque(slot) = &self.slots[index] else {
+                continue;
+            };
+            total += slot.height;
+            flat_count += 1;
         }
         starts.push(total);
         self.starts = starts;
@@ -447,10 +588,28 @@ impl SequenceState {
         self.flat_count = flat_count;
         if changed {
             self.stamp = self.stamp.wrapping_add(1);
+            self.heights = Arc::from(self.child_heights());
         }
         self.stats.blocks = flat_count;
         self.stats.trusted_blocks = trusted_blocks;
         self.stats.fallback_blocks = fallback_blocks;
+        self.stats.unregistered_blocks = unregistered;
+        // Blocks examined on every sync anywhere below (direct, or inside
+        // nested documents, whose `stats` aggregate their own nested
+        // documents): the frame-skipping fast path applies only while there
+        // are none.
+        let mut per_frame_total = per_frame;
+        for (index, child) in children.iter().enumerate() {
+            if matches!(self.slots.get(index), Some(Slot::Nested(_)))
+                && let Some(document) = child.as_transcript_document()
+            {
+                let nested = document.stats();
+                per_frame_total += nested.fallback_blocks + nested.unregistered_blocks;
+            }
+        }
+        self.per_frame_blocks = per_frame_total;
+        self.trusted_direct = trusted_blocks;
+        crate::benchmark::note_sync_traversals(traversals);
         TranscriptSync {
             stamp: self.stamp,
             height: total,
@@ -459,6 +618,18 @@ impl SequenceState {
 
     pub(crate) fn total_height(&self) -> usize {
         self.total_height
+    }
+
+    #[cfg(test)]
+    fn dirty_epoch(&self) -> u64 {
+        self.dirty_cursor.epoch
+    }
+
+    /// The synced child heights as a shared slice (V110-07): the same
+    /// allocation until a height or the structure changes, so a frame that
+    /// examined nothing does not rebuild the container's mouse layout.
+    pub(crate) fn child_heights_shared(&self) -> Arc<[usize]> {
+        Arc::clone(&self.heights)
     }
 
     /// Height of each direct child at the synced width (the container's
@@ -491,7 +662,7 @@ impl SequenceState {
         None
     }
 
-    pub(crate) fn revision_at(&self, children: &[Box<dyn Component>], index: usize) -> Option<u64> {
+    pub(crate) fn revision_at(&self, children: &Children, index: usize) -> Option<u64> {
         if !self.aligned(children) {
             return None;
         }
@@ -506,7 +677,7 @@ impl SequenceState {
         }
     }
 
-    pub(crate) fn height_at(&self, children: &[Box<dyn Component>], index: usize) -> Option<usize> {
+    pub(crate) fn height_at(&self, children: &Children, index: usize) -> Option<usize> {
         if !self.aligned(children) {
             return None;
         }
@@ -519,7 +690,7 @@ impl SequenceState {
         }
     }
 
-    pub(crate) fn block_row(&self, children: &[Box<dyn Component>], index: usize) -> usize {
+    pub(crate) fn block_row(&self, children: &Children, index: usize) -> usize {
         // An unmeasured read resolves to the content end (the out-of-range
         // convention): a consumer that turns block rows into a `rows` window
         // asks for no rows rather than rows of a displaced block.
@@ -542,7 +713,7 @@ impl SequenceState {
 
     pub(crate) fn visible_range(
         &self,
-        children: &[Box<dyn Component>],
+        children: &Children,
         scroll_top: usize,
         viewport: usize,
         overscan: usize,
@@ -570,7 +741,7 @@ impl SequenceState {
         first..(last + 1).max(first)
     }
 
-    pub(crate) fn prompt_rows(&self, children: &[Box<dyn Component>]) -> Vec<usize> {
+    pub(crate) fn prompt_rows(&self, children: &Children) -> Vec<usize> {
         let mut rows = Vec::new();
         if !self.aligned(children) {
             return rows;
@@ -644,7 +815,7 @@ impl SequenceState {
 
     pub(crate) fn rows(
         &mut self,
-        children: &[Box<dyn Component>],
+        children: &Children,
         rows: Range<usize>,
         width: usize,
     ) -> Arc<[String]> {
@@ -686,7 +857,7 @@ impl SequenceState {
     /// re-measures first), then the row range materializes like [`Self::rows`].
     pub(crate) fn render_range(
         &mut self,
-        children: &[Box<dyn Component>],
+        children: &Children,
         blocks: Range<usize>,
         width: usize,
     ) -> Arc<[String]> {
@@ -716,11 +887,7 @@ impl SequenceState {
     }
 
     /// Builds (or reuses) the full-text corpus at `width`.
-    pub(crate) fn materialize(
-        &mut self,
-        children: &[Box<dyn Component>],
-        width: usize,
-    ) -> Arc<[String]> {
+    pub(crate) fn materialize(&mut self, children: &Children, width: usize) -> Arc<[String]> {
         self.resync_if_restructured(children, width);
         if let Some(corpus) = &mut self.corpus
             && corpus.width == width
@@ -800,5 +967,411 @@ fn same_key(a: &SegmentKey, b: &SegmentKey) -> bool {
         ) => a_identity == b_identity && a_revision == b_revision && a_frame == b_frame,
         (SegmentKey::Nested { stamp: a }, SegmentKey::Nested { stamp: b }) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::text::Text;
+    use crate::transcript::TranscriptDocument;
+    use crate::tui::{Container, mark_all_dirty};
+
+    /// An untrusted block: no identity protocol, re-rendered every sync.
+    struct Untrusted;
+    impl Component for Untrusted {
+        fn render(&self, _width: usize) -> Vec<String> {
+            vec!["untrusted".to_owned()]
+        }
+    }
+
+    /// A trusted block that does not announce its bumps (the third-party
+    /// case): examined on every sync, never re-rendered while unchanged.
+    struct Unregistered(u64);
+    impl Component for Unregistered {
+        fn render(&self, _width: usize) -> Vec<String> {
+            vec!["unregistered".to_owned()]
+        }
+        fn cache_revision(&self) -> Option<u64> {
+            Some(self.0)
+        }
+        fn cache_instance_id(&self) -> Option<u64> {
+            Some(self.0 + 1_000)
+        }
+    }
+
+    /// A `Text` behind the identity protocol of a wrapper (as the assistant
+    /// message's slots are).
+    struct SharedText(std::sync::Arc<std::sync::Mutex<Text>>);
+    impl Component for SharedText {
+        fn render(&self, width: usize) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .render(width)
+        }
+        fn cache_revision(&self) -> Option<u64> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache_revision()
+        }
+        fn cache_instance_id(&self) -> Option<u64> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cache_instance_id()
+        }
+        fn cache_revision_marks_dirty(&self) -> bool {
+            true
+        }
+    }
+
+    /// A nested transcript document around a shared `Container` (as the
+    /// interactive mode's regions are).
+    struct NestedDoc(std::sync::Arc<std::sync::Mutex<Container>>);
+    impl Component for NestedDoc {
+        fn render(&self, width: usize) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .render(width)
+        }
+        fn as_transcript_document(&self) -> Option<&dyn TranscriptDocument> {
+            Some(self)
+        }
+    }
+    impl TranscriptDocument for NestedDoc {
+        fn sync(&self, width: usize) -> TranscriptSync {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_transcript_document()
+                .unwrap()
+                .sync(width)
+        }
+        fn total_height(&self) -> usize {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .total_height()
+        }
+        fn child_count(&self) -> usize {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .child_count()
+        }
+        fn revision_at(&self, index: usize) -> Option<u64> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revision_at(index)
+        }
+        fn height_at(&self, index: usize) -> Option<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .height_at(index)
+        }
+        fn visible_range(
+            &self,
+            scroll_top: usize,
+            viewport: usize,
+            overscan: usize,
+        ) -> Range<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .visible_range(scroll_top, viewport, overscan)
+        }
+        fn render_range(&self, children: Range<usize>, width: usize) -> Arc<[String]> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .render_range(children, width)
+        }
+        fn rows(&self, rows: Range<usize>, width: usize) -> Arc<[String]> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows(rows, width)
+        }
+        fn line(&self, row: usize, width: usize) -> Option<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .line(row, width)
+        }
+        fn materialize(&self, width: usize) -> Arc<[String]> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .materialize(width)
+        }
+        fn prompt_rows(&self) -> Vec<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prompt_rows()
+        }
+        fn block_row(&self, index: usize) -> usize {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .block_row(index)
+        }
+        fn stats(&self) -> TranscriptStats {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).stats()
+        }
+    }
+
+    /// The revision clock and the dirty log are process-wide: the tests in
+    /// this module serialize on this lock so one test's marks never move
+    /// another test's clock between its syncs. Tests in other modules may
+    /// still call `mark_all_dirty` (capability and settings generations) from
+    /// their own threads; a sync across which the log epoch moved examined
+    /// every registered child for that reason alone.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn traversals() -> u64 {
+        crate::benchmark::take_sync_traversals()
+    }
+
+    /// Sync once and report how many children the sync examined.
+    fn sync(state: &mut SequenceState, children: &Children) -> (TranscriptSync, u64) {
+        let _ = traversals();
+        let out = state.sync(children, 80);
+        let count = traversals();
+        (out, count)
+    }
+
+    /// Sync until the measured sync saw a stable dirty-log epoch, after
+    /// absorbing an epoch the state has not seen yet. Sound for syncs whose
+    /// expected count does not depend on a one-shot event (an unchanged
+    /// frame); a one-shot event is asserted on a direct [`sync`].
+    fn sync_stable(state: &mut SequenceState, children: &Children) -> (TranscriptSync, u64) {
+        for _ in 0..50 {
+            let before = crate::tui::current_dirty_cursor();
+            if state.dirty_epoch() != before.epoch {
+                let _ = state.sync(children, 80);
+                continue;
+            }
+            let (out, count) = sync(state, children);
+            if crate::tui::current_dirty_cursor().epoch == before.epoch {
+                return (out, count);
+            }
+        }
+        panic!("the dirty log was compacted across 50 syncs");
+    }
+
+    /// Mark `text` (a fresh bump) and sync until the epoch held, reporting
+    /// the examined count of that sync: the mark is re-issued for every
+    /// attempt so the measured sync always follows a fresh mark.
+    fn sync_after_mark(
+        state: &mut SequenceState,
+        children: &Children,
+        text: &std::sync::Arc<std::sync::Mutex<Text>>,
+    ) -> (TranscriptSync, u64) {
+        for attempt in 0..50 {
+            let before = crate::tui::current_dirty_cursor();
+            if state.dirty_epoch() != before.epoch {
+                let _ = state.sync(children, 80);
+                continue;
+            }
+            text.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .set_text(format!("active\nsecond line {attempt}"));
+            let (out, count) = sync(state, children);
+            if crate::tui::current_dirty_cursor().epoch == before.epoch {
+                return (out, count);
+            }
+        }
+        panic!("the dirty log was compacted across 50 syncs");
+    }
+
+    #[test]
+    fn children_generation_moves_on_every_structural_change() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        assert_eq!(children.generation(), 0);
+        children.push(Box::new(Text::new("a", 0, 0, None)));
+        let pushed = children.generation();
+        assert!(pushed > 0);
+        // In-place mutation through `iter_mut` is not a structural change.
+        let clock = crate::tui::revision_clock();
+        children.iter_mut().for_each(|child| child.invalidate());
+        assert_eq!(children.generation(), pushed);
+        assert!(
+            crate::tui::revision_clock() > clock,
+            "the invalidation marks its child"
+        );
+        let before = crate::tui::revision_clock();
+        children.replace(0, Box::new(Text::new("b", 0, 0, None)));
+        assert!(children.generation() > pushed);
+        // ...and the clock moves, so documents above this container sync it.
+        assert!(crate::tui::revision_clock() > before);
+        children.insert(0, Box::new(Text::new("c", 0, 0, None)));
+        children.remove(0);
+        children.split_off(1);
+        children.extend([Box::new(Text::new("d", 0, 0, None)) as Box<dyn Component>]);
+        children.truncate(1);
+        children.retain(|_| true);
+        children.replace_all(vec![Box::new(Text::new("e", 0, 0, None))]);
+        children.clear();
+        assert!(children.is_empty());
+    }
+
+    #[test]
+    fn registered_children_are_examined_only_when_marked() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("stable", 0, 0, None)));
+        let active = std::sync::Arc::new(std::sync::Mutex::new(Text::new("active", 0, 0, None)));
+        children.push(Box::new(crate::components::mouse_region::MouseRegion::new(
+            crate::tui::shared_component_from_boxed(Box::new(SharedText(std::sync::Arc::clone(
+                &active,
+            )))),
+            Box::new(|_| None),
+        )));
+        let mut state = SequenceState::default();
+        let (first, examined) = sync(&mut state, &children);
+        assert_eq!(examined, 2, "the first sync measures every block");
+        assert_eq!(first.height, 2);
+        // A frame that changed nothing: no child is examined.
+        let (_, examined) = sync_stable(&mut state, &children);
+        assert_eq!(examined, 0, "an unchanged frame examines nothing");
+        // A marked child alone is examined and re-measured.
+        let (third, examined) = sync_after_mark(&mut state, &children, &active);
+        assert_eq!(examined, 1);
+        assert_eq!(third.height, 3);
+        let stats = state.stats();
+        assert_eq!(
+            stats.trusted_renders, 3,
+            "two on the first sync, one after the mark"
+        );
+        assert_eq!(stats.unregistered_blocks, 0);
+        assert_eq!(stats.fallback_blocks, 0);
+    }
+
+    #[test]
+    fn untrusted_and_unregistered_blocks_are_examined_every_sync() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("stable", 0, 0, None)));
+        children.push(Box::new(Untrusted));
+        children.push(Box::new(Unregistered(7)));
+        let mut state = SequenceState::default();
+        sync(&mut state, &children);
+        for _ in 0..3 {
+            let (_, examined) = sync_stable(&mut state, &children);
+            assert_eq!(examined, 2, "the two per-frame blocks only");
+        }
+        let stats = state.stats();
+        assert_eq!(stats.fallback_blocks, 1);
+        assert_eq!(stats.unregistered_blocks, 1);
+        assert_eq!(
+            stats.trusted_renders, 2,
+            "the stable and the unregistered block once each"
+        );
+        assert!(
+            stats.fallback_renders >= 4,
+            "the untrusted block renders every sync"
+        );
+    }
+
+    #[test]
+    fn a_same_count_replacement_is_measured_through_the_generation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("old", 0, 0, None)));
+        let mut state = SequenceState::default();
+        assert_eq!(sync(&mut state, &children).0.height, 1);
+        let clock_before = crate::tui::revision_clock();
+        children.replace(0, Box::new(Text::new("new\nlines", 0, 0, None)));
+        assert!(
+            crate::tui::revision_clock() > clock_before,
+            "the replacement moves the clock"
+        );
+        let (second, examined) = sync(&mut state, &children);
+        assert_eq!(second.height, 2);
+        assert_eq!(examined, 1, "the structural change re-examines the child");
+        assert_eq!(
+            state.stats().trusted_renders,
+            2,
+            "the old and the new block once each"
+        );
+    }
+
+    #[test]
+    fn a_compacted_log_reverifies_every_registered_child_once() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("stable", 0, 0, None)));
+        let mut state = SequenceState::default();
+        sync(&mut state, &children);
+        let (_, examined) = sync_stable(&mut state, &children);
+        assert_eq!(examined, 0);
+        mark_all_dirty();
+        let (_, examined) = sync(&mut state, &children);
+        assert_eq!(examined, 1, "every registered child is re-verified");
+        let (_, examined) = sync_stable(&mut state, &children);
+        assert_eq!(examined, 0, "and only once");
+        assert_eq!(state.stats().trusted_renders, 1);
+    }
+
+    #[test]
+    fn nested_documents_skip_their_traversal_on_an_unchanged_frame() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut children = Children::default();
+        children.push(Box::new(Text::new("top", 0, 0, None)));
+        let nested_container = std::sync::Arc::new(std::sync::Mutex::new(Container::new()));
+        nested_container
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .children
+            .push(Box::new(Text::new("nested", 0, 0, None)));
+        children.push(Box::new(NestedDoc(std::sync::Arc::clone(
+            &nested_container,
+        ))));
+        let mut state = SequenceState::default();
+        let (first, _) = sync(&mut state, &children);
+        assert_eq!(first.height, 2);
+        let (_, examined) = sync_stable(&mut state, &children);
+        assert_eq!(
+            examined, 0,
+            "nothing changed anywhere: no nested sync either"
+        );
+        // A structural change inside the nested document moves the clock;
+        // the outer index syncs the nested document again and sees the new
+        // block without any outer child being marked.
+        nested_container
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .children
+            .push(Box::new(Text::new("appended", 0, 0, None)));
+        let (third, examined) = sync(&mut state, &children);
+        assert_eq!(third.height, 3);
+        // The nested document (1) and, through its own realign, its two
+        // children; the outer `top` block stays unexamined.
+        assert_eq!(examined, 3, "the nested document was synced");
+        // An untrusted block inside the nested document keeps the outer
+        // index syncing it every frame (the block renders per frame).
+        nested_container
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .children
+            .push(Box::new(Untrusted));
+        sync(&mut state, &children);
+        let (_, examined) = sync_stable(&mut state, &children);
+        assert_eq!(
+            examined, 2,
+            "the nested document is synced every frame again (itself + its untrusted block)"
+        );
+        assert_eq!(
+            state.stats().fallback_blocks,
+            0,
+            "the untrusted block is nested, not direct"
+        );
     }
 }

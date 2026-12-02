@@ -4617,7 +4617,7 @@ mod tests {
         render_fake_cursor, shared_component,
     };
     use std::sync::MutexGuard;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// `TestTui` drive impl backing the shared settle/render helpers.
     impl TestTui for TuiAltScreen {
@@ -4701,6 +4701,192 @@ mod tests {
     // ---------------------------------------------------------------------
     // it("renders a terminal-height viewport and preserves manual scroll position")
     // ---------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------
+    // ---------------------------------------------------------------------
+    // it("scrolls without re-rendering components until content changes")
+    // (tui-alt-screen.test.ts:352, #9549)
+    //
+    // [VARIANT] (ADR-0051 decision 4, R2-B20 / R4.3.3): upstream's view-only
+    // frames reuse the previous frame's component output wholesale (the
+    // layout keeps a per-component render cache across frames and skips
+    // `render()` for every component while only the scroll position moves).
+    // rpi keeps the frozen `Component::render` signature and reaches the
+    // same observable — zero `render()` calls on a scroll frame — through
+    // the V19-06 identity protocol: a block that returns a revision is
+    // served from the cross-frame cache while its revision stands still,
+    // and the transcript height index only examines children whose revision
+    // was announced (V110-07). A component without a revision still renders
+    // per frame by design, so the counted block here carries the protocol
+    // exactly as the transcript blocks (`Text`, `Markdown`, the assistant
+    // message) do.
+    // ---------------------------------------------------------------------
+
+    /// A transcript block that counts its `render()` calls and forwards the
+    /// identity protocol to an inner `Text`.
+    struct CountedBlock {
+        text: Arc<Mutex<Text>>,
+        renders: Arc<AtomicUsize>,
+    }
+
+    impl Component for CountedBlock {
+        fn render(&self, width: usize) -> Vec<String> {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            lock_shared(&self.text).render(width)
+        }
+        fn cache_revision(&self) -> Option<u64> {
+            lock_shared(&self.text).cache_revision()
+        }
+        fn cache_instance_id(&self) -> Option<u64> {
+            lock_shared(&self.text).cache_instance_id()
+        }
+        fn cache_revision_marks_dirty(&self) -> bool {
+            true
+        }
+    }
+
+    /// The transcript shape of the interactive mode: a `Container` (a
+    /// transcript document) holding the counted block.
+    fn counted_text(lines: &[String]) -> (SharedComponent, Arc<Mutex<Text>>, Arc<AtomicUsize>) {
+        let text = Arc::new(Mutex::new(Text::new(lines.join("\n"), 0, 0, None)));
+        let renders = Arc::new(AtomicUsize::new(0));
+        let mut container = Container::new();
+        container.add_child(Box::new(CountedBlock {
+            text: Arc::clone(&text),
+            renders: Arc::clone(&renders),
+        }));
+        (
+            crate::tui::shared_component_from_boxed(Box::new(container)),
+            text,
+            renders,
+        )
+    }
+
+    #[test]
+    fn scrolls_without_re_rendering_components_until_content_changes() {
+        // Serialized with the other global-state tests (capabilities,
+        // kitty metadata/image caches are process globals).
+        let _caps = CapsGuard::lock_only();
+        let terminal = VirtualTerminal::new(20, 4);
+        let tui = TuiAltScreen::new(Box::new(terminal.clone()));
+        let (block, text, renders) = counted_text(&numbered_lines(10));
+        let scroll_view = shared_component(ScrollView::new(
+            block,
+            ScrollViewOptions {
+                follow: Follow::End,
+                primary: true,
+                ..ScrollViewOptions::default()
+            },
+        ));
+        tui.set_layout_root(Some(scroll_view.clone()));
+        tui.start();
+        settle(&tui);
+        let initial_renders = renders.load(Ordering::SeqCst);
+
+        send_input(&terminal, &tui, "\x1b[<64;1;1M");
+        settle(&tui);
+        tui.scroll_by(-1);
+        settle(&tui);
+        assert_eq!(renders.load(Ordering::SeqCst), initial_renders);
+        assert_eq!(
+            trimmed_viewport(&terminal),
+            vec!["line 5", "line 6", "line 7", "line 8"]
+        );
+        // Several more scroll frames (wheel, keys, prompt-free scroll):
+        // still no render, and the frame probe reports no examined child.
+        let _ = crate::benchmark::take_sync_traversals();
+        for _ in 0..5 {
+            send_input(&terminal, &tui, "\x1b[<64;1;1M");
+            settle(&tui);
+        }
+        assert_eq!(renders.load(Ordering::SeqCst), initial_renders);
+        assert_eq!(crate::benchmark::take_sync_traversals(), 0);
+
+        lock_shared(&text).set_text("changed");
+        tui.request_render(false);
+        settle(&tui);
+        assert!(renders.load(Ordering::SeqCst) > initial_renders);
+        assert_eq!(terminal.get_viewport()[0].trim_end(), "changed");
+        stop(&tui);
+    }
+
+    // ---------------------------------------------------------------------
+    // it("keeps search matches current across view-only scroll frames and
+    // content changes") (tui-alt-screen.test.ts:848, #9549)
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn keeps_search_matches_current_across_view_only_scroll_frames_and_content_changes() {
+        // Serialized with the other global-state tests (capabilities,
+        // kitty metadata/image caches are process globals).
+        let _caps = CapsGuard::lock_only();
+        let terminal = RecordingTerminal::new(60, 8);
+        let tui = TuiAltScreen::new(Box::new(terminal.clone()));
+        let lines: Vec<String> = (0..12)
+            .map(|index| {
+                if index == 4 {
+                    "line 5 needle one".to_string()
+                } else {
+                    format!("line {}", index + 1)
+                }
+            })
+            .collect();
+        let (block, text, _renders) = counted_text(&lines);
+        let scroll_view = shared_component(ScrollView::new(
+            block,
+            ScrollViewOptions {
+                follow: Follow::End,
+                primary: true,
+                ..ScrollViewOptions::default()
+            },
+        ));
+        tui.set_layout_root(Some(scroll_view.clone()));
+        tui.start();
+        settle(&tui);
+
+        // ctrl+shift+f (kitty CSI-u) opens the search; typing fills it.
+        send_input(&terminal, &tui, "\x1b[102;6u");
+        send_input(&terminal, &tui, "needle");
+        settle(&tui);
+        assert!(
+            terminal
+                .get_viewport()
+                .iter()
+                .any(|line| line.contains("1/1"))
+        );
+
+        // Three view-only scroll frames.
+        for _ in 0..3 {
+            send_input(&terminal, &tui, "\x1b[<65;1;4M");
+        }
+        settle(&tui);
+        assert!(with_sv(&scroll_view, ScrollView::scroll_top) > 0);
+
+        // The content changes underneath: a second match appears.
+        let mut changed = lines.clone();
+        changed[10] = "line 11 needle two".to_string();
+        lock_shared(&text).set_text(changed.join("\n"));
+        tui.request_render(false);
+        settle(&tui);
+        assert!(
+            terminal
+                .get_viewport()
+                .iter()
+                .any(|line| line.contains("1/2"))
+        );
+
+        // ctrl+g → the new match, revealed.
+        send_input(&terminal, &tui, "\x07");
+        settle(&tui);
+        let viewport = terminal.get_viewport();
+        assert!(viewport.iter().any(|line| line.contains("2/2")));
+        assert!(
+            viewport
+                .iter()
+                .any(|line| line.contains("line 11 needle two"))
+        );
+        stop(&tui);
+    }
 
     // ---------------------------------------------------------------------
     // it("scrolls faster while Alt is held during wheel input") (#9166)

@@ -177,6 +177,13 @@ impl Component for SlotMarkdownChild {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .cache_instance_id()
     }
+
+    fn cache_revision_marks_dirty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cache_revision_marks_dirty()
+    }
 }
 
 /// Narrow per-update snapshot (V19-04 FR-B R3): only the visible strings,
@@ -631,9 +638,10 @@ impl AssistantMessageComponent {
             )));
         }
 
-        self.content_container.children = new_children;
+        self.content_container.children.replace_all(new_children);
         self.markdown_slots = next_slots;
         self.revision = self.revision.wrapping_add(1);
+        rpi_tui::tui::mark_dirty(self.instance_id);
         #[cfg(test)]
         REBUILD_COUNT.with(|count| count.set(count.get() + 1));
     }
@@ -684,6 +692,16 @@ impl AssistantMessageComponent {
             default_text_style,
             self.markdown_options(message_type),
         );
+        // V110-07 R4.3.1: this component aggregates its slots' revisions;
+        // a slot that bumps on its own (lazy Mermaid/transform revision,
+        // streaming state) marks the aggregate so the transcript index
+        // examines this block.
+        {
+            let owner = self.instance_id;
+            markdown.set_revision_hook(Some(Arc::new(move || {
+                rpi_tui::tui::mark_dirty(owner);
+            })));
+        }
         markdown.set_source_trailing_newline_trimmed(source.trailing_newline_trimmed);
         // V110-05: the active code block is highlighted incrementally only
         // while the slot streams; a finished message keeps no parser state
@@ -820,6 +838,7 @@ impl Component for AssistantMessageComponent {
     fn invalidate(&mut self) {
         self.content_container.invalidate();
         self.revision = self.revision.wrapping_add(1);
+        rpi_tui::tui::mark_dirty(self.instance_id);
         if let Some(message) = self.last_message.clone() {
             self.update_content(&message, self.is_streaming);
         }
@@ -827,6 +846,13 @@ impl Component for AssistantMessageComponent {
 
     fn cache_instance_id(&self) -> Option<u64> {
         Some(self.instance_id)
+    }
+
+    /// V110-07 R4.3.1: every bump of the aggregate revision marks this
+    /// instance (`update_content`, `invalidate`) and every slot Markdown
+    /// marks it through its revision hook.
+    fn cache_revision_marks_dirty(&self) -> bool {
+        true
     }
 
     fn cache_revision(&self) -> Option<u64> {

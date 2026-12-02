@@ -714,8 +714,9 @@ fn a_replaced_block_with_the_same_revision_never_serves_the_old_lines() {
     // Replace in place. The old block is dropped here, so the allocator may
     // hand a later allocation the same address; the equal revision alone
     // must never validate the stale lines — only the instance id rules the
-    // replaced block out.
-    lock(&container).children[0] = new;
+    // replaced block out. (`Children::replace` also moves the structural
+    // generation, V110-07; the index must measure the new block either way.)
+    lock(&container).children.replace(0, new);
     let second = frame(&virtual_, 20, 4, &mut cache);
     assert_eq!(visible(&second.lines)[0], "new block");
     assert_eq!(

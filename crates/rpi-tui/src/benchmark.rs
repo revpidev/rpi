@@ -88,8 +88,9 @@ pub(crate) fn enable_probe_for_test() {
 /// The R1.2 counter keys of each frame record, in report order (design §5.5).
 /// `active_block_lines`, `parse_line_calls` and `highlight_fallbacks` are
 /// filled by V110-05; `rewrapped_lines` and `materialized_line_bytes` by
-/// V110-06. `sync_traversals` (V110-07) and `sse_buffer_copies` (V110-08) are
-/// added by their own tasks and are not part of this schema yet.
+/// V110-06. `sync_traversals` is written by V110-07 on frames where a
+/// transcript sync ran (see [`note_sync_traversals`]) and is not part of
+/// this schema; `sse_buffer_copies` (V110-08) is added by its own task.
 pub const COUNT_FIELDS: [&str; 5] = [
     "active_block_lines",
     "parse_line_calls",
@@ -197,6 +198,31 @@ pub fn note_materialized_line_bytes(bytes: u64) {
     });
 }
 
+/// Report how many direct children the transcript height indexes examined
+/// in the frame being rendered (V110-07 R4.3.1 / R1.2: the count grows with
+/// the children that changed — nested documents and untrusted blocks on
+/// every frame, registered blocks only when marked — and is 0 on a frame
+/// that changed nothing). Written as `sync_traversals` on frames where a
+/// sync ran; absent otherwise.
+pub fn note_sync_traversals(count: usize) {
+    SYNC_TRAVERSALS.with(|slot| slot.set(slot.get() + count as u64));
+    with_frame(|frame, _| frame.sync_ran = true);
+}
+
+thread_local! {
+    /// Sync traversals since the last probe frame started or the last
+    /// [`take_sync_traversals`] (V110-07; the frame probe consumes it at the
+    /// end of a frame, the count-invariant tests read it directly).
+    static SYNC_TRAVERSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The children the transcript height indexes examined on this thread since
+/// the last frame or the last call (V110-07 R4.3.1 count invariant; test
+/// support, inert otherwise).
+pub fn take_sync_traversals() -> u64 {
+    SYNC_TRAVERSALS.with(std::cell::Cell::take)
+}
+
 fn count_fields(counts: &FrameCounts) -> serde_json::Map<String, serde_json::Value> {
     serde_json::Map::from_iter([
         (
@@ -242,6 +268,10 @@ struct FrameTiming {
     highlight: HighlightActivity,
     /// V110-06 line-cache and assembly activity (see [`LineActivity`]).
     lines: LineActivity,
+    /// Whether a transcript sync ran in the frame (V110-07).
+    sync_ran: bool,
+    /// Children the transcript height indexes examined in the frame.
+    sync_traversals: Option<u64>,
 }
 
 impl FrameTiming {
@@ -259,6 +289,8 @@ impl FrameTiming {
             counts: FrameCounts::default(),
             highlight: HighlightActivity::default(),
             lines: LineActivity::default(),
+            sync_ran: false,
+            sync_traversals: None,
         }
     }
 }
@@ -312,7 +344,11 @@ impl Drop for FrameProbe {
             return;
         }
         let timing = ACTIVE_FRAME.with(|slot| slot.borrow_mut().take());
-        if let Some(timing) = timing {
+        if let Some(mut timing) = timing {
+            let traversals = SYNC_TRAVERSALS.with(std::cell::Cell::take);
+            if traversals > 0 || timing.sync_ran {
+                timing.sync_traversals = Some(traversals);
+            }
             record(timing);
         }
     }
@@ -433,6 +469,9 @@ fn record(frame: FrameTiming) {
                 "highlight_fallbacks".to_owned(),
                 serde_json::json!(frame.highlight.highlight_fallbacks),
             );
+        }
+        if let Some(traversals) = frame.sync_traversals {
+            object.insert("sync_traversals".to_owned(), serde_json::json!(traversals));
         }
         if frame.lines.touched {
             // V110-06 fields, likewise.
@@ -569,6 +608,37 @@ mod tests {
                 .unwrap();
         assert_eq!(value["rewrapped_lines"], serde_json::json!(4));
         assert_eq!(value["materialized_line_bytes"], serde_json::json!(1264));
+    }
+
+    #[test]
+    fn sync_traversals_are_reported_on_frames_that_synced() {
+        // V110-07: the count of children the transcript indexes examined is
+        // written when a sync ran (0 on a frame that examined nothing) and
+        // absent on a frame without a sync.
+        enable_probe_for_test();
+        let probe = FrameProbe::new("regular");
+        drop(probe);
+        let none: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert!(none.get("sync_traversals").is_none());
+        let probe = FrameProbe::new("regular");
+        note_sync_traversals(3);
+        note_sync_traversals(0);
+        drop(probe);
+        let value: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(value["sync_traversals"], serde_json::json!(3));
+        assert_eq!(take_sync_traversals(), 0, "the frame consumed the count");
+        let probe = FrameProbe::new("regular");
+        note_sync_traversals(0);
+        drop(probe);
+        let value: serde_json::Value =
+            serde_json::from_str(&last_frame_event().expect("frame event")).unwrap();
+        assert_eq!(
+            value["sync_traversals"],
+            serde_json::json!(0),
+            "a sync that examined nothing writes 0"
+        );
     }
 
     /// Last recorded frame event (test-only capture hook of `record`).

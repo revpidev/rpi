@@ -68,6 +68,9 @@ pub struct TranscriptStats {
     pub trusted_blocks: usize,
     /// Blocks that fell back to the per-frame local render (untrusted).
     pub fallback_blocks: usize,
+    /// Trusted blocks that do not announce their revision bumps (V110-07,
+    /// `Component::cache_revision_marks_dirty`): examined on every sync.
+    pub unregistered_blocks: usize,
     /// Trusted slots validated without a render.
     pub trusted_hits: u64,
     /// Renders of trusted blocks whose identity or revision changed (or that

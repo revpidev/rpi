@@ -55,6 +55,10 @@ impl Component for MouseRegion {
         lock_component(&self.child).cache_instance_id()
     }
 
+    fn cache_revision_marks_dirty(&self) -> bool {
+        lock_component(&self.child).cache_revision_marks_dirty()
+    }
+
     fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<TuiMouseHandlerResult> {
         // `const childResult = dispatchMouseEvent(this.child, event);
         //  return childResult ?? this.onMouse(event);` (mouse-region.ts:26-27).

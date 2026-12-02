@@ -172,6 +172,9 @@ pub fn set_image_transcoder(transcoder: Option<ImageTranscoder>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = transcoder;
     PNG_TRANSCODER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Images fold the generation into their revision lazily (V110-07): tell
+    // every transcript index to re-verify its registered children.
+    crate::tui::mark_all_dirty();
     let mut cache = PNG_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -453,22 +456,31 @@ impl Component for Image {
     fn invalidate(&mut self) {
         *self.cache.borrow_mut() = None;
         self.revision.set(self.revision.get().wrapping_add(1));
+        crate::tui::mark_dirty(self.instance_id);
     }
 
     fn cache_revision(&self) -> Option<u64> {
         // The rendered image depends on the terminal capabilities (protocol)
         // as well as the component's own state. Keep the returned value
-        // monotonic: a generation change bumps the local revision.
+        // monotonic: a generation change bumps the local revision. The
+        // generation sources announce their changes with
+        // `mark_all_dirty` (V110-07), so a registered image is examined
+        // when they move.
         let generations = (capabilities_generation(), transcoder_generation());
         if self.last_capability_generation.get() != generations {
             self.last_capability_generation.set(generations);
             self.revision.set(self.revision.get().wrapping_add(1));
+            crate::tui::mark_dirty(self.instance_id);
         }
         Some(self.revision.get())
     }
 
     fn cache_instance_id(&self) -> Option<u64> {
         Some(self.instance_id)
+    }
+
+    fn cache_revision_marks_dirty(&self) -> bool {
+        true
     }
 }
 

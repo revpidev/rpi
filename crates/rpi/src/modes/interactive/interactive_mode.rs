@@ -897,6 +897,10 @@ impl<T: Component> Component for SharedChild<T> {
         lock(&self.0).cache_instance_id()
     }
 
+    fn cache_revision_marks_dirty(&self) -> bool {
+        lock(&self.0).cache_revision_marks_dirty()
+    }
+
     /// V19-06: a region over a transcript document (a `Container`) exposes
     /// the document contract, so the fullscreen transcript measures the
     /// nested regions through their height indexes.
@@ -1120,7 +1124,7 @@ fn child_address(child: &dyn Component) -> usize {
 fn remove_child_by_address(container: &mut Container, address: usize) {
     container
         .children
-        .retain(|child| child_address(&**child) != address);
+        .retain(|child| child_address(child) != address);
 }
 
 /// The index of the child whose address matches, if any (upstream
@@ -9114,12 +9118,16 @@ mod tests {
             let click_widget = index_of("Heading");
             let plain_widget = index_of("Plain");
             assert_ne!(click_widget, plain_widget);
-            let click = container.children[click_widget].handle_mouse(&event(
-                TuiMouseEventType::Click,
-                TuiMouseButton::Left,
-                0,
-                false,
-            ));
+            let click = container
+                .children
+                .get_mut(click_widget)
+                .expect("click widget")
+                .handle_mouse(&event(
+                    TuiMouseEventType::Click,
+                    TuiMouseButton::Left,
+                    0,
+                    false,
+                ));
             match click {
                 Some(TuiMouseHandlerResult::Event(result)) if result.handled => {}
                 _ => panic!("heading click must be handled"),
@@ -9135,7 +9143,10 @@ mod tests {
                 event(TuiMouseEventType::Click, TuiMouseButton::Right, 0, false),
             ] {
                 assert!(
-                    container.children[click_widget]
+                    container
+                        .children
+                        .get_mut(click_widget)
+                        .expect("click widget")
                         .handle_mouse(&unhandled)
                         .is_none(),
                     "{unhandled:?}"
@@ -9143,7 +9154,10 @@ mod tests {
             }
             // The plain widget never reports, whatever the click.
             assert!(
-                container.children[plain_widget]
+                container
+                    .children
+                    .get_mut(plain_widget)
+                    .expect("plain widget")
                     .handle_mouse(&event(
                         TuiMouseEventType::Click,
                         TuiMouseButton::Left,

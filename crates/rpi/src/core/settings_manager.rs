@@ -188,6 +188,10 @@ pub fn mermaid_mode_generation() -> u64 {
 
 fn bump_mermaid_mode_generation() {
     MERMAID_MODE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    // Markdown components fold the generation into their revision lazily
+    // (V110-07): tell every transcript index to re-verify its registered
+    // children.
+    rpi_tui::tui::mark_all_dirty();
 }
 
 /// `MarkdownSettings` (settings-manager.ts:54-56) — file shape.

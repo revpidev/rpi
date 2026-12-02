@@ -787,6 +787,9 @@ pub struct Markdown {
     instance_id: u64,
     /// Last observed external (transform-context) revision.
     last_external_revision: Cell<u64>,
+    /// Owner notification on every revision bump (V110-07, see
+    /// [`Markdown::set_revision_hook`]).
+    revision_hook: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Parse options: GFM extensions matching marked's defaults (tables,
@@ -2108,6 +2111,7 @@ impl Markdown {
             revision: Cell::new(0),
             instance_id: crate::tui::next_cache_instance_id(),
             last_external_revision: Cell::new(0),
+            revision_hook: RefCell::new(None),
         }
     }
 
@@ -2145,6 +2149,21 @@ impl Markdown {
 
     fn bump_revision(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
+        crate::tui::mark_dirty(self.instance_id);
+        if let Some(hook) = self.revision_hook.borrow().as_ref() {
+            hook();
+        }
+    }
+
+    /// V110-07 R4.3.1: a callback invoked on every revision bump of this
+    /// component (including the lazy external-revision bump of
+    /// [`Component::cache_revision`]). An owner that aggregates this
+    /// component's revision into its own (the assistant message) installs a
+    /// hook that marks the owner, so a transcript index that only examines
+    /// marked children sees the aggregate change. Additive; `None` by
+    /// default.
+    pub fn set_revision_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.revision_hook.borrow_mut() = hook;
     }
 
     /// V110-05: whether this component currently holds a streaming highlighter
@@ -4316,6 +4335,10 @@ impl Component for Markdown {
 
     fn cache_instance_id(&self) -> Option<u64> {
         Some(self.instance_id)
+    }
+
+    fn cache_revision_marks_dirty(&self) -> bool {
+        true
     }
 }
 
