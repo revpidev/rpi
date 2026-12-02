@@ -287,6 +287,13 @@ def judge_only(args: argparse.Namespace, suite_path: Path | None = None) -> int:
     suite_path = suite_path or args.suite_report
     try:
         judgment = judge.judge_suite(suite_path)
+        if judgment.get("transport") == "sse" and (args.slope or args.baseline_suite):
+            # An `--sse` suite round-trips provider events through the SSE
+            # decoder: its CPU numbers are harness cost, never gate numbers,
+            # so the slope gate and the R1.3 table refuse it (count-only).
+            raise judge.JudgeError(
+                "an --sse suite is a count run: judge it with --count-invariants only"
+            )
         if args.slope and not judgment["slopeGate"]["applicable"]:
             # Fail closed rather than reporting a vacuous pass: the gated
             # scenario must be part of the judged suite.

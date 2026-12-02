@@ -49,8 +49,9 @@ SYNC_TRAVERSAL_BUDGET = 16
 # V110-08 (R4.4.1 / R1.2): moves of the SSE decoder's remaining buffer noted
 # before a frame. The fixed-cadence suite feeds exactly one SSE chunk per
 # provider event frame (`--sse`), and the cursor decoder moves the tail at
-# most once per chunk, so a frame above 1 rescanned per line; the unit
-# tests (`api::sse::linear_read_tests`) pin the bound for every chunking.
+# most once per chunk (twice only when a chunk both completes a CRLF and
+# consumes lines), so a frame above 1 rescanned per line; the unit tests
+# (`api::sse::linear_read_tests`) pin the bound for every chunking.
 SSE_BUFFER_COPIES_BUDGET = 1
 PER_FRAME_BUDGETS = {
     "sync_traversals": SYNC_TRAVERSAL_BUDGET,

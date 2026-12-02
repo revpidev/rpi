@@ -1347,6 +1347,23 @@ mod tests {
         );
     }
 
+    /// `streamable-http.test.ts:127` @ fb0fe823: a stream mixing lone CR,
+    /// CRLF and LF (split across two chunks) dispatches the same two events.
+    #[test]
+    fn sse_dispatches_a_stream_with_mixed_line_endings() {
+        let (events, ()) = collect_chunked(
+            vec![
+                b"id: 1\rdata: a\r\ndata: b\n\r".as_slice(),
+                b"\ndata: c\r\r".as_slice(),
+            ],
+            1024,
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "a\nb");
+        assert_eq!(events[0].id.as_deref(), Some("1"));
+        assert_eq!(events[1].data, "c");
+    }
+
     /// `rejects a line that exceeds the limit before its line ending arrives`
     /// @ fb0fe823: the running pending-line size rejects a line that never
     /// ends well before the stream closes.

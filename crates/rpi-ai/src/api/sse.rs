@@ -18,7 +18,8 @@
 //! a chunk are searched for a line break, and the remaining buffer is moved
 //! once per chunk instead of once per line. [`SseDecoder::buffer_copies`] and
 //! [`SseDecoder::bytes_scanned`] expose both quantities as the R1.2 count
-//! invariants (O(1) copies per chunk; scanned bytes <= fed bytes).
+//! invariants (O(1) copies per chunk; scanned bytes <= fed bytes plus one
+//! peeked LF per CRLF).
 
 /// P2-4: hard cap on a single SSE line (an unterminated line grows the
 /// decoder buffer without bound — a misbehaving gateway streaming bytes
@@ -193,8 +194,9 @@ impl SseDecoder {
     }
 
     /// Bytes examined by line-break searches since the decoder was built:
-    /// bounded by the bytes fed (plus one peek per line), never by the
-    /// pending buffer times the chunk count (R4.4.1 linear scan).
+    /// every fed byte is examined exactly once (plus the peeked LF of each
+    /// CRLF), never the pending buffer times the chunk count (R4.4.1 linear
+    /// scan).
     pub fn bytes_scanned(&self) -> u64 {
         self.bytes_scanned
     }
@@ -255,9 +257,13 @@ impl SseDecoder {
             // search starts at whichever is larger.
             let search_from = cursor.max(self.scanned);
             let Some(offset) = next_line_break_index(&self.buffer[search_from..]) else {
+                // No break: the whole window was examined and stays pending.
+                self.bytes_scanned += (self.buffer.len() - search_from) as u64;
                 break;
             };
-            self.bytes_scanned += (self.buffer.len() - search_from) as u64;
+            // The bytes up to and including the break were examined; the LF
+            // of a CRLF is peeked below and counted when consumed.
+            self.bytes_scanned += offset as u64 + 1;
             let line_break_index = search_from + offset;
             let bytes = self.buffer.as_bytes();
             let is_cr = bytes[line_break_index] == b'\r';
@@ -269,6 +275,7 @@ impl SseDecoder {
                     // LF later (upstream `skipLeadingLf`).
                     self.skip_leading_lf = true;
                 } else if bytes[next_index] == b'\n' {
+                    self.bytes_scanned += 1;
                     next_index += 1;
                 }
             }
@@ -648,6 +655,8 @@ mod linear_read_tests {
             1,
             "one move of the remaining tail per chunk"
         );
+        // Each of the 20,000 lines is searched once: scanned == fed.
+        assert_eq!(decoder.bytes_scanned(), chunk.len() as u64);
     }
 
     /// A large event arriving in many chunks searches only the new bytes:
@@ -670,8 +679,11 @@ mod linear_read_tests {
         let copies = decoder.buffer_copies();
         let scanned = decoder.bytes_scanned();
         let fed = bytes.len() as u64;
+        // Every byte is examined (the lower bound keeps the counter honest)
+        // and none more than once apart from the CRLF peeks this LF-only
+        // stream never makes.
         assert!(
-            max_copies_per_chunk <= 1 && scanned <= 2 * fed && copies == 1,
+            max_copies_per_chunk <= 1 && scanned == fed && copies == 1 && scanned <= 2 * fed,
             "max copies per chunk {max_copies_per_chunk}, copies {copies}, \
              scanned {scanned} of {fed} fed"
         );
