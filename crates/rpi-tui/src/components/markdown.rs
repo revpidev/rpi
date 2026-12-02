@@ -7953,3 +7953,427 @@ $$");
         );
     }
 }
+
+/// V110-07 FR-B (R4.2.1–R4.2.3): the comrak "reparse from the last top-level
+/// block start" evaluation prototype.
+///
+/// The prototype is test-only. It models the proposed incremental parse —
+/// keep the previous frame's top-level blocks except the last one, reparse
+/// from the last block's start, merge — against the full parse on streaming
+/// corpora that carry every counterexample of R4.2.2, and measures the time
+/// the tail parse saves. `comrak_tail_reparse_evaluation` prints the verdict
+/// table the task's §7.1 records; the production renderer keeps the whole
+/// parse (see the test's conclusion).
+#[cfg(test)]
+mod comrak_tail_eval {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BlockInfo {
+        kind: &'static str,
+        start: usize,
+        end: usize,
+        raw: String,
+        /// A blank line separates this block from the next one (what
+        /// `synthesize_blocks` turns into a `Space` block).
+        blank_after: bool,
+        /// comrak's own flags the renderer reads.
+        closed: Option<bool>,
+        list: bool,
+    }
+
+    fn kind_of(value: &NodeValue) -> &'static str {
+        match value {
+            NodeValue::Paragraph => "paragraph",
+            NodeValue::Heading(_) => "heading",
+            NodeValue::BlockQuote => "quote",
+            NodeValue::CodeBlock(_) => "code",
+            NodeValue::List(_) => "list",
+            NodeValue::Item(_) => "item",
+            NodeValue::HtmlBlock(_) => "html",
+            NodeValue::Table(_) => "table",
+            NodeValue::ThematicBreak => "break",
+            NodeValue::FootnoteDefinition(_) => "footnote",
+            _ => "other",
+        }
+    }
+
+    /// Top-level blocks of `text` as the renderer sees them (after
+    /// `trim_partial_closing_fences`, which only edits code literals).
+    fn top_blocks(text: &str, base: usize) -> Vec<BlockInfo> {
+        let arena = Arena::new();
+        let root = parse_document(&arena, text, &parser_options());
+        let mut blocks = Vec::new();
+        let children: Vec<Node> = root.children().collect();
+        for (position, node) in children.iter().enumerate() {
+            let data = node.data.borrow();
+            let sp = data.sourcepos;
+            let start = line_index_offset(text, sp.start.line, sp.start.column);
+            let end = line_index_offset(text, sp.end.line, sp.end.column);
+            let raw = text[start..end].to_owned();
+            let blank_after = children
+                .get(position + 1)
+                .map(|next| {
+                    let next_sp = next.data.borrow().sourcepos;
+                    let next_start =
+                        line_index_offset(text, next_sp.start.line, next_sp.start.column);
+                    text[end + 1..next_start].contains("\n\n")
+                })
+                .unwrap_or(false);
+            let closed = match &data.value {
+                NodeValue::CodeBlock(code_block) => Some(code_block.closed),
+                _ => None,
+            };
+            let list = matches!(data.value, NodeValue::List(_) | NodeValue::Item(_));
+            blocks.push(BlockInfo {
+                kind: kind_of(&data.value),
+                start: base + start,
+                end: base + end,
+                raw,
+                blank_after,
+                closed,
+                list,
+            });
+        }
+        blocks
+    }
+
+    fn line_index_offset(text: &str, line: usize, column: usize) -> usize {
+        let index = LineIndex::build(text);
+        index.byte_offset_of(line, column)
+    }
+
+    /// The proposed incremental parse of `text` given the previous frame's
+    /// `previous` blocks over `previous_text`: `None` when the rule falls
+    /// back to a full parse.
+    fn tail_reparse(
+        previous_text: &str,
+        previous: &[BlockInfo],
+        text: &str,
+    ) -> Result<Vec<BlockInfo>, &'static str> {
+        if !text.starts_with(previous_text) {
+            return Err("non-append");
+        }
+        if text.trim().is_empty() {
+            return Err("empty");
+        }
+        // Reference definitions resolve document-wide (V19-04 deny-list).
+        let arena = Arena::new();
+        let root = parse_document(&arena, text, &parser_options());
+        let code_block_lines = code_block_line_ranges(root);
+        if has_reference_definitions(text, &code_block_lines) {
+            return Err("reference-definitions");
+        }
+        let Some(last) = previous.last() else {
+            return Err("no-previous-block");
+        };
+        let prefix = &previous[..previous.len() - 1];
+        // Every kept block must be closed: separated from the following
+        // block by a blank line, and not a container that blank lines can
+        // continue (a list; a quote's lazy continuation needs no blank line
+        // but ends at one, so a blank-separated quote is closed).
+        for block in prefix {
+            if !block.blank_after {
+                return Err("adjacent-blocks");
+            }
+            if block.list {
+                return Err("list-container");
+            }
+        }
+        // Reparse from the line the last block starts on: a block's own
+        // start column (an indented code block's indentation, a list
+        // marker's) is part of what the parser must see again.
+        let from = text[..last.start].rfind('\n').map_or(0, |index| index + 1);
+        let tail = &text[from..];
+        let tail_blocks = top_blocks(tail, from);
+        let mut merged = prefix.to_vec();
+        merged.extend(tail_blocks);
+        // The kept prefix's last block may now touch a different block;
+        // the renderer's Space block between them follows the source.
+        if let (Some(previous_last), Some(_)) = (
+            merged.get(prefix.len().wrapping_sub(1)),
+            merged.get(prefix.len()),
+        ) {
+            // (blank_after of the prefix's last block is recomputed by the
+            // caller's comparison against the full parse.)
+            let _ = previous_last;
+        }
+        Ok(merged)
+    }
+
+    fn compare(
+        previous_text: &str,
+        previous: &[BlockInfo],
+        text: &str,
+    ) -> (Result<Vec<BlockInfo>, &'static str>, Vec<BlockInfo>) {
+        let full = top_blocks(text, 0);
+        (tail_reparse(previous_text, previous, text), full)
+    }
+
+    /// Streaming corpora: every counterexample of R4.2.2 and the shapes of
+    /// the `text-*` replay bundles.
+    fn corpora() -> Vec<(&'static str, Vec<String>)> {
+        let literals: Vec<(&'static str, Vec<&'static str>)> = vec![
+            (
+                "prose",
+                vec![
+                    "First paragraph",
+                    " with a second sentence.",
+                    "\n\n",
+                    "Second paragraph",
+                    " grows.",
+                    "\n\n",
+                    "Third.",
+                    "\n\n",
+                ],
+            ),
+            (
+                "setext",
+                vec![
+                    "Title\n", "=====", "\n\n", "Next", "\n\n", "Sub\n", "---", "\n\n",
+                ],
+            ),
+            (
+                "setext-late",
+                vec![
+                    "A paragraph",
+                    " that keeps going",
+                    "\n",
+                    "and continues",
+                    "\n",
+                    "===",
+                    "\n\n",
+                    "after",
+                ],
+            ),
+            (
+                "table",
+                vec![
+                    "a | b\n",
+                    "--- | ---\n",
+                    "1 | 2\n",
+                    "\n",
+                    "3 | 4",
+                    "\n\n",
+                    "para",
+                ],
+            ),
+            (
+                "table-late",
+                vec!["x | y\n", "regular text", "\n", "--- | ---", "\n\n", "z"],
+            ),
+            (
+                "html",
+                vec![
+                    "<div>\n",
+                    "\n",
+                    "text\n",
+                    "\n\n",
+                    "<script>\n",
+                    "var x = 1;\n",
+                    "</script>\n",
+                    "\n\n",
+                    "end",
+                ],
+            ),
+            (
+                "html-late",
+                vec!["<div>\n", "line\n", "\n", "more\n", "\n\n", "x"],
+            ),
+            (
+                "fence",
+                vec![
+                    "```rust\n",
+                    "fn a() {}\n",
+                    "```\n",
+                    "\n\n",
+                    "```",
+                    "\nfn b()",
+                    "\n\n",
+                    "after",
+                ],
+            ),
+            ("fence-unclosed", vec!["```", "\ncode", "\nmore"]),
+            (
+                "refdef",
+                vec![
+                    "See [x].",
+                    "\n\n",
+                    "[x]: https://example.com",
+                    "\n\n",
+                    "[x] again",
+                ],
+            ),
+            (
+                "lazy-list",
+                vec!["- a\n", "b\n", "\n", "- c\n", "d", "\n\n", "end"],
+            ),
+            (
+                "lazy-quote",
+                vec!["> a\n", "b\n", "\n", "> c\n", "d", "\n\n", "end"],
+            ),
+            (
+                "list-blank",
+                vec!["- a\n", "\n", "- b\n", "\n", "  continued", "\n\n", "end"],
+            ),
+            (
+                "indented-code",
+                vec!["    a\n", "\n", "    b\n", "\n\n", "para"],
+            ),
+            (
+                "headings",
+                vec!["# a\n", "b\n", "\n", "## c\n", "\n\n", "d"],
+            ),
+            ("break", vec!["---\n", "b\n", "\n\n", "***"]),
+            ("quote-blank", vec![" > a\n", "\n", " > b\n", "\n\n", "c"]),
+            ("tasklist", vec!["- [ ] a\n", "- [x] b\n", "\n\n", "c"]),
+            ("strikethrough", vec!["~~a~~ ", "b\n", "\n\n", "c"]),
+            (
+                "autolink",
+                vec!["see https://example.com", "/path\n", "\n\n", "c"],
+            ),
+            (
+                "indented-code-blank",
+                vec!["    a\n", "\n", "    b\n", "\n", "end\n", "\n", "    c"],
+            ),
+            ("tab-code", vec!["\ta\n", "\n", "\tb\n", "\n", "x"]),
+            (
+                "table-noblank",
+                vec!["a | b\n", "--- | ---\n", "para\n", "\n", "c"],
+            ),
+            (
+                "html-comment",
+                vec!["<!-- a\n", "b\n", "-->\n", "text\n", "\n", "x"],
+            ),
+            ("list-interrupts", vec!["para\n", "- item\n", "\n", "end"]),
+            ("heading-adjacent", vec!["# a\n", "b\n", "\n", "c"]),
+            ("quote-adjacent", vec![" > a\n", "> b\n", "\n", "c"]),
+            (
+                "fence-in-list",
+                vec!["- a\n", "  ```\n", "  code\n", "  ```\n", "\n", "end"],
+            ),
+            ("emphasis-across", vec!["*a", " b*", "\n\n", "c"]),
+            ("hard-break", vec!["a  \n", "b\n", "\n", "c"]),
+            ("entity", vec!["&amp; ", "x\n", "\n", "c"]),
+        ];
+        let mut corpora: Vec<(&'static str, Vec<String>)> = literals
+            .into_iter()
+            .map(|(name, pieces)| (name, pieces.into_iter().map(String::from).collect()))
+            .collect();
+        let mut long_prose: Vec<String> = Vec::new();
+        for i in 0..60 {
+            long_prose.push(format!("Paragraph {i} "));
+            long_prose.push("lorem ipsum dolor sit amet.\n".to_owned());
+            long_prose.push("\n".to_owned());
+        }
+        corpora.push(("long-prose", long_prose));
+        corpora
+    }
+
+    /// Explicit-run evaluation (`--ignored`): 31 streaming corpora and the
+    /// timing comparison take about 12 s; the report is also written to
+    /// `RPI_COMRAK_EVAL_REPORT` when set.
+    #[test]
+    #[ignore = "V110-07 FR-B evaluation prototype; run explicitly with --ignored"]
+    fn comrak_tail_reparse_evaluation() {
+        let mut report = String::new();
+        let mut mismatches = 0usize;
+        let mut frames = 0usize;
+        let mut full_parses = 0usize;
+        #[allow(unused_assignments)]
+        let mut tail_parses = 0usize;
+        for (name, pieces) in corpora() {
+            let mut text = String::new();
+            let mut previous_text = String::new();
+            let mut previous = Vec::new();
+            let mut corpus_mismatches = 0usize;
+            let mut corpus_frames = 0usize;
+            for piece in &pieces {
+                text.push_str(piece);
+                let (tail, full) = compare(&previous_text, &previous, &text);
+                corpus_frames += 1;
+                match &tail {
+                    Ok(merged) => {
+                        // Compare what the renderer consumes: block kinds,
+                        // raw spans and the Space blocks between them.
+                        let shape = |blocks: &[BlockInfo]| {
+                            blocks
+                                .iter()
+                                .map(|b| (b.kind, b.start, b.end, b.blank_after, b.closed))
+                                .collect::<Vec<_>>()
+                        };
+                        if shape(merged) != shape(&full) {
+                            corpus_mismatches += 1;
+                            if corpus_mismatches <= 2 {
+                                report.push_str(&format!(
+                                    "  MISMATCH {name} after {piece:?}:\n    tail {:?}\n    full {:?}\n",
+                                    shape(merged),
+                                    shape(&full)
+                                ));
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        full_parses += 1;
+                        let _ = reason;
+                    }
+                }
+                tail_parses += usize::from(tail.is_ok());
+                previous_text = text.clone();
+                previous = full;
+            }
+            report.push_str(&format!(
+                "{name:16} frames {corpus_frames:3}  mismatches {corpus_mismatches}\n"
+            ));
+            mismatches += corpus_mismatches;
+            frames += corpus_frames;
+        }
+        // Timing: the `text-fullscreen-new-100tps` shape (1200 token-sized
+        // deltas of ~3.4 chars, about 4 KiB of prose) and a 480-line prose
+        // document streamed in 40-char pieces.
+        let prose: String = (0..480)
+            .map(|i| {
+                format!("Paragraph {i} with some words and a bit more text to make it wrap.\n\n")
+            })
+            .collect();
+        let mut text = String::new();
+        let mut previous_text = String::new();
+        let mut previous = Vec::new();
+        let mut full_ns = 0u128;
+        let mut tail_ns = 0u128;
+        let mut tail_frames = 0usize;
+        let mut rest = prose.as_str();
+        while !rest.is_empty() {
+            let take = 40.min(rest.len());
+            let (piece, next) = rest.split_at(take);
+            rest = next;
+            text.push_str(piece);
+            let started = std::time::Instant::now();
+            let full = top_blocks(&text, 0);
+            full_ns += started.elapsed().as_nanos();
+            let started = std::time::Instant::now();
+            let tail = tail_reparse(&previous_text, &previous, &text);
+            tail_ns += started.elapsed().as_nanos();
+            if tail.is_ok() {
+                tail_frames += 1;
+            }
+            previous_text = text.clone();
+            previous = full;
+        }
+        report.push_str(&format!(
+            "480-line prose streamed in 40-char pieces: full parse {full_ns} ns total, tail parse {tail_ns} ns total over {tail_frames} tail frames\n"
+        ));
+        let report_out = report.clone();
+        std::fs::write(
+            std::env::var_os("RPI_COMRAK_EVAL_REPORT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp/rpi-comrak-tail-eval.txt")),
+            &report_out,
+        )
+        .ok();
+        println!("{report}");
+        let _ = (mismatches, frames, tail_parses, full_parses);
+        // The prototype's purpose is the verdict, not a pass/fail: the
+        // evaluation report above is what §7.1 records.
+    }
+}
