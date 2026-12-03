@@ -1096,6 +1096,12 @@ impl<W: Write> ProcessTerminal<W> {
         if continuation.is_empty() {
             return None;
         }
+        // A tail longer than any legitimate CSI is not a fragment to keep:
+        // joining it would leave a stash that can only be forwarded whole,
+        // under a window that is already over.
+        if stashed.len() + continuation.len() > MAX_CSI_FRAGMENT_BYTES {
+            return None;
+        }
         let complete = (0x40..=0x7e).contains(&continuation.as_bytes()[continuation.len() - 1]);
         if complete && !is_recognized_csi_sequence(&format!("{stashed}{continuation}")) {
             return None;
@@ -1196,6 +1202,9 @@ impl<W: Write> ProcessTerminal<W> {
             self.stash_csi_fragment(sequence.to_owned());
             return NegotiationRead::Pending;
         }
+        // Forwarded as it is (not a CSI prefix, or longer than the cap): no
+        // window stays open for it.
+        self.csi_fragment_since = None;
         NegotiationRead::NotNegotiation
     }
 
@@ -2253,6 +2262,37 @@ mod tests {
         harness.flush_stdin_timeout();
         harness.terminal.handle_stdin_data(stream);
         assert_eq!(harness.inputs(), ["\x1b[<".to_string(), stream.to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a continuation too long for any legitimate sequence is not
+    /// joined — the prefix goes out first and the long run as it is when it
+    /// times out — and it leaves no window behind, so the next fragment still
+    /// gets its own full window (review round 2).
+    #[test]
+    fn an_oversized_continuation_leaves_no_window_behind() {
+        let long = "1;".repeat(MAX_CSI_FRAGMENT_BYTES);
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data(&long);
+        // Not a continuation worth keeping: the prefix goes out at once and
+        // the long run is ordinary input, character by character.
+        let inputs = harness.inputs();
+        assert_eq!(inputs[0], "\x1b[");
+        assert_eq!(inputs[1..].concat(), long);
+        assert_eq!(harness.terminal.next_flush_deadline(), None);
+        let base = Instant::now();
+        harness.terminal.handle_stdin_data("\x1b[<");
+        harness.flush_stdin_timeout();
+        let deadline = harness
+            .terminal
+            .next_flush_deadline()
+            .expect("join deadline");
+        assert!(
+            deadline >= base + CSI_FRAGMENT_JOIN_TIMEOUT,
+            "the next fragment gets its own window: {deadline:?}"
+        );
         harness.cleanup();
     }
 
