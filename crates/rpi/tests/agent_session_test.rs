@@ -1635,22 +1635,37 @@ async fn abort_concurrent_with_inflight_compaction_returns_after_settle() {
     ]);
 
     // Fire the RPC Abort the instant the compaction is observably in
-    // flight — CompactionStart fires inside compact() before the
-    // summarization stream completes, so the spawned abort() overlaps the
-    // in-flight window (deterministic race).
+    // flight: CompactionStart fires inside compact() before the summarization
+    // stream completes. KI-04: the window is made deterministic — the
+    // provider holds the summary response until the abort has been
+    // requested; under parallel load the spawned abort could otherwise run
+    // after the summary stream had completed and the compaction succeeded.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fixture.provider.hold_next_response(Arc::clone(&gate));
+    let abort_requested = Arc::new(tokio::sync::Notify::new());
     let abort_outcome: Arc<Mutex<Option<Result<(), tokio::time::error::Elapsed>>>> =
         Arc::new(Mutex::new(None));
     let abort_session = fixture.session.clone();
     let slot = abort_outcome.clone();
+    let requested = Arc::clone(&abort_requested);
     let unsubscribe = fixture.session.subscribe(Arc::new(move |event| {
         if let rpi::core::agent_session::AgentSessionEvent::Compaction(inner) = event
             && matches!(*inner, CompactionEvent::CompactionStart { .. })
         {
             let session = abort_session.clone();
             let slot = slot.clone();
+            let requested = requested.clone();
             tokio::spawn(async move {
-                let outcome =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), session.abort()).await;
+                // `AgentSession::abort()` is exactly `request_abort()` then
+                // `wait_for_idle()`; split here so the test can observe the
+                // request (the sync prefix) before releasing the summary.
+                session.request_abort();
+                requested.notify_one();
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    session.wait_for_idle(),
+                )
+                .await;
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
             });
         }
@@ -1659,6 +1674,10 @@ async fn abort_concurrent_with_inflight_compaction_returns_after_settle() {
     // The RPC Compact command task — not awaited before the abort lands.
     let compact_session = fixture.session.clone();
     let compact_task = tokio::spawn(async move { compact_session.compact(None).await });
+    // The abort is requested while the summary is still held; only then may
+    // the summary stream run out.
+    abort_requested.notified().await;
+    gate.notify_one();
 
     // The compaction must settle on its own (its token is cancelled by the
     // concurrent abort) and release the runner.

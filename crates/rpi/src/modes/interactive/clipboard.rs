@@ -997,15 +997,24 @@ mod tests {
         // would hang on the grandchild's handle and blow the time budget.
         let dir = std::env::temp_dir().join(format!("rpi-clip-write-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        // KI-09: the budget only decides the regression case (a retained
+        // pipe hangs on the grandchild), so it has to outlast the
+        // grandchild's sleep and little else — 5 s was too tight for a
+        // loaded machine, where the command itself still finishes far inside
+        // the 4 s assert below.
         let cat = executable_script(
             &dir,
             "cat-writer",
-            "#!/bin/sh\ncat >/dev/null\n(sleep 20 &)\nexit 0\n",
+            "#!/bin/sh\ncat >/dev/null\n(sleep 60 &)\nexit 0\n",
         );
         let start = std::time::Instant::now();
-        let out =
-            run_clipboard_write_command(cat.to_str().unwrap(), &[], Some("hello clipboard"), 5_000)
-                .expect("write succeeds");
+        let out = run_clipboard_write_command(
+            cat.to_str().unwrap(),
+            &[],
+            Some("hello clipboard"),
+            30_000,
+        )
+        .expect("write succeeds");
         assert!(out.is_empty(), "the write path returns no stdout");
         assert!(
             start.elapsed() < std::time::Duration::from_secs(4),

@@ -1783,10 +1783,19 @@ mod tests {
         );
 
         // Theme generation bump (theme reload) rebuilds. The bump itself
-        // takes the test lock, so release it around the reload.
+        // takes the test lock, so release it around the reload only. KI-10:
+        // the baseline highlight first syncs this instance to whatever the
+        // generation is by then (a parallel theme test may have reloaded a
+        // theme while the lock was released), and the counter starts from
+        // that synced state — still under the lock. Resetting before the
+        // baseline let a reload in the release window make the baseline
+        // itself fall back, and the final count read 2.
         drop(generation.take().expect("generation guard still held"));
-        reset_streaming_fallback_count();
-        let _ = state.highlight(code, Some("rust"));
+        {
+            let _baseline_lock = generation_guard();
+            let _ = state.highlight(code, Some("rust"));
+            reset_streaming_fallback_count();
+        }
         let before = crate::core::themes::theme_generation();
         let _ = load_theme("dark", None).expect("builtin dark theme");
         assert!(crate::core::themes::theme_generation() > before);

@@ -17,20 +17,36 @@ fn make_ctx(cwd: &std::path::Path) -> ToolContext {
     }
 }
 
+/// A scratch directory one test alone owns. The name is unique per test in
+/// this process (a counter) and the directory is created atomically: KI-06 —
+/// `pid` + nanoseconds with a non-atomic `create_dir_all` let two parallel
+/// tests land on the same nanosecond and share one directory, and the first
+/// to finish removed the other's file (`read_to_string` → `NotFound`).
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "rpi-write-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("rpi-write-test-{}-{id}", std::process::id()));
+        let mut candidate = base.clone();
+        let mut suffix = 0u64;
+        loop {
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return TempDir(candidate),
+                // A leftover of an earlier run with a recycled pid: try a suffix.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    assert!(
+                        suffix < 1_000,
+                        "no free scratch directory under {}",
+                        base.display()
+                    );
+                    candidate = base.with_extension(suffix.to_string());
+                }
+                Err(error) => panic!("create {}: {error}", candidate.display()),
+            }
+        }
     }
 
     fn path(&self) -> &std::path::Path {

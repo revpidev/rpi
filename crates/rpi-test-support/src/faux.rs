@@ -233,6 +233,9 @@ struct FauxInner {
     pending: std::collections::VecDeque<FauxResponseStep>,
     call_count: u64,
     prompt_cache: HashMap<String, Vec<String>>,
+    /// Test gate (KI-04): the next response waits for this before it is
+    /// produced. See [`FauxProvider::hold_next_response`].
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Faux provider handle. Clone via `Arc`; the `stream_fn` closure shares the
@@ -318,6 +321,7 @@ impl FauxProvider {
                 pending: std::collections::VecDeque::new(),
                 call_count: 0,
                 prompt_cache: HashMap::new(),
+                hold: None,
             }),
         })
     }
@@ -356,6 +360,15 @@ impl FauxProvider {
 
     pub fn append_responses(&self, responses: Vec<FauxResponseStep>) {
         self.lock().pending.extend(responses);
+    }
+
+    /// Test gate (KI-04): the next response is taken from the queue but
+    /// waits on `gate` before it is produced, so a caller can keep a stream
+    /// in flight until it has arranged what must land inside that window.
+    /// `notify_one()` releases it; the permit is stored, so a release that
+    /// lands before the provider reaches the gate still opens it.
+    pub fn hold_next_response(&self, gate: Arc<tokio::sync::Notify>) {
+        self.lock().hold = Some(gate);
     }
 
     fn lock(&self) -> MutexGuard<'_, FauxInner> {
@@ -405,6 +418,10 @@ impl FauxProvider {
             inner.call_count += 1;
             (inner.pending.pop_front(), inner.call_count)
         };
+        let hold = self.lock().hold.take();
+        if let Some(gate) = hold {
+            gate.notified().await;
+        }
 
         let Some(step) = step else {
             let mut message =
