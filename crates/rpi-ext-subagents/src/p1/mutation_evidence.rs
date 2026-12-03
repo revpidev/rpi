@@ -122,6 +122,9 @@ pub fn capture_single_output_snapshot(path: &Path) -> SingleOutputSnapshot {
 /// file changed when it did not exist before, or its mtime or size differs.
 /// A file missing now is no change. `None` is upstream's `undefined` — the
 /// snapshot or the current stat carries an error, so nothing can be stated.
+/// Without a snapshot (`before` is `None`) upstream reads `!undefined?.exists`
+/// as changed; rpi reports no status instead — no caller builds an
+/// [`RequestedReport::OutputFile`] without a snapshot.
 pub fn has_single_output_changed_since_snapshot(
     path: &Path,
     before: Option<&SingleOutputSnapshot>,
