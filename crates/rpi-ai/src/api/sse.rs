@@ -20,6 +20,11 @@
 //! [`SseDecoder::bytes_scanned`] expose both quantities as the R1.2 count
 //! invariants (O(1) copies per chunk; scanned bytes <= fed bytes plus one
 //! peeked LF per CRLF).
+//!
+//! v1.7.0 parity (KI-12, V110-11): a data-less block resets an empty event
+//! name and its raw lines instead of dispatching `{event: "", data: ""}` or
+//! carrying them into the next event, and the pending CRLF's LF is skipped
+//! once per non-empty chunk (`sse.ts` `decodeText`/`flush`).
 
 /// P2-4: hard cap on a single SSE line (an unterminated line grows the
 /// decoder buffer without bound — a misbehaving gateway streaming bytes
@@ -50,7 +55,15 @@ struct DecoderState {
 }
 
 fn flush_sse_event(state: &mut DecoderState) -> Option<ServerSentEvent> {
-    if state.event.is_none() && state.data.is_empty() {
+    // Upstream `flush()` tests `!this.event && this.data.length === 0`: an
+    // event name that was set but is empty does not count, so a data-less
+    // block resets the name and the raw lines instead of dispatching an
+    // empty event or carrying the name (and comment lines) into the next one
+    // (KI-12; sse.test.ts "does not carry an empty event name into the next
+    // event" / "drops comment lines of events without data").
+    if state.event.as_deref().is_none_or(str::is_empty) && state.data.is_empty() {
+        state.event = None;
+        state.raw.clear();
         return None;
     }
     let event = ServerSentEvent {
@@ -293,15 +306,19 @@ impl SseDecoder {
         self.scanned = self.buffer.len();
     }
 
-    /// Drops the LF that completes a CRLF split across chunks.
-    fn apply_skip_leading_lf(&mut self) {
+    /// Drops the LF that completes a CRLF split across chunks. `input_len` is
+    /// the decoded length of this call's input: upstream `decodeText()`
+    /// clears `skipLeadingLf` on any non-empty text, so a chunk holding only
+    /// the LF completes the break and a later lone LF is a blank line (KI-12;
+    /// the `\r`, `\n`, `\n` chunk boundary), rather than being dropped too.
+    fn apply_skip_leading_lf(&mut self, input_len: usize) {
         if self.skip_leading_lf {
             if self.buffer.starts_with('\n') {
                 self.buffer.remove(0);
                 self.buffer_copies += 1;
                 self.scanned = self.scanned.saturating_sub(1);
             }
-            if !self.buffer.is_empty() {
+            if input_len > 0 {
                 self.skip_leading_lf = false;
             }
         }
@@ -315,7 +332,7 @@ impl SseDecoder {
         self.utf8_tail.extend_from_slice(bytes);
         let decoded = self.decode_bytes(false);
         self.buffer.push_str(&decoded);
-        self.apply_skip_leading_lf();
+        self.apply_skip_leading_lf(decoded.len());
         let mut events = Vec::new();
         self.drain_lines(&mut events);
         // Bound only the *unterminated* tail (drain first, check after): a
@@ -332,7 +349,7 @@ impl SseDecoder {
     pub fn finish(mut self) -> Result<Vec<ServerSentEvent>, String> {
         let decoded = self.decode_bytes(true);
         self.buffer.push_str(&decoded);
-        self.apply_skip_leading_lf();
+        self.apply_skip_leading_lf(decoded.len());
         self.skip_leading_lf = false;
         let mut events = Vec::new();
         self.drain_lines(&mut events);
@@ -424,6 +441,55 @@ mod tests {
         let events = decoder.feed(b"\ndata: second\r\n\r\n").expect("feed");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "first\nsecond");
+    }
+
+    fn expected_event(event: Option<&str>, data: &str, raw: &[&str]) -> ServerSentEvent {
+        ServerSentEvent {
+            event: event.map(str::to_owned),
+            data: data.to_owned(),
+            raw: raw.iter().map(|line| (*line).to_owned()).collect(),
+        }
+    }
+
+    /// `packages/ai/test/sse.test.ts` "does not carry an empty event name into
+    /// the next event" @ fb0fe823: an `event:` line with an empty name is
+    /// neither dispatched as an empty event nor carried into the next one
+    /// (KI-12; rpi used to dispatch `{event: "", data: ""}` first).
+    #[test]
+    fn empty_event_name_is_not_carried_into_the_next_event() {
+        let events = feed_all(&[b"event:\n\ndata: x\n\n"]);
+        assert_eq!(events, vec![expected_event(None, "x", &["data: x"])]);
+    }
+
+    /// `packages/ai/test/sse.test.ts` "drops comment lines of events without
+    /// data" @ fb0fe823: the comment belongs to a data-less block and is
+    /// dropped with it, not merged into the next event's raw lines (KI-12).
+    #[test]
+    fn comment_lines_of_dataless_events_are_dropped() {
+        let events = feed_all(&[b": ping\n\ndata: x\n\n"]);
+        assert_eq!(events, vec![expected_event(None, "x", &["data: x"])]);
+        // A comment inside an event that has data stays in its raw lines.
+        let events = feed_all(&[b": keepalive\ndata: y\n\n"]);
+        assert_eq!(events[0].raw, vec![": keepalive", "data: y"]);
+    }
+
+    /// `\r`, `\n`, `\n` as three chunks: the first LF completes the CRLF,
+    /// the second is a blank line that dispatches the event (upstream clears
+    /// `skipLeadingLf` on any non-empty text; KI-12). rpi used to drop the
+    /// second LF as well and leave the event pending.
+    #[test]
+    fn lone_lf_after_a_split_crlf_is_a_blank_line() {
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.feed(b"data: a\r").expect("feed").is_empty());
+        assert!(
+            decoder.feed(b"\n").expect("feed").is_empty(),
+            "the LF completes the CRLF, not a blank line"
+        );
+        assert_eq!(
+            decoder.feed(b"\n").expect("feed"),
+            vec![expected_event(None, "a", &["data: a"])],
+            "the lone LF after the split CRLF ends the event"
+        );
     }
 
     /// Lone CR still terminates lines, including across chunks.
