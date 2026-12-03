@@ -254,4 +254,27 @@ mod tests {
         );
         assert_eq!(visible_width(&truncated[0]), width);
     }
+
+    /// R110-S13 (TE-D56, fleet-transcript.ts:46-56): a long bash command
+    /// line rendered without the `truncate` prop wraps to the render width —
+    /// every line fits and the whole command stays visible, as the fleet's
+    /// expanded command lines need (upstream `wrapTextWithAnsi(width - 4)`).
+    #[test]
+    fn text_without_truncate_wraps_a_long_command_line() {
+        let theme = Arc::new(crate::core::themes::load_theme("dark", None).unwrap());
+        let command = format!("  $ {}", "cargo build --release --locked -p rpi ".repeat(6));
+        let tree = serde_json::json!({
+            "type": "text",
+            "props": {"text": command, "fg": "dim"},
+        });
+        let width = 40;
+        let lines = component_from_tree(&tree, &theme).render(width);
+        assert!(lines.len() > 1, "a 200+ character line wraps at 40 columns");
+        assert!(
+            lines.iter().all(|line| visible_width(line) <= width),
+            "{lines:?}"
+        );
+        let kept: usize = lines.iter().map(|line| line.matches("cargo").count()).sum();
+        assert_eq!(kept, 6, "wrapping keeps the whole command: {lines:?}");
+    }
 }

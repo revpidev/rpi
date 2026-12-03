@@ -17,7 +17,9 @@
 //!   is a quiet-period cost optimization (during activity the duration
 //!   fields change every tick and the key intentionally never matches).
 //! - Rows are single-column concatenations with `truncate` (TE11 FR-E.2) —
-//!   no width awareness, no resize subscription (TE11 Out).
+//!   no width awareness, no resize subscription (TE11 Out). The bash command
+//!   lines under an expanded row are the exception: they wrap to the render
+//!   width like upstream (R110-S13, TE-D56 closed by V110-11).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -417,8 +419,10 @@ fn row_glyph(state: &str, duration_ms: u64) -> (String, &'static str) {
 
 /// The widget ComponentTree. Collapsed: one summary line. Expanded: up to
 /// `MAX_TREE_ROWS` per-run lines (active first, then lingering) plus the
-/// capacity footer. Every line truncates (single-column concatenation,
-/// stats at line end — no width awareness by design).
+/// capacity footer. Rows truncate (single-column concatenation, stats at
+/// line end — no width awareness by design); the bash command lines under a
+/// row wrap to the render width instead (upstream `renderExpandedTool`,
+/// fleet-transcript.ts:46-56: `wrapTextWithAnsi(width - 4)` per command line).
 pub fn fleet_tree(snapshot: &FleetSnapshot, expanded: bool) -> Value {
     if !expanded {
         // Collapsed: `{N} agents · {longest active duration} · Async runs
@@ -565,6 +569,9 @@ pub fn fleet_tree(snapshot: &FleetSnapshot, expanded: bool) -> Value {
         // f8248a7d): the bash call's whole command, every line under the
         // row (`$ ` on the first), while it runs and after it finishes; an
         // oversized command shows what was saved and says it was truncated.
+        // Each line wraps to the render width (TE-D56): no `truncate` prop,
+        // so the host's default word-wrap applies as upstream's
+        // `wrapTextWithAnsi` does.
         if let Some(lines) = &row.command_lines {
             for (index, line) in lines
                 .iter()
@@ -577,7 +584,6 @@ pub fn fleet_tree(snapshot: &FleetSnapshot, expanded: bool) -> Value {
                     "props": {
                         "text": format!("  {prefix}{line}"),
                         "fg": "dim",
-                        "truncate": true,
                     },
                 }));
             }
@@ -947,6 +953,19 @@ mod tests {
                 && texts.contains(&"    PY"),
             "{texts:?}"
         );
+        // TE-D56: a command line wraps to the render width like upstream's
+        // `wrapTextWithAnsi(width - 4)` — its node carries no `truncate`
+        // (the host's default is word-wrap); the row line above it still
+        // truncates.
+        for node in tree["children"].as_array().unwrap() {
+            let text = node["props"]["text"].as_str().unwrap();
+            let is_command_line = text.starts_with("  $ ") || text.starts_with("    ");
+            assert_eq!(
+                node["props"].get("truncate").is_none(),
+                is_command_line,
+                "command lines wrap, row lines truncate: {text:?}"
+            );
+        }
         // Collapsed: the one-line summary only.
         let collapsed = fleet_tree(
             &FleetSnapshot {
