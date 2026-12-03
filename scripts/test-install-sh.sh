@@ -30,6 +30,12 @@ export RPI_INSTALL_ADD_PATH=0
 # The legacy checks exercise the mini (binary-only) install path; the profile
 # matrix at the end explicitly overrides this for standard/full/static runs.
 export RPI_INSTALL_PROFILE=mini
+# The fake release server is a local Python process; under heavy parallel
+# load it can take longer than the installer's 10 s connect budget to answer,
+# which failed the mirror-fallback act with the retries exhausted instead of
+# exercising any installer behaviour (KI-13). The timeout and retry semantics
+# themselves are covered by the dedicated stall/retry acts below.
+export RPI_INSTALL_CONNECT_TIMEOUT=30
 unset ZDOTDIR XDG_CONFIG_HOME RPI_NONINTERACTIVE RPI_INSTALL_PROMPT_TIMEOUT
 unset RPI_INSTALL_YES RPI_INSTALL_STATIC_FALLBACK RPI_CODING_AGENT_DIR
 unset RPI_INSTALL_CACHE_DIR RPI_INSTALL_REQUIRE_PLUGINS RPI_INSTALL_NO_CACHE
@@ -390,16 +396,35 @@ import sys
 import time
 
 
+# Validators (ETag / Last-Modified) per served file, computed once per
+# (mtime, size) instead of a whole-file sha256 on every request: KI-13 —
+# under load the per-request hashing of the multi-MiB assets starved the
+# server past the installer's retry budget. A rewritten asset (the re-pushed
+# release case below) has a new mtime or size and is re-hashed.
+VALIDATORS = {}
+
+
+def validators_for(path, stat):
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = VALIDATORS.get(path)
+    if cached and cached[0] == key:
+        return cached[1], cached[2]
+    with open(path, "rb") as handle:
+        etag = '"%s"' % hashlib.sha256(handle.read()).hexdigest()[:32]
+    last_modified = email.utils.formatdate(stat.st_mtime, usegmt=True)
+    VALIDATORS[path] = (key, etag, last_modified)
+    return etag, last_modified
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def send_file(self, head_only):
         path = self.translate_path(self.path)
         if not os.path.isfile(path):
             self.send_error(404)
             return
+        etag, last_modified = validators_for(path, os.stat(path))
         with open(path, "rb") as handle:
             data = handle.read()
-        etag = '"%s"' % hashlib.sha256(data).hexdigest()[:32]
-        last_modified = email.utils.formatdate(os.path.getmtime(path), usegmt=True)
         status = 200
         start, end = 0, len(data) - 1
         range_header = self.headers.get("Range")
