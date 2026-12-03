@@ -9,12 +9,18 @@
 //!   message `"Cancelled"`.
 //! - `fetch` becomes `reqwest` (rustls); the per-request 15s
 //!   `AbortSignal.timeout(15_000)` becomes the client-level request timeout.
+//! - `watch()` decodes the event stream with the shared
+//!   [`rpi_ai::api::sse::SseDecoder`] exactly as upstream #12451 does
+//!   (client.ts:250-268 @ fb0fe823); the decoder's 1 MiB unterminated-line
+//!   cap is rpi's own bound (P2-4) and ends the watch with an error — the
+//!   polling loops swallow watcher errors and stay authoritative.
 //! - Connection-failure classification lives on [`LlamaError::connection`]
 //!   (reqwest `is_connect`/`is_timeout`); upstream pattern-matches the undici
 //!   message text (`fetch failed`/`timeout`/`network`, D-047).
 
 use std::sync::{Arc, Mutex};
 
+use rpi_ai::api::sse::SseDecoder;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -396,53 +402,21 @@ pub struct LlamaClient {
     stream_http: reqwest::Client,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Bytes examined by the llama SSE frame search on this thread since the
-    /// last [`take_frame_search_bytes`] (V110-08 count invariant; test
-    /// support, inert otherwise).
-    static FRAME_SEARCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn note_frame_search(bytes: usize) {
-    FRAME_SEARCH_BYTES.with(|count| count.set(count.get() + bytes as u64));
-}
-
-#[cfg(not(test))]
-fn note_frame_search(_bytes: usize) {}
-
-/// Bytes examined by the llama SSE frame search since the last call (test
-/// support for the linearity invariant; inert otherwise).
-#[cfg(test)]
-pub(crate) fn take_frame_search_bytes() -> u64 {
-    FRAME_SEARCH_BYTES.with(std::cell::Cell::take)
-}
-
-/// Appends `chunk` to `buffer`, hands every complete `\n\n`-delimited frame
-/// to `on_frame` and removes it. All bytes left in `buffer` were examined,
-/// so the next call searches only the new chunk plus the one byte before it
-/// (a boundary may straddle the chunk edge): a large frame arriving in many
-/// chunks is scanned once (#12224).
-fn push_sse_chunk(buffer: &mut Vec<u8>, chunk: &[u8], on_frame: &mut impl FnMut(&[u8])) {
-    // One byte of overlap: a `\n\n` boundary may straddle the chunk edge.
-    let mut search_from = buffer.len().saturating_sub(1);
-    buffer.extend_from_slice(chunk);
-    loop {
-        note_frame_search(buffer.len() - search_from);
-        let Some(boundary) = buffer[search_from..]
-            .windows(2)
-            .position(|window| window == b"\n\n")
-            .map(|offset| search_from + offset)
-        else {
-            break;
-        };
-        let frame = buffer[..boundary].to_vec();
-        buffer.drain(..boundary + 2);
-        on_frame(&frame);
-        // The remaining bytes were never examined: start over at the front.
-        search_from = 0;
+/// The `JSON.parse` + shape check of `watch()` (client.ts:263-264): empty
+/// `data` is skipped, a malformed payload or one without a string `model`
+/// and `event` is ignored (catalog polling remains authoritative).
+fn parse_model_event(data: &str) -> Option<LlamaModelEvent> {
+    if data.is_empty() {
+        return None;
     }
+    let value: Value = serde_json::from_str(data).ok()?;
+    let model = value.get("model")?.as_str()?;
+    let event_name = value.get("event")?.as_str()?;
+    Some(LlamaModelEvent {
+        model: model.to_owned(),
+        event: event_name.to_owned(),
+        data: value.get("data").cloned(),
+    })
 }
 
 impl LlamaClient {
@@ -633,9 +607,11 @@ impl LlamaClient {
         Ok(())
     }
 
-    /// `watch(onEvent, signal)` (client.ts:213-245): consume `/models/sse`
-    /// until the stream ends or the token cancels. Malformed events are
-    /// ignored (catalog polling remains authoritative).
+    /// `watch(onEvent, signal)` (client.ts:250-268 @ fb0fe823): consume
+    /// `/models/sse` until the stream ends or the token cancels, decoding the
+    /// body with the shared [`SseDecoder`] (upstream #12451: a lone CR and a
+    /// CRLF split across chunks are line endings like any other). Malformed
+    /// events are ignored (catalog polling remains authoritative).
     pub async fn watch<F: FnMut(LlamaModelEvent) + Send>(
         &self,
         on_event: &mut F,
@@ -656,7 +632,11 @@ impl LlamaClient {
             )));
         }
         let cancelled = || signal.is_some_and(CancellationToken::is_cancelled);
-        let mut buffer: Vec<u8> = Vec::new();
+        // One decoder for the whole body: a multi-byte UTF-8 character or a
+        // CRLF split across chunks survives, and a large event arriving in
+        // many chunks is scanned once (#12224 — the decoder examines only the
+        // new bytes of every chunk).
+        let mut decoder = SseDecoder::without_raw_lines();
         let mut stream = response.bytes_stream();
         loop {
             if cancelled() {
@@ -675,42 +655,12 @@ impl LlamaClient {
                 return Ok(());
             };
             let chunk = chunk.map_err(|error| transport_error(&error))?;
-            // Accumulate raw bytes and decode whole frames only: decoding
-            // per chunk could corrupt a multi-byte UTF-8 character split
-            // across TCP segments and drop the event (T14 review m1). CR
-            // bytes are stripped at the byte level (SSE uses CRLF line
-            // endings; a frame boundary is then `\n\n`).
-            let chunk = chunk
-                .as_ref()
-                .iter()
-                .copied()
-                .filter(|byte| *byte != b'\r')
-                .collect::<Vec<u8>>();
-            push_sse_chunk(&mut buffer, &chunk, &mut |frame: &[u8]| {
-                let data = String::from_utf8_lossy(frame)
-                    .split('\n')
-                    .filter_map(|line| line.strip_prefix("data:"))
-                    .map(str::trim_start)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if data.is_empty() {
-                    return;
+            let events = decoder.feed(chunk.as_ref()).map_err(LlamaError::new)?;
+            for event in events {
+                if let Some(event) = parse_model_event(&event.data) {
+                    on_event(event);
                 }
-                let Ok(event) = serde_json::from_str::<Value>(&data) else {
-                    return;
-                };
-                let (Some(model), Some(event_name)) = (
-                    event.get("model").and_then(Value::as_str),
-                    event.get("event").and_then(Value::as_str),
-                ) else {
-                    return;
-                };
-                on_event(LlamaModelEvent {
-                    model: model.to_owned(),
-                    event: event_name.to_owned(),
-                    data: event.get("data").cloned(),
-                });
-            });
+            }
         }
     }
 
@@ -1063,56 +1013,129 @@ mod tests {
         );
     }
 
-    /// Upstream #12451 (closes #12224): a large frame arriving in many chunks
-    /// is searched once; frames split at every chunk boundary still decode.
+    /// Upstream #12451 (closes #12224): `watch()` decodes with the shared
+    /// `SseDecoder`. A large event arriving in many chunks is scanned once
+    /// (the decoder's `bytes_scanned` stays within 2x the input), and a lone
+    /// CR or a CRLF split across chunks is a line ending like any other.
     #[test]
-    fn large_frames_in_chunks_are_searched_once() {
+    fn watch_frames_decode_through_the_shared_sse_decoder() {
         let payload = "x".repeat(1024 * 1024);
         let text = format!(
             "data: {{\"model\":\"m\",\"event\":\"a\",\"data\":\"{payload}\"}}\n\n\
              data: {{\"model\":\"m\",\"event\":\"b\"}}\n\n"
         );
-        let _ = take_frame_search_bytes();
-        let mut frames = Vec::new();
-        let mut buffer = Vec::new();
+        let mut decoder = SseDecoder::without_raw_lines();
+        let mut events = Vec::new();
         for chunk in text.as_bytes().chunks(4096) {
-            push_sse_chunk(&mut buffer, chunk, &mut |frame: &[u8]| {
-                frames.push(frame.to_vec())
-            });
+            events.extend(decoder.feed(chunk).expect("feed"));
         }
-        assert_eq!(frames.len(), 2);
-        assert_eq!(
-            frames[1],
-            b"data: {\"model\":\"m\",\"event\":\"b\"}".to_vec()
-        );
-        assert!(frames[0].starts_with(b"data: {\"model\""));
-        let searched = take_frame_search_bytes();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].data, "{\"model\":\"m\",\"event\":\"b\"}");
+        assert!(events[0].data.contains(&payload));
+        let scanned = decoder.bytes_scanned();
         assert!(
-            searched <= 2 * text.len() as u64,
-            "searched {searched} bytes for a {}-byte stream",
+            scanned <= 2 * text.len() as u64,
+            "scanned {scanned} bytes for a {}-byte stream",
             text.len()
         );
-        // A boundary split at every position of a small stream.
-        let stream = b"data: {\"a\":1}\r\n\r\ndata: {\"a\":2}\n\n";
-        for size in 1..=stream.len() {
-            let mut buffer = Vec::new();
-            let mut frames = Vec::new();
-            for chunk in stream.chunks(size) {
-                let chunk: Vec<u8> = chunk
-                    .iter()
-                    .copied()
-                    .filter(|byte| *byte != b'\r')
-                    .collect();
-                push_sse_chunk(&mut buffer, &chunk, &mut |frame: &[u8]| {
-                    frames.push(frame.to_vec())
-                });
-            }
-            assert_eq!(
-                frames,
-                vec![b"data: {\"a\":1}".to_vec(), b"data: {\"a\":2}".to_vec()],
-                "chunk size {size}"
+        assert!(decoder.buffer_copies() <= text.len() as u64 / 4096 + 2);
+
+        // Every chunk boundary, with every line ending: the same two events.
+        for separator in ["\n", "\r\n", "\r"] {
+            let stream = format!(
+                "data: {{\"a\":1}}{separator}{separator}data: {{\"a\":2}}{separator}{separator}"
             );
+            for size in 1..=stream.len() {
+                let mut decoder = SseDecoder::without_raw_lines();
+                let mut events = Vec::new();
+                for chunk in stream.as_bytes().chunks(size) {
+                    events.extend(decoder.feed(chunk).expect("feed"));
+                }
+                let data: Vec<&str> = events.iter().map(|event| event.data.as_str()).collect();
+                assert_eq!(
+                    data,
+                    ["{\"a\":1}", "{\"a\":2}"],
+                    "separator {separator:?}, chunk size {size}"
+                );
+            }
         }
+    }
+
+    /// The shape check of `watch()`: empty `data` is skipped, malformed or
+    /// shapeless payloads are ignored, `data` passes through as it is.
+    #[test]
+    fn model_event_parsing_ignores_malformed_payloads() {
+        assert_eq!(parse_model_event(""), None);
+        assert_eq!(parse_model_event("  \n"), None);
+        assert_eq!(parse_model_event("not json"), None);
+        assert_eq!(parse_model_event("{\"model\":\"m\"}"), None);
+        assert_eq!(parse_model_event("{\"model\":1,\"event\":\"e\"}"), None);
+        assert_eq!(
+            parse_model_event(
+                "{\"model\":\"m\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}"
+            ),
+            Some(LlamaModelEvent {
+                model: "m".to_owned(),
+                event: "model_status".to_owned(),
+                data: Some(serde_json::json!({"status": "loaded"})),
+            })
+        );
+    }
+
+    /// The shared decoder bounds an unterminated line (P2-4): an event
+    /// stream that never ends a line fails the watch instead of growing
+    /// without bound; the polling loops stay authoritative.
+    #[test]
+    fn watch_fails_on_an_unterminated_line_over_the_cap() {
+        let mut decoder = SseDecoder::without_raw_lines();
+        let error = decoder
+            .feed(&vec![b'x'; rpi_ai::api::sse::MAX_SSE_LINE_BYTES + 1])
+            .expect_err("over the cap");
+        assert!(error.contains("SSE line exceeds"), "{error}");
+    }
+
+    /// Serves one raw HTTP response (no content length, the connection
+    /// closes after the body) in 7-byte pieces, so line breaks and UTF-8
+    /// sequences are split across reads.
+    fn serve_once(body: Vec<u8>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .expect("head");
+            for piece in body.chunks(7) {
+                stream.write_all(piece).expect("body");
+            }
+        });
+        url
+    }
+
+    /// Upstream #12451 through `watch()` itself: a lone CR and a CRLF are
+    /// line endings, so every event of such a stream is delivered. The
+    /// hand-rolled framing dropped the lone-CR event (it deleted CR bytes,
+    /// merging the two `data:` lines into one unparsable frame; D-113).
+    #[tokio::test]
+    async fn watch_accepts_lone_cr_line_endings() {
+        let body =
+            b"data: {\"model\":\"m\",\"event\":\"a\"}\r\rdata: {\"model\":\"m\",\"event\":\"b\"}\r\n\r\n"
+                .to_vec();
+        let client = LlamaClient::new(&serve_once(body), None).expect("client");
+        let mut seen = Vec::new();
+        client
+            .watch(&mut |event: LlamaModelEvent| seen.push(event.event), None)
+            .await
+            .expect("watch");
+        assert_eq!(seen, ["a", "b"]);
     }
 
     /// `isModelInfo` drives the router-mode validation error (client.ts:
