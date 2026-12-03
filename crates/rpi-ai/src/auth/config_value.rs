@@ -556,9 +556,10 @@ mod tests {
 
     #[test]
     fn caches_successful_and_failed_commands_until_explicitly_cleared() {
-        // Only this test touches the cache lifecycle (upstream clears in
-        // beforeEach/afterEach); other tests use distinct command strings.
-        clear_config_value_cache();
+        // The cache lifecycle is exercised on this test's own command
+        // strings only (KI-14): a whole-table clear here wiped the cached
+        // failure another test was holding (`!command` results persist for
+        // the process lifetime), so entries are cleared by name.
         let dir = temp_dir("counter");
         let counter_file = dir.join("counter");
         std::fs::write(&counter_file, "0").expect("seed counter");
@@ -567,6 +568,10 @@ mod tests {
         let success = format!(
             "!sh -c 'count=$(cat \"{path}\"); echo $((count + 1)) > \"{path}\"; echo value'"
         );
+        let failure =
+            format!("!sh -c 'count=$(cat \"{path}\"); echo $((count + 1)) > \"{path}\"; exit 1'");
+        clear_config_value_cache_entry(&success);
+        clear_config_value_cache_entry(&failure);
         assert_eq!(
             resolve_config_value(&success, None).as_deref(),
             Some("value")
@@ -580,7 +585,8 @@ mod tests {
             "1"
         );
 
-        clear_config_value_cache();
+        // Forgetting the one entry re-executes it; the table is not touched.
+        clear_config_value_cache_entry(&success);
         assert_eq!(
             resolve_config_value(&success, None).as_deref(),
             Some("value")
@@ -590,8 +596,6 @@ mod tests {
             "2"
         );
 
-        let failure =
-            format!("!sh -c 'count=$(cat \"{path}\"); echo $((count + 1)) > \"{path}\"; exit 1'");
         assert_eq!(resolve_config_value(&failure, None), None);
         assert_eq!(resolve_config_value(&failure, None), None);
         assert_eq!(
@@ -599,7 +603,8 @@ mod tests {
             "3"
         );
 
-        clear_config_value_cache();
+        clear_config_value_cache_entry(&success);
+        clear_config_value_cache_entry(&failure);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
