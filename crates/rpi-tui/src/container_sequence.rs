@@ -1429,7 +1429,11 @@ mod tests {
         );
         // A structural change inside the nested document moves the clock;
         // the outer index syncs the nested document again and sees the new
-        // block without any outer child being marked.
+        // block without any outer child being marked. The push is the only
+        // clock bump unless a parallel test's `mark_dirty` / `mark_all_dirty`
+        // lands in between (KI-11): then `top` is re-verified by design and
+        // only the lower bound holds.
+        let clock_before = crate::tui::revision_clock();
         nested_container
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1438,10 +1442,12 @@ mod tests {
         let (third, examined) = sync(&mut state, &children);
         assert_eq!(third.height, 3);
         // The nested document (1) and, through its own realign, its two
-        // children; the outer `top` block stays unexamined. KI-11: a
-        // parallel test's `mark_all_dirty` between the push and this sync
-        // re-verifies `top` too by design, so only the lower bound is exact.
-        assert!(examined >= 3, "the nested document was synced: {examined}");
+        // children; the outer `top` block stays unexamined.
+        if crate::tui::revision_clock() == clock_before.wrapping_add(1) {
+            assert_eq!(examined, 3, "the nested document was synced: {examined}");
+        } else {
+            assert!(examined >= 3, "the nested document was synced: {examined}");
+        }
         // An untrusted block inside the nested document keeps the outer
         // index syncing it every frame (the block renders per frame).
         nested_container
