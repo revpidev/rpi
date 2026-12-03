@@ -8,9 +8,13 @@
 //! and terminal state restore on `stop()`.
 //!
 //! Intentional differences:
+//! - Timed-out CSI fragments are joined with later input (ADR-0053, KI-01).
+//!   Upstream v1.7.0 forwards an `ESC[<` mouse-report prefix as soon as its
+//!   50ms sequence timeout expires and buffers only the two negotiation
+//!   prefixes for 150ms; see [`ProcessTerminal::handle_stdin_data`].
 //! - Timers become explicit deadlines, matching `StdinBuffer`
-//!   (`stdin_buffer.rs`): the 150ms keyboard-protocol-fragment flush timer
-//!   (upstream `keyboardProtocolBufferFlushTimer`) and the 1s OSC 9;4
+//!   (`stdin_buffer.rs`): the CSI fragment join timer (upstream
+//!   `keyboardProtocolBufferFlushTimer`) and the 1s OSC 9;4
 //!   progress keepalive (upstream `progressInterval`) are exposed via
 //!   [`Terminal::next_flush_deadline`] / [`Terminal::tick`] and driven by the
 //!   TUI event loop. [`Terminal::pump`] combines the channel wait, event
@@ -136,8 +140,17 @@ const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
 /// (press/repeat/release), 4 = report alternate keys (shifted key, base
 /// layout key).
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS: u8 = 7;
-/// `KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS` (terminal.ts:16).
-const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT: Duration = Duration::from_millis(150);
+/// `KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS` (terminal.ts:16): upstream
+/// waits 150ms for the rest of a split keyboard-protocol response. ADR-0053
+/// (KI-01) keeps one join window for every timed-out CSI fragment; upstream's
+/// 150ms is a subset of it, and an orphan fragment is forwarded as input when
+/// the window ends instead of after 150ms.
+const CSI_FRAGMENT_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// ADR-0053: upper bound on a stashed CSI fragment. The longest legitimate
+/// CSI (an SGR mouse report, a Kitty key report, a device-attributes reply) is
+/// far shorter; a longer tail is forwarded as it is instead of being stashed
+/// and grown without bound.
+const MAX_CSI_FRAGMENT_BYTES: usize = 64;
 /// `PI_TUI_WRITE_LOG` (terminal.ts:112) — Rpi rename (ADR-0001), mirrored
 /// from `rpi::core::environment::ENV_TUI_WRITE_LOG` (rpi-tui cannot depend
 /// on rpi, coding-standards §2.2).
@@ -182,16 +195,17 @@ pub fn parse_keyboard_protocol_negotiation_sequence(
     None
 }
 
-/// `isKeyboardProtocolNegotiationSequencePrefix` (terminal.ts:36-38).
-fn is_keyboard_protocol_negotiation_sequence_prefix(sequence: &str) -> bool {
-    if sequence == "\x1b[" {
-        return true;
-    }
-    // /^\x1b\[\?[\d;]*$/
-    match sequence.strip_prefix("\x1b[?") {
-        Some(rest) => rest.bytes().all(|b| b.is_ascii_digit() || b == b';'),
-        None => false,
-    }
+/// ADR-0053 (KI-01): a CSI sequence that has not reached its final byte —
+/// `ESC[` followed only by parameter bytes (0x30-0x3F) and intermediate bytes
+/// (0x20-0x2F). Upstream `isKeyboardProtocolNegotiationSequencePrefix`
+/// (terminal.ts:36-38) recognizes the two negotiation shapes of this family
+/// (`ESC[` and `/^\x1b\[\?[\d;]*$/`); an SGR mouse report's `ESC[<` or
+/// `ESC[<4;38;16` is the same kind of incomplete sequence, so every timed-out
+/// CSI prefix waits for its tail.
+fn is_csi_sequence_fragment(sequence: &str) -> bool {
+    sequence
+        .strip_prefix("\x1b[")
+        .is_some_and(|rest| rest.bytes().all(|byte| (0x20..=0x3f).contains(&byte)))
 }
 
 /// `isAppleTerminalSession` (terminal.ts:40-42).
@@ -413,15 +427,15 @@ pub trait Terminal {
 
     /// Rust addition (explicit-deadline replacement for the upstream timers,
     /// see header note): the next instant at which [`Terminal::tick`] has
-    /// work to do — StdinBuffer tail flush, keyboard-protocol fragment flush
-    /// or progress keepalive. `None` when no deadline is pending.
+    /// work to do — StdinBuffer tail flush, CSI fragment join window or
+    /// progress keepalive. `None` when no deadline is pending.
     fn next_flush_deadline(&self) -> Option<Instant> {
         None
     }
 
     /// Rust addition: fire every deadline that has expired by `now`
-    /// (StdinBuffer flush routed through negotiation, keyboard-protocol
-    /// fragment flush forwarded as plain input, progress keepalive rewrite).
+    /// (StdinBuffer flush routed through negotiation, an expired CSI
+    /// fragment window forwarded as plain input, progress keepalive rewrite).
     /// Called by [`Terminal::pump`]; also usable standalone.
     fn tick(&mut self, _now: Instant) {}
 
@@ -708,9 +722,17 @@ pub struct ProcessTerminal<W: Write = io::Stdout> {
     kitty_protocol_active: bool,
     modify_other_keys_active: bool,
     keyboard_protocol_pushed: bool,
-    keyboard_protocol_negotiation_buffer: String,
-    /// Explicit-deadline form of `keyboardProtocolBufferFlushTimer`.
-    keyboard_protocol_negotiation_flush_deadline: Option<Instant>,
+    /// ADR-0053: the timed-out CSI fragment (`ESC[`, `ESC[?1;2`,
+    /// `ESC[<4;38;16`, ...) waiting for the rest of its sequence. Upstream's
+    /// `keyboardProtocolNegotiationBuffer` kept only the two negotiation
+    /// prefixes; this is the same buffer for every CSI prefix.
+    csi_fragment_buffer: String,
+    /// When the stashed fragment first timed out: the join window is measured
+    /// from there and a continuation does not extend it.
+    csi_fragment_since: Option<Instant>,
+    /// Explicit-deadline form of the fragment flush timer (upstream
+    /// `keyboardProtocolBufferFlushTimer`).
+    csi_fragment_flush_deadline: Option<Instant>,
     stdin_buffer: Option<StdinBuffer>,
     /// Explicit-deadline form of `progressInterval`.
     progress_keepalive_deadline: Option<Instant>,
@@ -773,8 +795,9 @@ impl<W: Write> ProcessTerminal<W> {
             kitty_protocol_active: false,
             modify_other_keys_active: false,
             keyboard_protocol_pushed: false,
-            keyboard_protocol_negotiation_buffer: String::new(),
-            keyboard_protocol_negotiation_flush_deadline: None,
+            csi_fragment_buffer: String::new(),
+            csi_fragment_since: None,
+            csi_fragment_flush_deadline: None,
             stdin_buffer: None,
             progress_keepalive_deadline: None,
             program_status: None,
@@ -832,7 +855,7 @@ impl<W: Write> ProcessTerminal<W> {
         }));
         self.keyboard_protocol_pushed = true;
         self.pending_keyboard_protocol_device_attributes += 1;
-        self.clear_keyboard_protocol_negotiation_buffer();
+        self.clear_csi_fragment_buffer();
         let program_status_override = self.program_status_env.as_deref();
         self.program_status_supported = program_status_override == Some("1");
         self.program_status_query_pending =
@@ -973,9 +996,22 @@ impl<W: Write> ProcessTerminal<W> {
 
     /// Upstream `stdinDataHandler` (terminal.ts:202-204): pipe stdin data
     /// through the StdinBuffer, then route the emitted events.
+    ///
+    /// ADR-0053 (KI-01): a stashed CSI fragment goes back through the
+    /// StdinBuffer ahead of the new input, so a sequence the transport split
+    /// across two reads parses exactly as it would have in one read (bracketed
+    /// paste markers included). A tail that is still incomplete times out in
+    /// the StdinBuffer again and is re-stashed under the window it started.
     fn handle_stdin_data(&mut self, data: &str) {
+        let stashed = std::mem::take(&mut self.csi_fragment_buffer);
+        self.csi_fragment_flush_deadline = None;
+        let input = if stashed.is_empty() {
+            data.to_owned()
+        } else {
+            format!("{stashed}{data}")
+        };
         let events = match self.stdin_buffer.as_mut() {
-            Some(buffer) => buffer.process(data),
+            Some(buffer) => buffer.process(&input),
             None => return,
         };
         for event in events {
@@ -989,6 +1025,16 @@ impl<W: Write> ProcessTerminal<W> {
                     }
                 }
             }
+        }
+        // The window stays open only while the StdinBuffer still holds a CSI
+        // tail: the fragment is still incomplete and will come back through
+        // its sequence timeout.
+        let holds_csi_tail = self
+            .stdin_buffer
+            .as_ref()
+            .is_some_and(|buffer| is_csi_sequence_fragment(buffer.get_buffer()));
+        if !holds_csi_tail {
+            self.csi_fragment_since = None;
         }
     }
 
@@ -1005,8 +1051,9 @@ impl<W: Write> ProcessTerminal<W> {
             return;
         }
         match self.read_keyboard_protocol_negotiation_sequence(sequence) {
-            // Wait briefly for the rest of a split Kitty response.
-            NegotiationRead::Pending => self.schedule_keyboard_protocol_negotiation_buffer_flush(),
+            // The rest of a timed-out CSI sequence is stashed for its join
+            // window (ADR-0053); the deadline was set when it was stashed.
+            NegotiationRead::Pending => {}
             NegotiationRead::Sequence { parsed, sequence } => {
                 if !self.handle_keyboard_protocol_negotiation_sequence(parsed) {
                     // `negotiation?.sequence ?? sequence` (terminal.ts:256): a
@@ -1026,7 +1073,7 @@ impl<W: Write> ProcessTerminal<W> {
         &mut self,
         negotiation_sequence: KeyboardProtocolNegotiationSequence,
     ) -> bool {
-        self.clear_keyboard_protocol_negotiation_buffer();
+        self.clear_csi_fragment_buffer();
         if negotiation_sequence == KeyboardProtocolNegotiationSequence::DeviceAttributes {
             if self.pending_keyboard_protocol_device_attributes == 0 {
                 return false;
@@ -1058,24 +1105,14 @@ impl<W: Write> ProcessTerminal<W> {
     }
 
     /// Upstream `readKeyboardProtocolNegotiationSequence`
-    /// (terminal.ts:252-276).
+    /// (terminal.ts:252-276), generalized by ADR-0053: every timed-out CSI
+    /// prefix waits for its tail, not only the two negotiation prefixes.
+    /// [`Self::handle_stdin_data`] joins a stashed fragment with the next
+    /// input before anything is routed, so the buffer is normally empty here;
+    /// a sequence routed while a fragment is still stashed is not joined —
+    /// the fragment goes out first, as before the fix.
     fn read_keyboard_protocol_negotiation_sequence(&mut self, sequence: &str) -> NegotiationRead {
-        if !self.keyboard_protocol_negotiation_buffer.is_empty() {
-            let buffered_sequence =
-                format!("{}{sequence}", self.keyboard_protocol_negotiation_buffer);
-            if let Some(parsed) = parse_keyboard_protocol_negotiation_sequence(&buffered_sequence) {
-                self.clear_keyboard_protocol_negotiation_buffer();
-                return NegotiationRead::Sequence {
-                    parsed,
-                    sequence: buffered_sequence,
-                };
-            }
-            if is_keyboard_protocol_negotiation_sequence_prefix(&buffered_sequence) {
-                self.set_keyboard_protocol_negotiation_buffer(buffered_sequence);
-                return NegotiationRead::Pending;
-            }
-            self.flush_keyboard_protocol_negotiation_buffer_as_input();
-        }
+        self.flush_csi_fragment_as_input();
 
         if let Some(parsed) = parse_keyboard_protocol_negotiation_sequence(sequence) {
             return NegotiationRead::Sequence {
@@ -1083,49 +1120,44 @@ impl<W: Write> ProcessTerminal<W> {
                 sequence: sequence.to_string(),
             };
         }
-        if is_keyboard_protocol_negotiation_sequence_prefix(sequence) {
-            self.set_keyboard_protocol_negotiation_buffer(sequence.to_string());
+        if is_csi_sequence_fragment(sequence) && sequence.len() <= MAX_CSI_FRAGMENT_BYTES {
+            self.stash_csi_fragment(sequence.to_owned());
             return NegotiationRead::Pending;
         }
         NegotiationRead::NotNegotiation
     }
 
-    /// Upstream `setKeyboardProtocolNegotiationBuffer` (terminal.ts:278-281).
-    fn set_keyboard_protocol_negotiation_buffer(&mut self, sequence: String) {
-        // `clearKeyboardProtocolNegotiationBufferFlushTimer` becomes clearing
-        // the explicit deadline.
-        self.keyboard_protocol_negotiation_flush_deadline = None;
-        self.keyboard_protocol_negotiation_buffer = sequence;
+    /// ADR-0053, upstream `setKeyboardProtocolNegotiationBuffer` +
+    /// `scheduleKeyboardProtocolNegotiationBufferFlush` (terminal.ts:278-281,
+    /// 376): keep a timed-out CSI fragment until the end of its join window.
+    /// A continuation that times out again keeps the window it started with.
+    fn stash_csi_fragment(&mut self, fragment: String) {
+        let since = self.csi_fragment_since.unwrap_or_else(Instant::now);
+        self.csi_fragment_since = Some(since);
+        self.csi_fragment_flush_deadline = Some(since + CSI_FRAGMENT_JOIN_TIMEOUT);
+        self.csi_fragment_buffer = fragment;
     }
 
-    /// Upstream `clearKeyboardProtocolNegotiationBuffer` (terminal.ts:283-286).
-    fn clear_keyboard_protocol_negotiation_buffer(&mut self) {
-        self.keyboard_protocol_negotiation_flush_deadline = None;
-        self.keyboard_protocol_negotiation_buffer.clear();
+    /// Upstream `clearKeyboardProtocolNegotiationBuffer` (terminal.ts:283-286):
+    /// forget the fragment without forwarding it.
+    fn clear_csi_fragment_buffer(&mut self) {
+        self.csi_fragment_since = None;
+        self.csi_fragment_flush_deadline = None;
+        self.csi_fragment_buffer.clear();
     }
 
     /// Upstream `flushKeyboardProtocolNegotiationBufferAsInput`
-    /// (terminal.ts:288-293).
-    fn flush_keyboard_protocol_negotiation_buffer_as_input(&mut self) {
-        if self.keyboard_protocol_negotiation_buffer.is_empty() {
+    /// (terminal.ts:288-293): the window ended, or a newer sequence is routed
+    /// while a fragment is stashed — the fragment reaches the input handler
+    /// as it is.
+    fn flush_csi_fragment_as_input(&mut self) {
+        if self.csi_fragment_buffer.is_empty() {
             return;
         }
-        let sequence = std::mem::take(&mut self.keyboard_protocol_negotiation_buffer);
-        self.keyboard_protocol_negotiation_flush_deadline = None;
-        self.forward_input_sequence(&sequence);
-    }
-
-    /// Upstream `scheduleKeyboardProtocolNegotiationBufferFlush`
-    /// (terminal.ts:376); the 150ms `setTimeout` becomes an explicit
-    /// deadline fired by `tick()`.
-    fn schedule_keyboard_protocol_negotiation_buffer_flush(&mut self) {
-        if self.keyboard_protocol_negotiation_buffer.is_empty()
-            || self.keyboard_protocol_negotiation_flush_deadline.is_some()
-        {
-            return;
-        }
-        self.keyboard_protocol_negotiation_flush_deadline =
-            Some(Instant::now() + KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT);
+        let fragment = std::mem::take(&mut self.csi_fragment_buffer);
+        self.csi_fragment_since = None;
+        self.csi_fragment_flush_deadline = None;
+        self.forward_input_sequence(&fragment);
     }
 
     /// Upstream `forwardInputSequence` (terminal.ts:317-327 @ 4181f66,
@@ -1243,7 +1275,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
 
         let should_disable_kitty_protocol =
             self.keyboard_protocol_pushed || self.kitty_protocol_active;
-        self.clear_keyboard_protocol_negotiation_buffer();
+        self.clear_csi_fragment_buffer();
 
         // Disable Kitty keyboard protocol if not already done by drain_input().
         if should_disable_kitty_protocol {
@@ -1310,7 +1342,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
         Box::pin(async move {
             let should_disable_kitty_protocol =
                 self.keyboard_protocol_pushed || self.kitty_protocol_active;
-            self.clear_keyboard_protocol_negotiation_buffer();
+            self.clear_csi_fragment_buffer();
             if should_disable_kitty_protocol {
                 // Disable Kitty keyboard protocol first so any late key
                 // releases do not generate new Kitty escape sequences.
@@ -1356,7 +1388,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
         let idle = Duration::from_millis(idle_ms.unwrap_or(50));
         let should_disable_kitty_protocol =
             self.keyboard_protocol_pushed || self.kitty_protocol_active;
-        self.clear_keyboard_protocol_negotiation_buffer();
+        self.clear_csi_fragment_buffer();
         if should_disable_kitty_protocol {
             self.write_direct("\x1b[<u");
             self.keyboard_protocol_pushed = false;
@@ -1496,7 +1528,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
             self.stdin_buffer
                 .as_ref()
                 .and_then(StdinBuffer::flush_deadline),
-            self.keyboard_protocol_negotiation_flush_deadline,
+            self.csi_fragment_flush_deadline,
             self.progress_keepalive_deadline,
         ]
         .into_iter()
@@ -1516,14 +1548,13 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
             self.route_data_sequence(&sequence);
         }
 
-        // Keyboard-protocol fragment flush (upstream 150ms timer callback,
-        // terminal.ts:376).
+        // CSI fragment join window ended without a completion (upstream's
+        // keyboard-protocol fragment timer callback, terminal.ts:376).
         if self
-            .keyboard_protocol_negotiation_flush_deadline
+            .csi_fragment_flush_deadline
             .is_some_and(|deadline| now >= deadline)
         {
-            self.keyboard_protocol_negotiation_flush_deadline = None;
-            self.flush_keyboard_protocol_negotiation_buffer_as_input();
+            self.flush_csi_fragment_as_input();
         }
 
         // OSC 9;4 progress keepalive (upstream `setInterval`,
@@ -1961,50 +1992,201 @@ mod tests {
         }
     }
 
-    /// KI-01 (v0.1.10 R7.1 evaluation): the terminal-level shape of the
-    /// leak. A report split `ESC[<` + `4;38;16M` with the second part more
-    /// than the sequence timeout later reaches the input handler as the
-    /// timed-out prefix followed by the tail's characters; the prefix is
-    /// not a key (the editor drops it) and the tail is inserted as text.
-    /// Upstream v1.7.0 behaves the same (`stdin-buffer.ts` 50 ms sequence
-    /// timeout; `terminal.ts` only buffers `ESC[`/`ESC[?` negotiation
-    /// prefixes for 150 ms). Pins the current behavior for the ADR-gated
-    /// candidate fixes.
-    #[test]
-    fn ki01_timed_out_mouse_report_prefix_and_tail_reach_the_input_handler_split() {
-        let writer = SharedWriter::default();
-        let mut terminal = ProcessTerminal::with_writer(writer.clone());
-        let inputs = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&inputs);
-        terminal.input_handler = Some(Box::new(move |data: &str| {
-            sink.lock().unwrap().push(data.to_string());
-        }));
-        terminal.query_and_enable_kitty_protocol();
-        terminal.handle_stdin_data("\x1b[<");
-        assert!(inputs.lock().unwrap().is_empty(), "the prefix is buffered");
-        let flushed = terminal
-            .stdin_buffer
-            .as_mut()
-            .expect("stdin buffer")
-            .flush_expired(Instant::now() + Duration::from_millis(500));
-        assert_eq!(flushed, ["\x1b[<"]);
-        for sequence in flushed {
-            terminal.route_data_sequence(&sequence);
+    /// A terminal whose input handler records every forwarded sequence
+    /// (ADR-0053 tests).
+    struct InputRecorder {
+        terminal: ProcessTerminal<SharedWriter>,
+        inputs: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl InputRecorder {
+        fn new() -> Self {
+            let mut terminal = ProcessTerminal::with_writer(SharedWriter::default());
+            let inputs = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&inputs);
+            terminal.input_handler = Some(Box::new(move |data: &str| {
+                sink.lock().unwrap().push(data.to_string());
+            }));
+            terminal.query_and_enable_kitty_protocol();
+            Self { terminal, inputs }
         }
-        terminal.handle_stdin_data("4;38;16M");
-        let forwarded = inputs.lock().unwrap().clone();
-        assert_eq!(forwarded[0], "\x1b[<", "the timed-out prefix is forwarded");
-        assert_eq!(
-            forwarded[1..],
-            ["4", ";", "3", "8", ";", "1", "6", "M"].map(String::from),
-            "the tail leaks as text characters"
+
+        fn inputs(&self) -> Vec<String> {
+            self.inputs.lock().unwrap().clone()
+        }
+
+        /// Fires the StdinBuffer sequence timeout the way `tick()` does —
+        /// flush, then route each flushed piece — without advancing the
+        /// fragment join window.
+        fn flush_stdin_timeout(&mut self) {
+            let flushed = self
+                .terminal
+                .stdin_buffer
+                .as_mut()
+                .expect("stdin buffer")
+                .flush_expired(Instant::now() + Duration::from_secs(60));
+            for sequence in flushed {
+                self.terminal.route_data_sequence(&sequence);
+            }
+        }
+
+        fn cleanup(mut self) {
+            self.terminal.stop();
+            set_kitty_protocol_active(false);
+        }
+    }
+
+    /// ADR-0053 (KI-01): an SGR mouse report the transport split across two
+    /// reads — the prefix times out in the StdinBuffer, the tail arrives
+    /// later — reaches the input handler as one sequence, exactly as in a
+    /// single read. Before the fix the handler got the prefix and then the
+    /// tail's characters one by one (`4`, `;`, `3`, `8`, `;`, `1`, `6`, `M`),
+    /// which the editor inserted as text. Every split point is covered,
+    /// including the one right after the negotiation prefix `ESC[` (the
+    /// `<4;38;16M` variant of the KI-01 report).
+    #[test]
+    fn ki01_split_mouse_report_reaches_the_input_handler_whole() {
+        let report = "\x1b[<4;38;16M";
+        for split in 2..report.len() {
+            let (prefix, tail) = report.split_at(split);
+            let mut harness = InputRecorder::new();
+            harness.terminal.handle_stdin_data(prefix);
+            assert!(harness.inputs().is_empty(), "incomplete: buffered");
+            harness.flush_stdin_timeout();
+            assert!(
+                harness.inputs().is_empty(),
+                "the timed-out prefix waits for its tail: {prefix:?}"
+            );
+            harness.terminal.handle_stdin_data(tail);
+            assert_eq!(harness.inputs(), [report.to_string()], "split at {split}");
+            harness.cleanup();
+        }
+        // The joined delivery is what a single read delivers.
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data(report);
+        assert_eq!(harness.inputs(), [report.to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a fragment whose tail never arrives is forwarded as it is
+    /// when the join window ends — nothing is lost, only delayed (upstream
+    /// forwards a buffered negotiation prefix after 150ms).
+    #[test]
+    fn ki01_orphan_csi_fragment_is_forwarded_when_the_join_window_expires() {
+        let base = Instant::now();
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[<");
+        harness.flush_stdin_timeout();
+        assert!(harness.inputs().is_empty());
+        let deadline = harness
+            .terminal
+            .next_flush_deadline()
+            .expect("join deadline");
+        assert!(deadline >= base + CSI_FRAGMENT_JOIN_TIMEOUT);
+        harness
+            .terminal
+            .tick(base + CSI_FRAGMENT_JOIN_TIMEOUT - Duration::from_millis(1));
+        assert!(harness.inputs().is_empty(), "still inside the window");
+        harness.terminal.tick(base + Duration::from_secs(60));
+        assert_eq!(harness.inputs(), ["\x1b[<".to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a continuation that times out again keeps the window its
+    /// fragment started with — the deadline does not move out.
+    #[test]
+    fn csi_fragment_join_window_is_not_extended_by_a_continuation() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[<");
+        harness.flush_stdin_timeout();
+        let first = harness
+            .terminal
+            .next_flush_deadline()
+            .expect("join deadline");
+        harness.terminal.handle_stdin_data("4;38;");
+        assert!(harness.inputs().is_empty());
+        harness.flush_stdin_timeout();
+        assert!(
+            harness.inputs().is_empty(),
+            "still incomplete: stashed again"
         );
-        // A report that arrives whole is one forwarded sequence.
-        inputs.lock().unwrap().clear();
-        terminal.handle_stdin_data("\x1b[<4;38;16M");
-        assert_eq!(*inputs.lock().unwrap(), ["\x1b[<4;38;16M"]);
-        terminal.stop();
-        set_kitty_protocol_active(false);
+        assert_eq!(harness.terminal.next_flush_deadline(), Some(first));
+        harness.terminal.tick(first + Duration::from_millis(1));
+        assert_eq!(harness.inputs(), ["\x1b[<4;38;".to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: the join hands the fragment back to the StdinBuffer, so a
+    /// split bracketed-paste start still opens a paste instead of typing the
+    /// marker and the pasted text.
+    #[test]
+    fn csi_fragment_join_keeps_a_split_bracketed_paste_intact() {
+        let stream = "\x1b[200~pasted text\x1b[201~";
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data(&stream[2..]);
+        assert_eq!(harness.inputs(), [stream.to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a tail longer than any legitimate CSI is forwarded at once
+    /// instead of being stashed and grown.
+    #[test]
+    fn oversized_csi_fragment_is_forwarded_at_once() {
+        let fragment = format!("\x1b[{}", "1;".repeat(MAX_CSI_FRAGMENT_BYTES));
+        assert!(fragment.len() > MAX_CSI_FRAGMENT_BYTES);
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data(&fragment);
+        harness.flush_stdin_timeout();
+        assert_eq!(harness.inputs(), [fragment]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a Kitty flags reply that times out mid-sequence is joined
+    /// the same way — upstream's negotiation-buffer behaviour is preserved.
+    #[test]
+    fn joins_a_timed_out_kitty_flags_fragment() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[?7");
+        harness.flush_stdin_timeout();
+        assert!(harness.inputs().is_empty());
+        harness.terminal.handle_stdin_data("u");
+        assert!(harness.terminal.kitty_protocol_active());
+        assert!(
+            harness.inputs().is_empty(),
+            "the reply is consumed, not forwarded"
+        );
+        harness.cleanup();
+    }
+
+    /// Upstream "replays buffered CSI prefix input when it is not a Kitty
+    /// response": the buffered `ESC[` reaches the input handler as plain
+    /// input once its window ends. ADR-0053 widened upstream's 150ms to one
+    /// 500ms join window for every timed-out CSI fragment (KI-01).
+    #[test]
+    fn forwards_a_buffered_csi_prefix_when_its_join_window_ends() {
+        let mut harness = setup_negotiation();
+        harness.send("\x1b[");
+        // Upstream `mock.timers.tick(10)`: StdinBuffer flush routes "\x1b["
+        // into the fragment buffer.
+        harness
+            .terminal
+            .tick(Instant::now() + Duration::from_millis(200));
+
+        assert_eq!(harness.input(), None);
+
+        // Upstream `mock.timers.tick(150)`; here the join window is 500ms.
+        harness
+            .terminal
+            .tick(Instant::now() + Duration::from_millis(200));
+        assert_eq!(harness.input(), None, "still inside the join window");
+
+        harness
+            .terminal
+            .tick(Instant::now() + Duration::from_millis(520));
+        assert_eq!(harness.input(), Some("\x1b[".to_string()));
+        harness.cleanup();
     }
 
     #[test]
@@ -2245,29 +2427,6 @@ mod tests {
 
         assert!(harness.terminal.kitty_protocol_active());
         assert!(!harness.writes().contains(&"\x1b[>4;2m".to_string()));
-        harness.cleanup();
-    }
-
-    #[test]
-    fn replays_buffered_csi_prefix_input_when_it_is_not_a_kitty_response() {
-        let mut harness = setup_negotiation();
-        harness.send("\x1b[");
-        // Upstream `mock.timers.tick(10)`: StdinBuffer flush routes "\x1b["
-        // into the negotiation buffer (a response prefix) and schedules the
-        // 150ms fragment flush.
-        harness
-            .terminal
-            .tick(Instant::now() + Duration::from_millis(20));
-
-        assert_eq!(harness.input(), None);
-
-        // Upstream `mock.timers.tick(150)`: fragment flush forwards the
-        // buffered prefix as plain input.
-        harness
-            .terminal
-            .tick(Instant::now() + Duration::from_millis(200));
-
-        assert_eq!(harness.input(), Some("\x1b[".to_string()));
         harness.cleanup();
     }
 
