@@ -4608,7 +4608,7 @@ mod tests {
     };
     use crate::test_vt::{
         EnvGuard, RecordingTerminal, TestTui, VirtualTerminal, VtEvent, osc52_sequence, send_input,
-        settle, state_lock,
+        settle, settle_until_written_after, state_lock,
     };
     use crate::transcript::TranscriptDocument;
     use crate::tui::Container;
@@ -7260,7 +7260,9 @@ mod tests {
         let event_count = terminal.events().len();
 
         terminal.resize(20, 8);
-        settle(&tui);
+        // KI-05: wait (bounded) for the resize frame's redraw instead of
+        // trusting one `settle` — under load it landed on a later tick.
+        settle_until_written_after(&tui, &terminal, event_count);
         let redraw_writes: String = terminal.events()[event_count..]
             .iter()
             .filter_map(|event| match event {
@@ -9756,11 +9758,18 @@ mod tests {
         terminal.resize(40, 6);
         tui.tick(rendered_at + Duration::from_millis(1));
         assert_eq!(tui.render_schedule_stats().latency_promotions, 1);
-        tui.tick(rendered_at + Duration::from_millis(17));
-        assert!(
-            terminal.get_writes().contains("\x1b[2J"),
-            "full redraw after the resize"
-        );
+        // The frame is due one baseline interval after the resize tick. Under
+        // heavy load its writes landed on a later real-time tick than this
+        // one (KI-16, same shape as KI-05), so the same synthetic instant is
+        // ticked until they show up: a frame not due by then never renders
+        // and the wait fails.
+        let due = rendered_at + Duration::from_millis(17);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !terminal.get_writes().contains("\x1b[2J") {
+            tui.tick(due);
+            assert!(Instant::now() < deadline, "full redraw after the resize");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(!tui.has_pending_work());
         stop(&tui);
     }

@@ -1173,6 +1173,30 @@ mod tests {
         panic!("the dirty log was compacted across 50 syncs");
     }
 
+    /// [`sync_stable`] for a frame whose examined count must settle at
+    /// `expected`. KI-11: a parallel test's `mark_dirty` / `mark_all_dirty`
+    /// (outside this module's `TEST_LOCK`) moves the process-wide revision
+    /// clock, and a nested document then re-verifies once by design — on the
+    /// sync after the bump, which `sync_stable`'s absorbing sync does not
+    /// cover. The measured sync must also see a still clock and the steady
+    /// count; a count that never settles (a nested document examined on
+    /// every frame) fails loudly after 50 tries.
+    fn sync_stable_settled(
+        state: &mut SequenceState,
+        children: &Children,
+        expected: u64,
+        what: &str,
+    ) -> TranscriptSync {
+        for _ in 0..50 {
+            let clock_before = crate::tui::revision_clock();
+            let (out, count) = sync_stable(state, children);
+            if crate::tui::revision_clock() == clock_before && count == expected {
+                return out;
+            }
+        }
+        panic!("{what}: the examined count never settled at {expected}");
+    }
+
     /// Mark `text` (a fresh bump) and sync until the epoch held, reporting
     /// the examined count of that sync: the mark is re-issued for every
     /// attempt so the measured sync always follows a fresh mark.
@@ -1397,10 +1421,11 @@ mod tests {
         let mut state = SequenceState::default();
         let (first, _) = sync(&mut state, &children);
         assert_eq!(first.height, 2);
-        let (_, examined) = sync_stable(&mut state, &children);
-        assert_eq!(
-            examined, 0,
-            "nothing changed anywhere: no nested sync either"
+        sync_stable_settled(
+            &mut state,
+            &children,
+            0,
+            "nothing changed anywhere: no nested sync either",
         );
         // A structural change inside the nested document moves the clock;
         // the outer index syncs the nested document again and sees the new
@@ -1413,8 +1438,10 @@ mod tests {
         let (third, examined) = sync(&mut state, &children);
         assert_eq!(third.height, 3);
         // The nested document (1) and, through its own realign, its two
-        // children; the outer `top` block stays unexamined.
-        assert_eq!(examined, 3, "the nested document was synced");
+        // children; the outer `top` block stays unexamined. KI-11: a
+        // parallel test's `mark_all_dirty` between the push and this sync
+        // re-verifies `top` too by design, so only the lower bound is exact.
+        assert!(examined >= 3, "the nested document was synced: {examined}");
         // An untrusted block inside the nested document keeps the outer
         // index syncing it every frame (the block renders per frame).
         nested_container
@@ -1423,10 +1450,11 @@ mod tests {
             .children
             .push(Box::new(Untrusted));
         sync(&mut state, &children);
-        let (_, examined) = sync_stable(&mut state, &children);
-        assert_eq!(
-            examined, 2,
-            "the nested document is synced every frame again (itself + its untrusted block)"
+        sync_stable_settled(
+            &mut state,
+            &children,
+            2,
+            "the nested document is synced every frame again (itself + its untrusted block)",
         );
         assert_eq!(
             state.stats().fallback_blocks,

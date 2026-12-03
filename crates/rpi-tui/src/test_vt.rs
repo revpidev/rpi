@@ -710,6 +710,32 @@ pub(crate) fn settle(tui: &impl TestTui) -> Instant {
     }
 }
 
+/// KI-05: `settle` until `terminal` has written after its first `count`
+/// events. `settle` drives a synthetic clock, which covers the render
+/// throttle but not a frame that lands on a later real-time tick: under
+/// parallel load the resize frame's redraw was not in the log yet when
+/// `settle` returned. The wait is bounded and fails loudly. Returns the
+/// event count seen after the write.
+pub(crate) fn settle_until_written_after(
+    tui: &impl TestTui,
+    terminal: &RecordingTerminal,
+    count: usize,
+) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(tui);
+        let written = terminal.events().len();
+        if written > count {
+            return written;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no terminal write within 10 s after {count} events"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Upstream `renderAndFlush`: forced render + settle.
 pub(crate) fn render_and_flush(tui: &(impl TestTui + Tui)) {
     tui.request_render(true);
