@@ -595,12 +595,17 @@ mod tests {
         assert!(result.unwrap_err().contains("timed out"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // The whole group is gone shortly after.
+        // The count is a whole-line match on `sleep 45`: a substring match
+        // also caught any unrelated process whose command line merely
+        // contained the text (a shell running `...; sleep 45; ...`
+        // elsewhere on the machine made this test fail 20 times in a row
+        // during the V110-11 stress run).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut remaining = 1usize;
         while std::time::Instant::now() < deadline {
             let output = Command::new("sh")
                 .arg("-c")
-                .arg("ps -eo args= | grep -c '[s]leep 45' || true")
+                .arg("ps -eo args= | grep -cx 'sleep 45' || true")
                 .output()
                 .unwrap();
             remaining = String::from_utf8_lossy(&output.stdout)
