@@ -39,8 +39,8 @@
 use std::time::{Duration, Instant};
 
 const ESC: &str = "\x1b";
-const BRACKETED_PASTE_START: &str = "\x1b[200~";
-const BRACKETED_PASTE_END: &str = "\x1b[201~";
+pub(crate) const BRACKETED_PASTE_START: &str = "\x1b[200~";
+pub(crate) const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
 #[cfg(test)]
 thread_local! {

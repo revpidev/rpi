@@ -208,6 +208,37 @@ fn is_csi_sequence_fragment(sequence: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|byte| (0x20..=0x3f).contains(&byte)))
 }
 
+/// ADR-0053: the longest prefix of `data` that can continue a stashed CSI
+/// fragment — parameter/intermediate bytes (0x20-0x3F) and, once they end, one
+/// final byte (0x40-0x7E). Input that starts with anything else (ESC, another
+/// control byte, a non-ASCII byte) cannot continue the fragment.
+fn csi_continuation(data: &str) -> &str {
+    let bytes = data.as_bytes();
+    let mut len = 0;
+    while len < bytes.len() && (0x20..=0x3f).contains(&bytes[len]) {
+        len += 1;
+    }
+    if len < bytes.len() && (0x40..=0x7e).contains(&bytes[len]) {
+        len += 1;
+    }
+    &data[..len]
+}
+
+/// ADR-0053: whether a complete CSI sequence is one the TUI handles as a
+/// unit — a key, a mouse or focus report, a bracketed-paste marker or a
+/// keyboard-protocol negotiation reply. Anything else is not joined onto a
+/// timed-out fragment: `ESC[` followed by `x` is not a sequence anyone
+/// parses, so the fragment goes out first and the keystroke survives.
+fn is_recognized_csi_sequence(sequence: &str) -> bool {
+    crate::keys::parse_key(sequence).is_some()
+        || crate::mouse::is_mouse_sequence(sequence)
+        || sequence == crate::mouse::FOCUS_IN
+        || sequence == crate::mouse::FOCUS_OUT
+        || sequence == crate::stdin_buffer::BRACKETED_PASTE_START
+        || sequence == crate::stdin_buffer::BRACKETED_PASTE_END
+        || parse_keyboard_protocol_negotiation_sequence(sequence).is_some()
+}
+
 /// `isAppleTerminalSession` (terminal.ts:40-42).
 pub fn is_apple_terminal_session() -> bool {
     cfg!(target_os = "macos") && std::env::var("TERM_PROGRAM").as_deref() == Ok("Apple_Terminal")
@@ -997,23 +1028,35 @@ impl<W: Write> ProcessTerminal<W> {
     /// Upstream `stdinDataHandler` (terminal.ts:202-204): pipe stdin data
     /// through the StdinBuffer, then route the emitted events.
     ///
-    /// ADR-0053 (KI-01): a stashed CSI fragment goes back through the
-    /// StdinBuffer ahead of the new input, so a sequence the transport split
-    /// across two reads parses exactly as it would have in one read (bracketed
-    /// paste markers included). A tail that is still incomplete times out in
-    /// the StdinBuffer again and is re-stashed under the window it started.
+    /// ADR-0053 (KI-01): a stashed CSI fragment is joined with the start of
+    /// the new input when that input continues it — parameter/intermediate
+    /// bytes and, once they end, one final byte — and the completed sequence
+    /// is one the TUI handles as a unit (a key, a mouse or focus report, a
+    /// bracketed-paste marker, a negotiation reply). The joined text goes
+    /// through the StdinBuffer first, so the report parses exactly as it
+    /// would have in one read. Anything else does not continue the fragment:
+    /// it goes to the input handler as it is, as before the fix, and the new
+    /// input is processed on its own — a keystroke that follows an orphan
+    /// fragment is never swallowed into it. A tail that is still incomplete
+    /// times out in the StdinBuffer again and is re-stashed under the window
+    /// it started.
     fn handle_stdin_data(&mut self, data: &str) {
         let stashed = std::mem::take(&mut self.csi_fragment_buffer);
         self.csi_fragment_flush_deadline = None;
-        let input = if stashed.is_empty() {
-            data.to_owned()
-        } else {
-            format!("{stashed}{data}")
+        let input = match Self::join_stashed_fragment(&stashed, data) {
+            Some(joined) => joined,
+            None => {
+                if !stashed.is_empty() {
+                    self.flush_stashed_fragment(&stashed);
+                }
+                data.to_owned()
+            }
         };
         let events = match self.stdin_buffer.as_mut() {
             Some(buffer) => buffer.process(&input),
             None => return,
         };
+        let emitted = !events.is_empty();
         for event in events {
             match event {
                 StdinBufferEvent::Data(sequence) => self.route_data_sequence(&sequence),
@@ -1026,16 +1069,45 @@ impl<W: Write> ProcessTerminal<W> {
                 }
             }
         }
-        // The window stays open only while the StdinBuffer still holds a CSI
-        // tail: the fragment is still incomplete and will come back through
-        // its sequence timeout.
-        let holds_csi_tail = self
-            .stdin_buffer
-            .as_ref()
-            .is_some_and(|buffer| is_csi_sequence_fragment(buffer.get_buffer()));
-        if !holds_csi_tail {
+        // The window stays open only while the fragment is still the one
+        // being continued: the StdinBuffer holds a CSI tail and nothing came
+        // out of the join. A read that completed the fragment (anything was
+        // emitted) ends its window — a tail left behind is a new sequence's
+        // prefix and gets a window of its own when it times out.
+        let still_continuing = stashed.is_empty()
+            || (!emitted
+                && self
+                    .stdin_buffer
+                    .as_ref()
+                    .is_some_and(|buffer| is_csi_sequence_fragment(buffer.get_buffer())));
+        if !still_continuing {
             self.csi_fragment_since = None;
         }
+    }
+
+    /// ADR-0053: the text to hand to the StdinBuffer when `stashed` is a
+    /// timed-out CSI fragment and `data` the new input. `None` when there is
+    /// nothing to join: no fragment, or input that does not continue it.
+    fn join_stashed_fragment(stashed: &str, data: &str) -> Option<String> {
+        if stashed.is_empty() {
+            return None;
+        }
+        let continuation = csi_continuation(data);
+        if continuation.is_empty() {
+            return None;
+        }
+        let complete = (0x40..=0x7e).contains(&continuation.as_bytes()[continuation.len() - 1]);
+        if complete && !is_recognized_csi_sequence(&format!("{stashed}{continuation}")) {
+            return None;
+        }
+        Some(format!("{stashed}{data}"))
+    }
+
+    /// ADR-0053: the fragment `fragment` cannot be continued by the input at
+    /// hand — it reaches the input handler as it is, as before the fix.
+    fn flush_stashed_fragment(&mut self, fragment: &str) {
+        self.csi_fragment_since = None;
+        self.forward_input_sequence(fragment);
     }
 
     /// Upstream StdinBuffer `data` handler (terminal.ts:238-250): watch for
@@ -2113,6 +2185,90 @@ mod tests {
         assert_eq!(harness.terminal.next_flush_deadline(), Some(first));
         harness.terminal.tick(first + Duration::from_millis(1));
         assert_eq!(harness.inputs(), ["\x1b[<4;38;".to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a fragment that times out after the stashed one was
+    /// completed by the same read is a new report's prefix, not a
+    /// continuation — its window starts at its own timeout (review round 1).
+    #[test]
+    fn a_new_fragment_after_a_joined_one_gets_its_own_window() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data("<4;38;16M\x1b[<5;");
+        assert_eq!(harness.inputs(), ["\x1b[<4;38;16M".to_string()]);
+        let base = Instant::now();
+        harness.flush_stdin_timeout();
+        let deadline = harness
+            .terminal
+            .next_flush_deadline()
+            .expect("join deadline");
+        assert!(
+            deadline >= base + CSI_FRAGMENT_JOIN_TIMEOUT,
+            "the second fragment's window starts at its own timeout: {deadline:?}"
+        );
+        harness.terminal.handle_stdin_data("3;7M");
+        assert_eq!(harness.inputs()[1..], ["\x1b[<5;3;7M".to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: input that does not continue the stashed fragment — a fresh
+    /// escape sequence in the same read — gets the fragment out first,
+    /// unchanged, then itself.
+    #[test]
+    fn a_non_continuation_forwards_the_stashed_fragment_first() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data("\x1b[A");
+        assert_eq!(
+            harness.inputs(),
+            ["\x1b[".to_string(), "\x1b[A".to_string()]
+        );
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a completion nobody parses is not a continuation — the
+    /// orphan fragment goes out first and the keystroke survives (joining
+    /// would turn `x` into the unknown sequence `ESC[x`).
+    #[test]
+    fn an_unrecognized_completion_keeps_the_keystroke() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data("x");
+        assert_eq!(harness.inputs(), ["\x1b[".to_string(), "x".to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a focus report or a bracketed paste that starts right after
+    /// an orphan fragment is not glued onto it: the fragment goes out first
+    /// and the paste opens as usual.
+    #[test]
+    fn an_orphan_fragment_does_not_disturb_the_paste_that_follows() {
+        let stream = "\x1b[200~pasted text\x1b[201~";
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[<");
+        harness.flush_stdin_timeout();
+        harness.terminal.handle_stdin_data(stream);
+        assert_eq!(harness.inputs(), ["\x1b[<".to_string(), stream.to_string()]);
+        harness.cleanup();
+    }
+
+    /// ADR-0053: a split device-attributes reply is joined like a Kitty
+    /// flags reply and consumed while a query owes it.
+    #[test]
+    fn joins_a_timed_out_device_attributes_fragment() {
+        let mut harness = InputRecorder::new();
+        harness.terminal.handle_stdin_data("\x1b[?");
+        harness.flush_stdin_timeout();
+        assert!(harness.inputs().is_empty());
+        harness.terminal.handle_stdin_data("62;4;52c");
+        assert!(
+            harness.inputs().is_empty(),
+            "the reply is consumed, not forwarded"
+        );
         harness.cleanup();
     }
 
