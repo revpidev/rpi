@@ -27,12 +27,10 @@
 //!   upstream's test stubs `process.platform` at runtime.
 //! - Mouse parsing, multiplexer detection and the mouse enable/disable
 //!   sequences live in `mouse.rs`; the uploaded-Kitty-image cache and
-//!   `prepareKittyScreen` live in `kitty_registry.rs` as a process-global
-//!   registry. Because the registry is global (upstream: per-instance `Map`
-//!   field), the start/stop cache clears only run when the renderer's image
-//!   protocol is Kitty — a non-Kitty instance never populates the cache, so
-//!   this preserves upstream's per-instance semantics while keeping unrelated
-//!   renderers (and parallel tests) from evicting entries.
+//!   `prepareKittyScreen` live in `kitty_registry.rs`, the cache as a
+//!   per-instance `KittyImageCache` field (upstream's `uploadedKittyImages`)
+//!   cleared when the alternate screen starts and stops, like upstream. It
+//!   was a process-global registry until V110-11 (KI-17).
 //! - ScrollView/component identity (`===` upstream) is `Arc::ptr_eq` over
 //!   [`SharedComponent`], per the `tui.rs` ownership notes. Mouse coordinates
 //!   are `u32` (upstream negative-coordinate edge saturates to 0 — see
@@ -6941,9 +6939,10 @@ mod tests {
 
     /// Sets terminal capabilities and restores the cache on drop (upstream
     /// `setCapabilities` / `resetCapabilitiesCache` try/finally); holds both
-    /// global-state locks: capabilities, the Kitty metadata registry and the
-    /// Kitty image cache are process globals mutated by this module, the
-    /// `terminal_image`/`kitty_registry` suites and the main-screen suite.
+    /// global-state locks: capabilities and the Kitty metadata registry are
+    /// process globals mutated by this module, the `terminal_image`/
+    /// `kitty_registry` suites and the main-screen suite (the Kitty image
+    /// cache itself is per TUI instance).
     struct CapsGuard {
         _state: MutexGuard<'static, ()>,
         _image_state: MutexGuard<'static, ()>,
@@ -7566,7 +7565,7 @@ mod tests {
             })
             .collect();
         assert!(
-            redraw_writes.contains("\x1b_Gaa=p,q=2") || redraw_writes.contains("\x1b_Ga=p,q=2"),
+            redraw_writes.contains("\x1b_Ga=p,q=2"),
             "placement-only redraw expected; a=T retransmit: {}, probe: {:?}",
             redraw_writes.contains("\x1b_Ga=T"),
             crate::kitty_registry::retransmit_probe_log()

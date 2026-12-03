@@ -1,12 +1,12 @@
 //! Kitty image upload cache and placement-only screen preparation for the
 //! fullscreen renderer (T31).
 //!
-//! Port of `packages/tui/src/tui-alt-screen.ts` @ pi 0.84.1+ (4181f66): the
-//! `uploadedKittyImages` cache (tui-alt-screen.ts:64-68, 144, 221, 262) and
-//! `prepareKittyScreen` (tui-alt-screen.ts:294-342), extracted into a
-//! standalone submodule so the alternate-screen renderer can reuse them
+//! Port of `packages/tui/src/tui-alt-screen.ts` @ pi v1.7.0 (fb0fe823): the
+//! `uploadedKittyImages` cache (tui-alt-screen.ts:227, cleared at 365 and
+//! 410) and `prepareKittyScreen` (tui-alt-screen.ts:455-502), extracted into
+//! a standalone submodule so the alternate-screen renderer can reuse them
 //! directly. `getKittyImagePlacement` / `deleteKittyImage` live in
-//! terminal_image.rs (terminal-image.ts:211-217, 348-380).
+//! terminal_image.rs.
 //!
 //! The cache is a per-instance field of `TuiAltScreen` like upstream's
 //! `uploadedKittyImages` (tui-alt-screen.ts:227 @ fb0fe823), cleared on
@@ -31,7 +31,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::terminal_image::{delete_kitty_image, get_kitty_image_placement};
 
-/// `CachedKittyImage` (tui-alt-screen.ts:64-68 @ 4181f66).
+/// `CachedKittyImage` (tui-alt-screen.ts:89-93 @ fb0fe823).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CachedKittyImage {
     pub transmission_generation: u64,
@@ -39,13 +39,13 @@ pub struct CachedKittyImage {
     pub estimated_decoded_bytes: f64,
 }
 
-/// `MAX_CACHED_OFFSCREEN_KITTY_IMAGES` (tui-alt-screen.ts:58 @ 4181f66).
+/// `MAX_CACHED_OFFSCREEN_KITTY_IMAGES` (tui-alt-screen.ts:78 @ fb0fe823).
 const MAX_CACHED_OFFSCREEN_KITTY_IMAGES: usize = 16;
 
-/// `MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES` (tui-alt-screen.ts:59).
+/// `MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES` (tui-alt-screen.ts:79 @ fb0fe823).
 const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: usize = 32 * 1024 * 1024;
 
-/// `MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES` (tui-alt-screen.ts:60).
+/// `MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES` (tui-alt-screen.ts:80 @ fb0fe823).
 const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
 /// `uploadedKittyImages` (tui-alt-screen.ts:227 @ fb0fe823): an
@@ -88,7 +88,7 @@ impl KittyImageCache {
     }
 
     /// `uploadedKittyImages.delete(id)` + `.set(id, entry)`
-    /// (tui-alt-screen.ts:307-308): the LRU touch.
+    /// (tui-alt-screen.ts:468-469 @ fb0fe823): the LRU touch.
     fn set(&mut self, image_id: u32, image: CachedKittyImage) {
         if self.map.remove(&image_id).is_some() {
             self.order.retain(|&id| id != image_id);
@@ -137,7 +137,7 @@ pub(crate) fn retransmit_probe_log() -> Vec<String> {
         .clone()
 }
 
-/// Result of `prepareKittyScreen` (tui-alt-screen.ts:294): the prepared lines
+/// Result of `prepareKittyScreen` (tui-alt-screen.ts:455 @ fb0fe823): the prepared lines
 /// plus the concatenated `deleteKittyImage` commands for evicted entries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrepareKittyScreenResult {
@@ -166,7 +166,7 @@ pub fn prepare_kitty_screen(
                 visible_image_ids.insert(placement.image_id);
                 let cached_image = cache.get(placement.image_id);
                 // LRU touch before the hit/miss decision, exactly like
-                // upstream (tui-alt-screen.ts:301-308).
+                // upstream (tui-alt-screen.ts:466-469 @ fb0fe823).
                 cache.set(
                     placement.image_id,
                     CachedKittyImage {
@@ -199,7 +199,7 @@ pub fn prepare_kitty_screen(
     }
 
     // Quotas over offscreen (non-visible) entries only
-    // (tui-alt-screen.ts:315-323).
+    // (tui-alt-screen.ts:476-485 @ fb0fe823).
     let mut cached_offscreen_image_count = 0usize;
     let mut cached_offscreen_transmission_bytes = 0usize;
     let mut cached_offscreen_decoded_bytes = 0f64;
@@ -214,7 +214,7 @@ pub fn prepare_kitty_screen(
     }
 
     // Evict offscreen entries oldest-first until all three quotas hold
-    // (tui-alt-screen.ts:325-340). The snapshot preserves the JS `Map`
+    // (tui-alt-screen.ts:487-502 @ fb0fe823). The snapshot preserves the JS `Map`
     // iteration order; the break-at-top check mirrors upstream exactly.
     let mut evicted_image_deletion = String::new();
     for (image_id, cached_image) in &entries {

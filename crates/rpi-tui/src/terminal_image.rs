@@ -1480,7 +1480,7 @@ pub fn image_fallback(
 }
 
 /// Serializes tests that mutate process-global state (capabilities cache,
-/// Kitty metadata registry, Kitty image cache); cargo runs tests in one binary
+/// Kitty metadata registry); cargo runs tests in one binary
 /// with parallel threads. Shared between the `terminal_image` and
 /// `kitty_registry` test modules.
 #[cfg(test)]
