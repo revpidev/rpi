@@ -3222,8 +3222,10 @@ mod terminal_classification_tests {
             "{output}"
         );
         // A structured-output child that called the tool wrote its report.
-        let mut state = events::ChildRunState::default();
-        state.structured_output_schema = input.output_schema.clone();
+        let mut state = events::ChildRunState {
+            structured_output_schema: input.output_schema.clone(),
+            ..Default::default()
+        };
         state.process_line(
             r#"{"type":"tool_execution_start","toolCallId":"s1","toolName":"structured_output","args":{"value":{}}}"#,
             0,
