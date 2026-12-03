@@ -67,9 +67,7 @@ use crate::components::scroll_view::{
 };
 use crate::keybindings::{Keybinding, get_keybindings};
 use crate::keys::is_key_release;
-use crate::kitty_registry::{
-    clear_kitty_image_cache, kitty_image_cache_has_entries, prepare_kitty_screen,
-};
+use crate::kitty_registry::{KittyImageCache, prepare_kitty_screen};
 use crate::layout::ScrollContent;
 use crate::layout::with_transcript;
 use crate::layout::{
@@ -612,6 +610,10 @@ pub(crate) struct TuiAltScreenInner {
     flashes: AltScreenFlashContainer,
     alt_screen_active: bool,
     image_protocol: Option<ImageProtocol>,
+    /// `uploadedKittyImages`: this instance's uploaded-image cache, cleared
+    /// when the alternate screen starts or stops (per instance like
+    /// upstream; it was process-global until V110-11, KI-17).
+    kitty_image_cache: KittyImageCache,
     saved_capabilities: Option<TerminalCapabilities>,
     selection_anchor: Option<SelectionPoint>,
     selection_focus: Option<SelectionPoint>,
@@ -815,6 +817,7 @@ impl TuiAltScreen {
             flashes: AltScreenFlashContainer::new(render_handle.clone()),
             alt_screen_active: false,
             image_protocol: None,
+            kitty_image_cache: KittyImageCache::new(),
             saved_capabilities: None,
             selection_anchor: None,
             selection_focus: None,
@@ -1635,13 +1638,11 @@ impl TuiAltScreenInner {
         self.render_cache.invalidate();
         let capabilities = get_capabilities();
         self.image_protocol = capabilities.images;
-        // The registry is process-global here (upstream: per-instance field);
-        // clearing it only for Kitty instances keeps non-Kitty renderers (and
-        // tests) from evicting entries they never populate — per-instance
-        // semantics are preserved for the only protocol that uses the cache.
-        if capabilities.images == Some(ImageProtocol::Kitty) {
-            clear_kitty_image_cache();
-        }
+        // `uploadedKittyImages.clear()` (tui-alt-screen.ts:365): the cache is
+        // this instance's own, so the clear touches nothing else (it was a
+        // process-global registry once, and every TUI start wiped every
+        // other instance's uploads — KI-17).
+        self.kitty_image_cache.clear();
         if capabilities.images == Some(ImageProtocol::ITerm2) {
             self.saved_capabilities = Some(capabilities);
             set_capabilities(TerminalCapabilities {
@@ -1701,10 +1702,9 @@ impl TuiAltScreenInner {
         self.terminal().write(&format!(
             "{BEGIN_SYNCHRONIZED_OUTPUT}{delete_images}{disable_mouse}{ENABLE_AUTOWRAP}{END_SYNCHRONIZED_OUTPUT}"
         ));
-        // See the note in `before_terminal_start`.
-        if self.image_protocol == Some(ImageProtocol::Kitty) {
-            clear_kitty_image_cache();
-        }
+        // `uploadedKittyImages.clear()` (tui-alt-screen.ts:410); see the
+        // note in `before_terminal_start`.
+        self.kitty_image_cache.clear();
     }
 
     /// `afterTerminalStop` (tui-alt-screen.ts:265-288): with `preserve_screen`
@@ -4188,9 +4188,9 @@ impl TuiAltScreenInner {
             });
         let images_need_redraw = image_anchors_need_redraw || image_cells_need_redraw;
         let redraw_images = full_redraw || images_need_redraw;
-        let had_uploaded_kitty_images = kitty_image_cache_has_entries();
+        let had_uploaded_kitty_images = !self.kitty_image_cache.is_empty();
         let prepared = if redraw_images && self.image_protocol == Some(ImageProtocol::Kitty) {
-            Some(prepare_kitty_screen(&screen))
+            Some(prepare_kitty_screen(&mut self.kitty_image_cache, &screen))
         } else {
             None
         };
@@ -7469,6 +7469,111 @@ mod tests {
                 .get_viewport()
                 .iter()
                 .any(|line| line.trim_end() == "changed")
+        );
+        stop(&tui);
+    }
+
+    /// KI-17: the uploaded-image cache belongs to this TUI instance. Another
+    /// instance starting (or stopping) between two of its frames used to wipe
+    /// the process-global cache, and the moved image was re-transmitted
+    /// instead of reused placement-only — under parallel test load, or with
+    /// two fullscreen surfaces in one process.
+    #[test]
+    fn another_instance_starting_between_frames_does_not_retransmit() {
+        let _caps = CapsGuard::kitty();
+        let terminal = RecordingTerminal::new(20, 6);
+        let tui = TuiAltScreen::new(Box::new(terminal.clone()));
+        let (label, label_handle) = test_text(&["left".to_string()]);
+        let image = shared_component(Image::new(
+            "A".repeat(8192),
+            "image/png",
+            ImageTheme {
+                fallback_color: Box::new(|value| value.to_string()),
+            },
+            None,
+            Some(ImageDimensions {
+                width_px: 100.0,
+                height_px: 100.0,
+            }),
+        ));
+        let (header, header_handle) = test_text(&["header".to_string()]);
+        let row = shared_component(HStack::new(
+            vec![
+                StackChild::Entry(
+                    label,
+                    StackEntryOptions {
+                        basis: Some(Basis::Fixed(10.0)),
+                        ..StackEntryOptions::default()
+                    },
+                ),
+                StackChild::Entry(
+                    image,
+                    StackEntryOptions {
+                        basis: Some(Basis::Fixed(10.0)),
+                        ..StackEntryOptions::default()
+                    },
+                ),
+            ],
+            StackOptions::default(),
+        ));
+        tui.set_layout_root(Some(shared_component(VStack::new(
+            vec![
+                StackChild::Entry(
+                    header,
+                    StackEntryOptions {
+                        basis: Some(Basis::Auto),
+                        ..StackEntryOptions::default()
+                    },
+                ),
+                StackChild::Entry(
+                    row,
+                    StackEntryOptions {
+                        basis: Some(Basis::Fixed(4.0)),
+                        ..StackEntryOptions::default()
+                    },
+                ),
+            ],
+            StackOptions::default(),
+        ))));
+        tui.start();
+        settle(&tui);
+        assert!(
+            terminal
+                .events()
+                .iter()
+                .any(|event| matches!(event, VtEvent::Write(data) if data.contains("\x1b_Ga=T")))
+        );
+
+        // A second fullscreen surface starts and stops between the frames.
+        let other_terminal = RecordingTerminal::new(20, 4);
+        let other = TuiAltScreen::new(Box::new(other_terminal.clone()));
+        other.start();
+        stop(&other);
+
+        let event_count = terminal.events().len();
+        set_lines(&label_handle, &["changed".to_string()]);
+        set_lines(
+            &header_handle,
+            &["header".to_string(), "second".to_string()],
+        );
+        tui.request_render(false);
+        settle(&tui);
+        let redraw_writes: String = terminal.events()[event_count..]
+            .iter()
+            .filter_map(|event| match event {
+                VtEvent::Write(data) => Some(data.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            redraw_writes.contains("\x1b_Gaa=p,q=2") || redraw_writes.contains("\x1b_Ga=p,q=2"),
+            "placement-only redraw expected; a=T retransmit: {}, probe: {:?}",
+            redraw_writes.contains("\x1b_Ga=T"),
+            crate::kitty_registry::retransmit_probe_log()
+        );
+        assert!(
+            !redraw_writes.contains("\x1b_Ga=T"),
+            "another instance's start must not wipe this instance's uploads"
         );
         stop(&tui);
     }

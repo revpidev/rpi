@@ -8,11 +8,13 @@
 //! directly. `getKittyImagePlacement` / `deleteKittyImage` live in
 //! terminal_image.rs (terminal-image.ts:211-217, 348-380).
 //!
+//! The cache is a per-instance field of `TuiAltScreen` like upstream's
+//! `uploadedKittyImages` (tui-alt-screen.ts:227 @ fb0fe823), cleared on
+//! alternate-screen start and stop. It was a process-global registry until
+//! V110-11 (KI-17): any parallel TUI instance's start/stop cleared it, so a
+//! test's uploaded image was re-transmitted instead of reused placement-only.
+//!
 //! Intentional differences:
-//! - Upstream keeps the cache as a per-instance field of `TuiAltScreen`; here
-//!   it is a process-global registry (like `kittyImageMetadata` in
-//!   terminal_image.rs) with `clear_kitty_image_cache` replacing upstream's
-//!   `uploadedKittyImages.clear()` calls on alternate-screen start/stop.
 //! - `estimated_decoded_bytes` stays `f64` to mirror upstream's JS `number`
 //!   arithmetic (`widthPx * heightPx * 4`); the quota constants are exact in
 //!   `f64`, so comparisons behave identically.
@@ -20,8 +22,11 @@
 //!   insertion-order `VecDeque`, like `KittyImageMetadataRegistry` in
 //!   terminal_image.rs; the cache is tiny (bounded by the 16-image quota),
 //!   so `retain`-based removal is not a hot path.
+//! - The metadata registry stays process-global (see `terminal_image.rs`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+
+#[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
 use crate::terminal_image::{delete_kitty_image, get_kitty_image_placement};
@@ -43,21 +48,39 @@ const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: usize = 32 * 1024 * 1024;
 /// `MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES` (tui-alt-screen.ts:60).
 const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 
-/// `uploadedKittyImages` (tui-alt-screen.ts:144 @ 4181f66): an
-/// insertion-ordered map; the LRU position of an id is refreshed by
-/// `delete` + `set` on every visible placement, exactly like upstream's JS
-/// `Map`.
-struct KittyImageCache {
+/// `uploadedKittyImages` (tui-alt-screen.ts:227 @ fb0fe823): an
+/// insertion-ordered map owned by one `TuiAltScreen`; the LRU position of an
+/// id is refreshed by `delete` + `set` on every visible placement, exactly
+/// like upstream's JS `Map`.
+pub struct KittyImageCache {
     map: HashMap<u32, CachedKittyImage>,
     order: VecDeque<u32>,
 }
 
+impl Default for KittyImageCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KittyImageCache {
-    fn new() -> Self {
+    pub fn new() -> Self {
         KittyImageCache {
             map: HashMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    /// `uploadedKittyImages.size > 0` (tui-alt-screen.ts:1752 @ fb0fe823).
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// `uploadedKittyImages.clear()` (tui-alt-screen.ts:365, 410): the
+    /// alternate screen starts or stops.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
     }
 
     fn get(&self, image_id: u32) -> Option<CachedKittyImage> {
@@ -87,28 +110,6 @@ impl KittyImageCache {
             .filter_map(|&id| self.map.get(&id).copied().map(|image| (id, image)))
             .collect()
     }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
-}
-
-static KITTY_IMAGE_CACHE: Mutex<Option<KittyImageCache>> = Mutex::new(None);
-
-fn lock_kitty_image_cache() -> MutexGuard<'static, Option<KittyImageCache>> {
-    KITTY_IMAGE_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// `uploadedKittyImages.clear()` (tui-alt-screen.ts:221, 262): reset the cache
-/// when the alternate screen starts or stops.
-pub fn clear_kitty_image_cache() {
-    let mut guard = lock_kitty_image_cache();
-    if let Some(cache) = guard.as_mut() {
-        cache.clear();
-    }
 }
 
 /// Test-only debug probe: records recent re-transmission decisions so flaky
@@ -136,15 +137,6 @@ pub(crate) fn retransmit_probe_log() -> Vec<String> {
         .clone()
 }
 
-/// `this.uploadedKittyImages.size > 0` (tui-alt-screen.ts:1008): whether any
-/// uploaded image is currently tracked (drives the full-redraw clear choice
-/// between placement-only deletion and full image deletion).
-pub fn kitty_image_cache_has_entries() -> bool {
-    lock_kitty_image_cache()
-        .as_ref()
-        .is_some_and(|cache| !cache.map.is_empty())
-}
-
 /// Result of `prepareKittyScreen` (tui-alt-screen.ts:294): the prepared lines
 /// plus the concatenated `deleteKittyImage` commands for evicted entries.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,7 +145,7 @@ pub struct PrepareKittyScreenResult {
     pub evicted_image_deletion: String,
 }
 
-/// `prepareKittyScreen` (tui-alt-screen.ts:294-342 @ 4181f66).
+/// `prepareKittyScreen` (tui-alt-screen.ts:455-502 @ fb0fe823).
 ///
 /// For every Kitty image line: a cache hit with the same transmission
 /// generation emits the placement-only replacement line (zero re-upload); a
@@ -161,10 +153,10 @@ pub struct PrepareKittyScreenResult {
 /// Every visible image id is touched (LRU). Offscreen entries are then
 /// evicted oldest-first until all three quotas hold, emitting one
 /// `deleteKittyImage` per eviction.
-pub fn prepare_kitty_screen(screen: &[String]) -> PrepareKittyScreenResult {
-    let mut guard = lock_kitty_image_cache();
-    let cache = guard.get_or_insert_with(KittyImageCache::new);
-
+pub fn prepare_kitty_screen(
+    cache: &mut KittyImageCache,
+    screen: &[String],
+) -> PrepareKittyScreenResult {
     let mut visible_image_ids = HashSet::new();
     let mut lines = Vec::with_capacity(screen.len());
     for line in screen {
@@ -270,8 +262,12 @@ mod tests {
     }
 
     fn reset_state() {
-        clear_kitty_image_cache();
         reset_kitty_image_metadata();
+    }
+
+    /// Each test owns its cache, as each `TuiAltScreen` instance does.
+    fn new_cache() -> KittyImageCache {
+        KittyImageCache::new()
     }
 
     /// Build a single-chunk Kitty image line with registered metadata,
@@ -301,6 +297,7 @@ mod tests {
         // tui-alt-screen.test.ts:575-623.
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let id = allocate_image_id();
         register_kitty_image_metadata(KittyImageMetadata {
             image_id: id,
@@ -321,14 +318,14 @@ mod tests {
         let line = format!("left {transmission} right");
 
         // First render transmits the payload and keeps the sibling text.
-        let first = prepare_kitty_screen(std::slice::from_ref(&line));
+        let first = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
         assert!(first.screen[0].contains("\x1b_Ga=T"));
         assert!(first.screen[0].starts_with("left "));
         assert!(first.evicted_image_deletion.is_empty());
 
         // The moved image redraw reuses the upload: placement-only, siblings
         // preserved, no re-transmission.
-        let second = prepare_kitty_screen(&[line]);
+        let second = prepare_kitty_screen(&mut cache, &[line]);
         assert!(second.screen[0].contains("\x1b_Ga=p,q=2"));
         assert!(!second.screen[0].contains("\x1b_Ga=T"));
         assert!(second.screen[0].starts_with("left \x1b_Ga=p,q=2"));
@@ -341,19 +338,20 @@ mod tests {
         // tui-alt-screen.test.ts:625-663.
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let image_id = 321u32;
         let image_line = kitty_line(image_id, 100.0, 50.0);
         let screen = vec![image_line.clone(), "after".to_string()];
 
-        let first = prepare_kitty_screen(&screen);
+        let first = prepare_kitty_screen(&mut cache, &screen);
         assert!(first.screen[0].contains("\x1b_Ga=T"));
 
         // Scroll the image offscreen: it stays cached (all quotas hold).
-        let offscreen = prepare_kitty_screen(&["after".to_string()]);
+        let offscreen = prepare_kitty_screen(&mut cache, &["after".to_string()]);
         assert!(offscreen.evicted_image_deletion.is_empty());
 
         // Scroll back: placement-only reuse, no re-upload, no eviction.
-        let reentry = prepare_kitty_screen(&screen);
+        let reentry = prepare_kitty_screen(&mut cache, &screen);
         assert!(reentry.screen[0].contains("\x1b_Ga=p,q=2"));
         assert!(!reentry.screen[0].contains("\x1b_Ga=T"));
         assert!(
@@ -368,6 +366,7 @@ mod tests {
         // tui-alt-screen.test.ts:665-710.
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let first_image_id = 500u32;
         let image_lines: Vec<String> = (0..18)
             .map(|index| kitty_line(first_image_id + index, 100.0, 50.0))
@@ -378,13 +377,13 @@ mod tests {
         // (500) is evicted.
         let mut evictions = String::new();
         for line in &image_lines {
-            let result = prepare_kitty_screen(std::slice::from_ref(line));
+            let result = prepare_kitty_screen(&mut cache, std::slice::from_ref(line));
             evictions.push_str(&result.evicted_image_deletion);
         }
         assert!(evictions.contains(&delete_kitty_image(first_image_id)));
 
         // Scrolling back to the evicted image re-transmits it.
-        let reentry = prepare_kitty_screen(std::slice::from_ref(&image_lines[0]));
+        let reentry = prepare_kitty_screen(&mut cache, std::slice::from_ref(&image_lines[0]));
         assert!(reentry.screen[0].contains("\x1b_Ga=T"));
     }
 
@@ -393,6 +392,7 @@ mod tests {
         // tui-alt-screen.test.ts:712-747.
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let first_image_id = 600u32;
         // 3840x2160 -> 33,177,600 decoded bytes each; three offscreen exceed
         // the 64 MiB quota, so the oldest (600) is evicted.
@@ -402,7 +402,7 @@ mod tests {
 
         let mut evictions = String::new();
         for line in &image_lines {
-            let result = prepare_kitty_screen(std::slice::from_ref(line));
+            let result = prepare_kitty_screen(&mut cache, std::slice::from_ref(line));
             evictions.push_str(&result.evicted_image_deletion);
         }
         assert!(evictions.contains(&delete_kitty_image(first_image_id)));
@@ -412,10 +412,11 @@ mod tests {
     fn test_retransmits_when_the_transmission_generation_changes() {
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let image_id = allocate_image_id();
         let line = kitty_line(image_id, 100.0, 50.0);
 
-        let first = prepare_kitty_screen(std::slice::from_ref(&line));
+        let first = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
         assert!(first.screen[0].contains("\x1b_Ga=T"));
 
         // Re-registering the same id (fresh content) bumps the transmission
@@ -427,30 +428,61 @@ mod tests {
             width_px: 100.0,
             height_px: 50.0,
         });
-        let second = prepare_kitty_screen(std::slice::from_ref(&line));
+        let second = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
         assert!(second.screen[0].contains("\x1b_Ga=T"));
         assert!(!second.screen[0].contains("\x1b_Ga=p,q=2"));
 
         // The refreshed entry is reused placement-only from now on.
-        let third = prepare_kitty_screen(&[line]);
+        let third = prepare_kitty_screen(&mut cache, &[line]);
         assert!(third.screen[0].contains("\x1b_Ga=p,q=2"));
         assert!(!third.screen[0].contains("\x1b_Ga=T"));
+    }
+
+    /// `uploadedKittyImages.clear()` on alternate-screen start/stop
+    /// (tui-alt-screen.ts:365, 410): a cleared cache transmits again, and the
+    /// clear touches only its own instance's cache (KI-17: the cache was
+    /// process-global once, so every other instance's start/stop wiped it).
+    #[test]
+    fn test_a_cleared_cache_retransmits_and_leaves_other_instances_alone() {
+        let _guard = lock();
+        reset_state();
+        let mut cache = new_cache();
+        let mut other_instance = new_cache();
+        let id = allocate_image_id();
+        let line = kitty_line(id, 100.0, 50.0);
+        let first = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
+        assert!(first.screen[0].contains("\x1b_Ga=T"));
+
+        // Another TUI instance starts and stops twice in between.
+        other_instance.clear();
+        other_instance.clear();
+        let still_cached = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
+        assert!(still_cached.screen[0].contains("\x1b_Ga=p,q=2"));
+        assert!(!still_cached.screen[0].contains("\x1b_Ga=T"));
+
+        // This instance's own alternate-screen stop clears its cache.
+        cache.clear();
+        assert!(cache.is_empty());
+        let again = prepare_kitty_screen(&mut cache, std::slice::from_ref(&line));
+        assert!(again.screen[0].contains("\x1b_Ga=T"));
+        assert!(!again.screen[0].contains("\x1b_Ga=p,q=2"));
     }
 
     #[test]
     fn test_plain_lines_pass_through_and_do_not_evict() {
         let _guard = lock();
         reset_state();
+        let mut cache = new_cache();
         let id = allocate_image_id();
         let image_line = kitty_line(id, 100.0, 50.0);
-        let first = prepare_kitty_screen(std::slice::from_ref(&image_line));
+        let first = prepare_kitty_screen(&mut cache, std::slice::from_ref(&image_line));
         assert!(first.screen[0].contains("\x1b_Ga=T"));
 
-        let plain = prepare_kitty_screen(&["hello".to_string()]);
+        let plain = prepare_kitty_screen(&mut cache, &["hello".to_string()]);
         assert_eq!(plain.screen, vec!["hello".to_string()]);
         assert!(plain.evicted_image_deletion.is_empty());
 
-        let reentry = prepare_kitty_screen(&[image_line]);
+        let reentry = prepare_kitty_screen(&mut cache, &[image_line]);
         assert!(reentry.screen[0].contains("\x1b_Ga=p,q=2"));
     }
 }
