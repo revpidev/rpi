@@ -854,6 +854,29 @@ pub(crate) fn resolved_output_path(
     }
 }
 
+/// TE-D57 completion (execution.ts:1650-1654): the requested report a
+/// timeout's recovery summary can observe — a `file-only` run's output file
+/// with its pre-launch snapshot (`captureSingleOutputSnapshot`,
+/// execution.ts:1989), else the structured-output contract; `None` for an
+/// inline run without a schema.
+fn requested_report(
+    output_mode: &str,
+    output_path: Option<&Path>,
+    output_schema: Option<&Value>,
+) -> Option<crate::p1::mutation_evidence::RequestedReport> {
+    // `outputMode === "file-only" && options.outputPath`, else `structuredOutput`:
+    // a `file-only` run without a path is refused before this point.
+    if output_mode == "file-only"
+        && let Some(path) = output_path
+    {
+        return Some(crate::p1::mutation_evidence::RequestedReport::OutputFile {
+            path: path.to_path_buf(),
+            before: Some(crate::p1::mutation_evidence::capture_single_output_snapshot(path)),
+        });
+    }
+    output_schema.map(|_| crate::p1::mutation_evidence::RequestedReport::StructuredOutput)
+}
+
 fn suffixed_output_path(output_path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let stem = output_path
         .file_stem()
@@ -1317,6 +1340,13 @@ pub async fn run_child_async(
     // #55: capture bridge activity before `supervisor_channel` moves into
     // the input literal (the detach gate below only reads the flag).
     let bridge_active = supervisor_channel.is_some();
+    // TE-D57 completion: the requested report a timeout's recovery summary
+    // can observe, captured before the child starts.
+    let requested_report = requested_report(
+        output_mode,
+        output_path.as_deref(),
+        spec.output_schema.as_ref(),
+    );
     let input = ForegroundRunInput {
         agent_name: agent.name.clone(),
         agent_system_prompt: system_prompt,
@@ -1347,6 +1377,7 @@ pub async fn run_child_async(
         mutation_snapshot: Some(crate::p1::mutation_evidence::snapshot_tracked_mutations(
             &effective_cwd,
         )),
+        requested_report,
         model: candidates.first().cloned(),
         thinking,
         run_id: ctx.run_id.clone(),
@@ -2292,6 +2323,34 @@ mod te18_gate_budget_tests {
 
     /// #1305: call-level outputMode parse (inline|file-only; anything else
     /// falls through to the agent's own setting downstream).
+    /// TE-D57 completion (execution.ts:1650-1654): which requested report a
+    /// timeout's recovery summary observes.
+    #[test]
+    fn requested_report_follows_the_output_mode_and_schema() {
+        use crate::p1::mutation_evidence::RequestedReport;
+        let scratch = crate::test_support::ScratchDir::new("te57-requested");
+        let report = scratch.join("report.md");
+        let schema = serde_json::json!({"type": "object"});
+        let file_only = requested_report("file-only", Some(&report), Some(&schema));
+        assert_eq!(
+            file_only,
+            Some(RequestedReport::OutputFile {
+                path: report.clone(),
+                before: Some(crate::p1::mutation_evidence::capture_single_output_snapshot(&report)),
+            })
+        );
+        // `file-only` without a path is refused earlier; the schema decides.
+        assert_eq!(
+            requested_report("file-only", None, Some(&schema)),
+            Some(RequestedReport::StructuredOutput)
+        );
+        assert_eq!(
+            requested_report("inline", Some(&report), Some(&schema)),
+            Some(RequestedReport::StructuredOutput)
+        );
+        assert_eq!(requested_report("inline", Some(&report), None), None);
+    }
+
     #[test]
     fn output_mode_parse_from_params() {
         let mut object = serde_json::Map::new();

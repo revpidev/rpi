@@ -426,6 +426,10 @@ pub struct ForegroundRunInput {
     /// V110-04 R110-S05: tracked-file snapshot of `cwd` taken before the
     /// child starts; a timeout compares against it for the recovery summary.
     pub mutation_snapshot: Option<crate::p1::mutation_evidence::TrackedMutationSnapshot>,
+    /// TE-D57 completion (execution.ts:1650-1654): the requested report a
+    /// timeout's recovery summary can observe — a `file-only` output file
+    /// with its pre-launch snapshot, or a structured-output run.
+    pub requested_report: Option<crate::p1::mutation_evidence::RequestedReport>,
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub run_id: String,
@@ -859,19 +863,25 @@ fn process_tool_end(
     events
 }
 
-/// Run one child to completion (blocking the caller's async context — the
-/// plugin runs it on its private runtime while the host dispatch thread
-/// waits).
-pub async fn run_foreground(input: &ForegroundRunInput) -> ForegroundRunResult {
-    let start = std::time::Instant::now();
-    let artifact_paths = input.artifacts_dir.as_ref().map(|dir| {
+/// The artifact paths of one foreground child (`getArtifactsDir` + the
+/// `{runId}_{agent}_{index}_*` naming), `None` without an artifacts dir.
+fn foreground_artifact_paths(input: &ForegroundRunInput) -> Option<ArtifactPaths> {
+    input.artifacts_dir.as_ref().map(|dir| {
         artifacts::get_artifact_paths(
             dir,
             &input.run_id,
             &input.agent_name,
             Some(input.child_index),
         )
-    });
+    })
+}
+
+/// Run one child to completion (blocking the caller's async context — the
+/// plugin runs it on its private runtime while the host dispatch thread
+/// waits).
+pub async fn run_foreground(input: &ForegroundRunInput) -> ForegroundRunResult {
+    let start = std::time::Instant::now();
+    let artifact_paths = foreground_artifact_paths(input);
 
     let effective_agent_tools = if input.output_schema.is_some() {
         let mut tools = input.agent_tools.clone().unwrap_or_default();
@@ -2263,14 +2273,17 @@ fn synthesize_exit_from_parts(
             ),
             None => crate::p1::mutation_evidence::TrackedMutationEvidence::default(),
         };
+        // TE-D57 completion (execution.ts:1648-1660): the transcript line
+        // needs a transcript writer, the artifact lines an artifacts
+        // directory, and the report status follows the requested report.
+        let artifact_paths = foreground_artifact_paths(input);
         let summary = crate::p1::mutation_evidence::build_timeout_recovery_summary(
             crate::p1::mutation_evidence::TimeoutRecoveryInput {
                 termination: "timed-out",
                 evidence,
-                // The output-file/structured-output report status is not
-                // known at this point of rpi's terminal synthesis (bounded
-                // port): the summary reads `not-requested`.
-                required_output_missing: None,
+                required_output_missing: input.requested_report.as_ref().and_then(|report| {
+                    report.required_output_missing(state.structured_output_called)
+                }),
                 current_tool: state.current_tool.clone(),
                 current_tool_args: state
                     .current_tool_args
@@ -2280,7 +2293,16 @@ fn synthesize_exit_from_parts(
                 session_file: resolved_session_file
                     .as_ref()
                     .map(|file| file.to_string_lossy().to_string()),
-                ..Default::default()
+                transcript_path: artifact_paths
+                    .as_ref()
+                    .filter(|_| input.include_transcript)
+                    .map(|paths| paths.transcript_path.to_string_lossy().to_string()),
+                output_artifact_path: artifact_paths
+                    .as_ref()
+                    .map(|paths| paths.output_path.to_string_lossy().to_string()),
+                metadata_artifact_path: artifact_paths
+                    .as_ref()
+                    .map(|paths| paths.metadata_path.to_string_lossy().to_string()),
             },
         );
         final_output = crate::p1::mutation_evidence::format_timeout_output(
@@ -2850,6 +2872,7 @@ mod terminal_classification_tests {
             session_dir_is_derived: false,
             session_file: None,
             mutation_snapshot: None,
+            requested_report: None,
             model: None,
             thinking: None,
             run_id: "00000000".to_string(),
@@ -3136,6 +3159,159 @@ mod terminal_classification_tests {
         );
         assert!(result.final_output.contains("half a rep"));
         assert!(result.final_output.starts_with("Subagent timed out after"));
+    }
+
+    /// TE-D57 completion (execution.ts:1644-1665): a timed-out child's
+    /// recovery summary names its transcript and artifact files and states the
+    /// requested report — `missing` until a structured-output child calls
+    /// `structured_output`, `written` once it did.
+    #[test]
+    fn timeout_summary_names_artifacts_and_the_structured_report() {
+        let scratch = crate::test_support::ScratchDir::new("te57-structured");
+        let mut input = test_input();
+        input.artifacts_dir = Some(scratch.to_path_buf());
+        input.include_transcript = true;
+        input.output_schema = Some(serde_json::json!({"type": "object"}));
+        input.requested_report =
+            Some(crate::p1::mutation_evidence::RequestedReport::StructuredOutput);
+        let paths = foreground_artifact_paths(&input).expect("artifact paths");
+        let result = synthesize_exit_from_parts(
+            &input,
+            events::ChildRunState::default(),
+            None,
+            Some(9),
+            true,
+            false,
+            None,
+            None,
+            String::new(),
+            0,
+        );
+        let output = result.final_output;
+        assert!(
+            output.contains("- requested report: missing"),
+            "the tool was never called: {output}"
+        );
+        assert!(
+            output.contains(&format!(
+                "- transcript: {}",
+                paths.transcript_path.display()
+            )) && output.contains(&format!(
+                "- output artifact: {}",
+                paths.output_path.display()
+            )) && output.contains(&format!(
+                "- metadata artifact: {}",
+                paths.metadata_path.display()
+            )),
+            "{output}"
+        );
+        // Upstream line order: report, transcript, output artifact,
+        // metadata artifact, warning.
+        let positions: Vec<usize> = [
+            "- requested report: missing",
+            "- transcript:",
+            "- output artifact:",
+            "- metadata artifact:",
+            "Warning: Inspect",
+        ]
+        .iter()
+        .map(|needle| output.find(needle).expect(needle))
+        .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{output}"
+        );
+        // A structured-output child that called the tool wrote its report.
+        let mut state = events::ChildRunState::default();
+        state.structured_output_schema = input.output_schema.clone();
+        state.process_line(
+            r#"{"type":"tool_execution_start","toolCallId":"s1","toolName":"structured_output","args":{"value":{}}}"#,
+            0,
+        );
+        assert!(state.structured_output_called);
+        let result = synthesize_exit_from_parts(
+            &input,
+            state,
+            None,
+            Some(9),
+            true,
+            false,
+            None,
+            None,
+            String::new(),
+            0,
+        );
+        assert!(
+            result.final_output.contains("- requested report: written"),
+            "{}",
+            result.final_output
+        );
+        // No transcript writer (include_transcript off): no transcript line,
+        // the artifact lines stay (they only need the artifacts directory).
+        input.include_transcript = false;
+        let result = synthesize_exit_from_parts(
+            &input,
+            events::ChildRunState::default(),
+            None,
+            Some(9),
+            true,
+            false,
+            None,
+            None,
+            String::new(),
+            0,
+        );
+        assert!(
+            !result.final_output.contains("- transcript:"),
+            "{}",
+            result.final_output
+        );
+        assert!(result.final_output.contains("- output artifact: "));
+    }
+
+    /// TE-D57 completion: a `file-only` run's report status follows its
+    /// declared output file — untouched is `missing`, rewritten by the child
+    /// is `written`; without an artifacts directory there are no artifact
+    /// lines.
+    #[test]
+    fn timeout_summary_follows_the_file_only_output_file() {
+        use crate::p1::mutation_evidence::{RequestedReport, capture_single_output_snapshot};
+        let scratch = crate::test_support::ScratchDir::new("te57-file-only");
+        let report = scratch.join("report.md");
+        std::fs::write(&report, "earlier report").unwrap();
+        let mut input = test_input();
+        input.requested_report = Some(RequestedReport::OutputFile {
+            path: report.clone(),
+            before: Some(capture_single_output_snapshot(&report)),
+        });
+        let synthesize = |input: &ForegroundRunInput| {
+            synthesize_exit_from_parts(
+                input,
+                events::ChildRunState::default(),
+                None,
+                Some(9),
+                true,
+                false,
+                None,
+                None,
+                String::new(),
+                0,
+            )
+            .final_output
+        };
+        let output = synthesize(&input);
+        assert!(output.contains("- requested report: missing"), "{output}");
+        assert!(
+            !output.contains("- transcript:") && !output.contains("- artifact"),
+            "{output}"
+        );
+        std::fs::write(&report, "the child's own, longer report").unwrap();
+        let output = synthesize(&input);
+        assert!(output.contains("- requested report: written"), "{output}");
+        // No requested report (an inline run): no report line at all.
+        input.requested_report = None;
+        let output = synthesize(&input);
+        assert!(!output.contains("- requested report"), "{output}");
     }
 
     /// #2653: a child session/prompt error returns the unfinished streamed

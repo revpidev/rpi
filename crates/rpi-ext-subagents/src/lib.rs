@@ -1889,6 +1889,44 @@ fn wait_update_details() -> Value {
 /// integration tests share the process state).
 #[doc(hidden)]
 pub mod test_support {
+    /// A test's own scratch directory under the temp root: created atomically
+    /// under a random name (never `pid` + nanoseconds, which two tests can
+    /// share — KI-06) and removed on drop.
+    pub struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        pub fn new(tag: &str) -> Self {
+            let base = crate::paths::temp_dir()
+                .join(format!("rpi-sub-test-{tag}-"))
+                .to_string_lossy()
+                .to_string();
+            for _ in 0..32 {
+                let path = std::path::PathBuf::from(format!(
+                    "{base}{}",
+                    crate::runner::budget::random_run_id()
+                ));
+                if std::fs::create_dir(&path).is_ok() {
+                    return Self(path);
+                }
+            }
+            panic!("no free scratch directory under {base}");
+        }
+    }
+
+    impl std::ops::Deref for ScratchDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Exposed for integration tests of the skill-layout upgrade path
     /// (ADR-0021).
     pub use crate::prompts::install_orchestration_skill_at;

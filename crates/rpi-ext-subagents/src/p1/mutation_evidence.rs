@@ -1,13 +1,20 @@
 //! Tracked-file mutation evidence for the timeout recovery summary
 //! (V110-04 R110-S05, #3287).
 //!
-//! Bounded port of pi-subagents `src/runs/shared/mutation-evidence.ts` @
-//! f8248a7d (v0.90.0): the launch-time snapshot of dirty tracked files with
+//! Port of pi-subagents `src/runs/shared/mutation-evidence.ts` @ f8248a7d
+//! (v0.90.0): the launch-time snapshot of dirty tracked files with
 //! their diff fingerprints, the post-run evidence of what the child changed,
 //! and `buildTimeoutRecoverySummary` — the lines a timed-out or stopped
 //! child leaves for the parent/operator. Git's option reference, which it
 //! prints after an error, must never reach the summary: a cwd outside Git
 //! reads `changed tracked files: unavailable (not a Git work tree)` (#3287).
+//!
+//! V110-11 completes the port (TE-D57): the summary's `requested report`
+//! status follows the run's requested report exactly as
+//! `execution.ts:1650-1654` computes it — a `file-only` output file compared
+//! with its pre-launch snapshot (`single-output.ts`
+//! `captureSingleOutputSnapshot` / `hasSingleOutputChangedSinceSnapshot`), or
+//! whether a structured-output child called `structured_output`.
 //!
 //! Intentional differences: the large-diff file-hash fallback and the
 //! remote-machine placeholders are [N/A-struct] (rpi has no placed children);
@@ -74,6 +81,92 @@ pub struct TimeoutRecoveryInput {
     pub transcript_path: Option<String>,
     pub output_artifact_path: Option<String>,
     pub metadata_artifact_path: Option<String>,
+}
+
+/// `SingleOutputSnapshot` (single-output.ts:17-22): the declared output
+/// file's identity before the child started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleOutputSnapshot {
+    pub exists: bool,
+    pub modified: Option<std::time::SystemTime>,
+    pub size: Option<u64>,
+    /// A stat error other than "missing": no change status can be reported.
+    pub error: Option<String>,
+}
+
+/// `captureSingleOutputSnapshot` (single-output.ts:266-273).
+pub fn capture_single_output_snapshot(path: &Path) -> SingleOutputSnapshot {
+    match std::fs::metadata(path) {
+        Ok(metadata) => SingleOutputSnapshot {
+            exists: true,
+            modified: metadata.modified().ok(),
+            size: Some(metadata.len()),
+            error: None,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SingleOutputSnapshot {
+            exists: false,
+            modified: None,
+            size: None,
+            error: None,
+        },
+        Err(error) => SingleOutputSnapshot {
+            exists: false,
+            modified: None,
+            size: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+/// `hasSingleOutputChangedSinceSnapshot` (single-output.ts:278-299): the
+/// file changed when it did not exist before, or its mtime or size differs.
+/// A file missing now is no change. `None` is upstream's `undefined` — the
+/// snapshot or the current stat carries an error, so nothing can be stated.
+pub fn has_single_output_changed_since_snapshot(
+    path: &Path,
+    before: Option<&SingleOutputSnapshot>,
+) -> Option<bool> {
+    let before = before?;
+    if before.error.is_some() {
+        return None;
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => Some(
+            !before.exists
+                || metadata.modified().ok() != before.modified
+                || Some(metadata.len()) != before.size,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// The run's requested report as far as a timeout's recovery summary can
+/// observe it (execution.ts:1650-1654).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestedReport {
+    /// `outputMode: "file-only"` with a declared output path; `before` is the
+    /// pre-launch snapshot.
+    OutputFile {
+        path: PathBuf,
+        before: Option<SingleOutputSnapshot>,
+    },
+    /// A structured-output run (`options.structuredOutput`).
+    StructuredOutput,
+}
+
+impl RequestedReport {
+    /// `requiredOutputMissing` for [`build_timeout_recovery_summary`]:
+    /// `None` when no status can be stated.
+    pub fn required_output_missing(&self, structured_output_called: bool) -> Option<bool> {
+        match self {
+            Self::OutputFile { path, before } => {
+                has_single_output_changed_since_snapshot(path, before.as_ref())
+                    .map(|changed| !changed)
+            }
+            Self::StructuredOutput => Some(!structured_output_called),
+        }
+    }
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -385,6 +478,102 @@ mod tests {
             summary.message,
             "Recovery summary:\n- termination: stopped\n- changed tracked files: unavailable (not a Git work tree)\n- session file: /tmp/s/child.jsonl\nWarning: Inspect partial changes before retrying or resuming the child."
         );
+    }
+
+    /// TE-D57 completion (single-output.ts:266-299): the pre-launch snapshot
+    /// and the change detection behind `requested report`.
+    #[test]
+    fn output_file_change_detection_follows_upstream() {
+        let scratch = crate::test_support::ScratchDir::new("te57-snapshot");
+        let path = scratch.join("report.md");
+        // Missing before the launch: still missing is no change, created is.
+        let before = capture_single_output_snapshot(&path);
+        assert_eq!(
+            before,
+            SingleOutputSnapshot {
+                exists: false,
+                modified: None,
+                size: None,
+                error: None
+            }
+        );
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&before)),
+            Some(false)
+        );
+        std::fs::write(&path, "v1").unwrap();
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&before)),
+            Some(true)
+        );
+        // Present before the launch: untouched is no change, a rewrite is.
+        let before = capture_single_output_snapshot(&path);
+        assert!(before.exists && before.size == Some(2));
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&before)),
+            Some(false)
+        );
+        std::fs::write(&path, "v2-longer").unwrap();
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&before)),
+            Some(true)
+        );
+        // Removed meanwhile is no change; without a snapshot there is no
+        // status, and neither with a snapshot that carries an error.
+        let before = capture_single_output_snapshot(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&before)),
+            Some(false)
+        );
+        assert_eq!(has_single_output_changed_since_snapshot(&path, None), None);
+        let errored = SingleOutputSnapshot {
+            exists: false,
+            modified: None,
+            size: None,
+            error: Some("EACCES: permission denied".to_string()),
+        };
+        assert_eq!(
+            has_single_output_changed_since_snapshot(&path, Some(&errored)),
+            None
+        );
+        assert_eq!(
+            RequestedReport::OutputFile {
+                path: path.clone(),
+                before: Some(errored)
+            }
+            .required_output_missing(true),
+            None
+        );
+        assert_eq!(
+            RequestedReport::StructuredOutput.required_output_missing(false),
+            Some(true)
+        );
+        assert_eq!(
+            RequestedReport::StructuredOutput.required_output_missing(true),
+            Some(false)
+        );
+    }
+
+    /// TE-D57 completion (execution.ts:1655-1660): the transcript and
+    /// artifact lines sit between the session file and the warning.
+    #[test]
+    fn summary_names_transcript_and_artifact_lines() {
+        let summary = build_timeout_recovery_summary(TimeoutRecoveryInput {
+            termination: "timed-out",
+            evidence: TrackedMutationEvidence::default(),
+            required_output_missing: Some(false),
+            transcript_path: Some("/a/t.jsonl".to_string()),
+            output_artifact_path: Some("/a/o.md".to_string()),
+            metadata_artifact_path: Some("/a/m.json".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            summary.message,
+            "Recovery summary:\n- termination: timed-out\n- changed tracked files: none\n- requested report: written\n- transcript: /a/t.jsonl\n- output artifact: /a/o.md\n- metadata artifact: /a/m.json\nWarning: Inspect partial changes before retrying or resuming the child."
+        );
+        assert!(!summary.recovery_needed);
+        assert_eq!(summary.report_status, "written");
     }
 
     /// Snapshot → child changes → evidence lists the touched files; a clean

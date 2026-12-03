@@ -1013,6 +1013,11 @@ pub struct ChildRunState {
     /// child's raw tool arguments.
     pub structured_output: Option<Value>,
     pub structured_output_valid: bool,
+    /// TE-D57 completion (execution.ts:1120-1124, 1654): the child invoked
+    /// `structured_output` at least once, whether or not the value
+    /// validated. A timeout's recovery summary reports the requested
+    /// structured output as missing until the tool is called.
+    pub structured_output_called: bool,
     /// S17: the outputSchema this child must satisfy (parent-side copy).
     pub structured_output_schema: Option<Value>,
 }
@@ -1164,6 +1169,7 @@ impl Default for ChildRunState {
             acceptance_final: false,
             structured_output: None,
             structured_output_valid: false,
+            structured_output_called: false,
             structured_output_schema: None,
         }
     }
@@ -1321,6 +1327,7 @@ impl ChildRunState {
                 if tool_name.as_deref() == Some("structured_output")
                     && let Some(schema) = &self.structured_output_schema
                 {
+                    self.structured_output_called = true;
                     match crate::structured_output::capture(schema, &tool_args) {
                         Ok(value) => {
                             self.structured_output = Some(value);
