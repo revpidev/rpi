@@ -161,6 +161,14 @@ comrak = { version = "0.54", default-features = false }
 [profile.dev]
 debug = "line-tables-only"
 
+# Dev/test speedup & binary slimming: drop DWARF debug info from third-party
+# dependencies (wasmtime/cranelift/syntect/btls-sys/tokio/jsonschema/rusqlite)
+# and compile them at opt-level = 2 so CPU-heavy tests run near release speed
+# while workspace crates keep fast incremental builds and full line tables.
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
 # Single self-contained binary target (coding-standards §15.4).
 # No panic = "abort": the TUI relies on a panic hook to restore terminal state.
 [profile.release]
