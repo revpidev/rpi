@@ -1,0 +1,60 @@
+//! Consolidated integration test binary for `rpi` (`integration`).
+//!
+//! Consolidating top-level `tests/*.rs` files into a single test crate avoids
+//! redundant linking of the full dependency graph per file.
+
+mod agent_session_test;
+mod auth_commands_test;
+mod bash_tool_test;
+mod builtin_governance_test;
+mod builtin_tool_sampling_test;
+mod codemode_test;
+mod compaction_runner_test;
+mod config_schemas_test;
+mod custom_message_ordering_test;
+mod edit;
+mod edit_diff;
+mod export_cli_test;
+mod extension_ctx_session_entries_test;
+mod extension_ctx_session_tool_results_test;
+mod extension_host_agent_event_payload_test;
+mod extension_host_markdown_transform_test;
+mod extension_host_model_registry_test;
+mod extension_host_w2_test;
+mod extension_host_w3_test;
+mod extension_host_w4_test;
+mod extension_host_w5_test;
+mod extension_host_w6_test;
+mod extension_input_rpc_steer_test;
+mod extension_session_rebind_test;
+mod extension_ui_prompt_events_test;
+mod image_resize_profile_test;
+mod json_rpc_backpressure_test;
+mod keybindings_test;
+mod llama_extension;
+mod mcp_runtime_test;
+mod optional_tools_test;
+mod parity_compaction_test;
+mod parity_harness_interop_test;
+mod parity_headless_test;
+mod parity_resources_test;
+mod parity_session_test;
+mod parity_tools_test;
+mod permission_mode_test;
+mod prompt_templates_test;
+mod regression_7022_teardown_abort;
+mod regression_7290_json_stream_linear;
+mod regression_78_ext_event_delta;
+mod resource_loader_test;
+mod rpc_mode_test;
+mod sdk_example_test;
+mod session_context_edit_compaction_test;
+mod session_cwd_startup_test;
+mod session_interop_test;
+mod skills_test;
+mod themes_test;
+mod tool_orchestration_test;
+mod tool_renderers_test;
+mod tool_selection_test;
+mod virtual_models_test;
+mod write;

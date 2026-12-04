@@ -236,6 +236,11 @@ struct FauxInner {
     /// Test gate (KI-04): the next response waits for this before it is
     /// produced. See [`FauxProvider::hold_next_response`].
     hold: Option<Arc<tokio::sync::Notify>>,
+    /// Test gate: the next response emits `Start` + `TextStart`/`ThinkingStart`
+    /// (so callers observing `is_streaming()` or `MessageUpdate` wake immediately
+    /// with empty partial text, matching `tokens_per_second` pre-delta pacing)
+    /// and then pauses until notified or aborted. See [`FauxProvider::hold_after_content_start`].
+    hold_after_content_start: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Faux provider handle. Clone via `Arc`; the `stream_fn` closure shares the
@@ -322,6 +327,7 @@ impl FauxProvider {
                 call_count: 0,
                 prompt_cache: HashMap::new(),
                 hold: None,
+                hold_after_content_start: None,
             }),
         })
     }
@@ -369,6 +375,15 @@ impl FauxProvider {
     /// lands before the provider reaches the gate still opens it.
     pub fn hold_next_response(&self, gate: Arc<tokio::sync::Notify>) {
         self.lock().hold = Some(gate);
+    }
+
+    /// Test gate: the next response emits `Start` and `TextStart`/`ThinkingStart`
+    /// immediately, then pauses deterministically before the first delta chunk
+    /// until `gate.notify_one()` or the stream's cancellation token fires.
+    /// Prefer this over `tokens_per_second` wall-clock throttling when a test
+    /// only needs a mid-stream window for steer, follow-up, or abort.
+    pub fn hold_after_content_start(&self, gate: Arc<tokio::sync::Notify>) {
+        self.lock().hold_after_content_start = Some(gate);
     }
 
     fn lock(&self) -> MutexGuard<'_, FauxInner> {
@@ -422,6 +437,7 @@ impl FauxProvider {
         if let Some(gate) = hold {
             gate.notified().await;
         }
+        let after_content_start = self.lock().hold_after_content_start.take();
 
         let Some(step) = step else {
             let mut message =
@@ -453,6 +469,7 @@ impl FauxProvider {
             self.max_token_size,
             self.tokens_per_second,
             &options,
+            after_content_start,
         )
         .await;
     }
@@ -739,6 +756,17 @@ fn is_aborted(options: &StreamOptions) -> bool {
     options.signal.as_ref().is_some_and(|s| s.is_cancelled())
 }
 
+async fn await_gate_or_cancel(gate: &tokio::sync::Notify, options: &StreamOptions) {
+    if let Some(signal) = &options.signal {
+        tokio::select! {
+            () = gate.notified() => {}
+            () = signal.cancelled() => {}
+        }
+    } else {
+        gate.notified().await;
+    }
+}
+
 /// Port of upstream `streamWithDeltas`: emits `start` → per-block
 /// start/delta/end → terminal `done` or `error`, honoring abort between
 /// chunks.
@@ -749,6 +777,7 @@ async fn stream_with_deltas(
     max_token_size: usize,
     tokens_per_second: Option<f64>,
     options: &StreamOptions,
+    mut after_content_start: Option<Arc<tokio::sync::Notify>>,
 ) {
     let mut partial = AssistantMessage {
         content: vec![],
@@ -789,6 +818,10 @@ async fn stream_with_deltas(
                     content_index: index,
                     partial: rpi_ai::types::SharedAssistantMessage::new(partial.clone()),
                 });
+                if let Some(gate) = after_content_start.take() {
+                    await_gate_or_cancel(&gate, options).await;
+                    abort_if_cancelled!();
+                }
                 for chunk in split_string_by_token_size(&t.thinking, min_token_size, max_token_size)
                 {
                     schedule_chunk(&chunk, tokens_per_second).await;
@@ -817,6 +850,10 @@ async fn stream_with_deltas(
                     content_index: index,
                     partial: rpi_ai::types::SharedAssistantMessage::new(partial.clone()),
                 });
+                if let Some(gate) = after_content_start.take() {
+                    await_gate_or_cancel(&gate, options).await;
+                    abort_if_cancelled!();
+                }
                 for chunk in split_string_by_token_size(&t.text, min_token_size, max_token_size) {
                     schedule_chunk(&chunk, tokens_per_second).await;
                     abort_if_cancelled!();
@@ -1447,5 +1484,58 @@ mod tests {
     #[test]
     fn test_common_prefix_chars_multibyte() {
         assert_eq!(common_prefix_chars("héllo", "hélà"), 3); // 'h','é','l'
+    }
+
+    #[tokio::test]
+    async fn test_hold_after_content_start_pauses_and_honors_cancel() {
+        let provider = FauxProvider::new(FauxProviderOptions::default());
+        provider.set_responses(vec![
+            faux_assistant_message(
+                "hello world from gated stream",
+                FauxAssistantOptions::default(),
+            )
+            .into(),
+        ]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        provider.hold_after_content_start(gate.clone());
+        let model = provider.get_model(None).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut stream = provider.stream_fn()(
+            model,
+            user_context("hi"),
+            StreamOptions {
+                request: rpi_ai::ProviderRequestOptions {
+                    signal: Some(cancel.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        // TextStart arrives immediately before pausing (with empty partial text).
+        let mut saw_start = false;
+        while let Some(ev) = stream.next().await {
+            if matches!(ev, StreamEvent::TextStart { .. }) {
+                saw_start = true;
+                break;
+            }
+        }
+        assert!(saw_start, "TextStart must emit before pausing");
+
+        // Cancelling immediately unblocks the gate and yields an Aborted error.
+        cancel.cancel();
+        let mut saw_aborted = false;
+        while let Some(ev) = stream.next().await {
+            if matches!(
+                ev,
+                StreamEvent::Error {
+                    reason: ErrorReason::Aborted,
+                    ..
+                }
+            ) {
+                saw_aborted = true;
+            }
+        }
+        assert!(saw_aborted, "cancel must unblock hold_after_content_start");
     }
 }

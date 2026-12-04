@@ -87,4 +87,4 @@ else:
     print(f"ok: manifest sha256 verified (generatedAt {manifest['generatedAt']})")
 EOF
 
-echo "next: cargo test -p rpi-ai --test model_catalog --test compat_matrix"
+echo "next: cargo test -p rpi-ai --test integration -- model_catalog compat_matrix"

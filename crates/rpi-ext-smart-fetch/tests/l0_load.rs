@@ -4,6 +4,7 @@
 //! tool execution against the local mock responder (error passthrough +
 //! result shape). One `#[tokio::test]` per binary: loads share process env.
 
+#[path = "integration/common.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -53,7 +54,8 @@ fn package(tag: &str, capabilities: &str, plugin: &Path) -> PathBuf {
     let plugin_dir = dir.join("plug");
     std::fs::create_dir_all(plugin_dir.join("dist")).expect("dist");
     let plugin_name = plugin.file_name().expect("plugin file name");
-    std::fs::copy(plugin, plugin_dir.join("dist").join(plugin_name)).expect("copy");
+    rpi_test_env::stage_readonly_file(plugin, &plugin_dir.join("dist").join(plugin_name))
+        .expect("stage");
     std::fs::write(
         plugin_dir.join("rpi-extension.json"),
         format!(

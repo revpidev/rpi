@@ -30,6 +30,38 @@
 //!   reading the environment concurrently; that is the one case the std
 //!   `unsafe` marking protects against.
 
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire the process-wide test mutex guarding environment-variable mutations.
+///
+/// Consolidating multiple integration test files into a single test binary means
+/// tests that mutate `HOME`, `RPI_CODING_AGENT_DIR`, etc. share one OS process
+/// under `cargo test`. Holding this guard serializes those mutations within a
+/// process while remaining contention-free under process-per-test runners such
+/// as `cargo nextest`.
+pub fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Stage a read-only file (such as a large debug `.so`/`.dylib` cdylib) into a
+/// test scratch directory without copying hundreds of megabytes into `/tmp`.
+///
+/// On Unix, creates a symlink to the canonicalized source path (falling back to
+/// `std::fs::copy` if symlink creation fails); on non-Unix platforms, copies the
+/// file. Do not use this when the test mutates the destination file in place.
+pub fn stage_readonly_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let target = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        if std::os::unix::fs::symlink(&target, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
 /// Test-scoped `std::env::set_var` (see the crate safety contract).
 pub fn set_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(key: K, value: V) {
     // SAFETY: test-only helper; the audited justification is the crate-level

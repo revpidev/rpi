@@ -10,6 +10,7 @@
 //! task; the chain's own tasks are walked only as far as each change reaches
 //! (`reindex_owned` stops at the first ancestor already indexed).
 
+#[path = "integration/scheduler_support.rs"]
 mod scheduler_support;
 
 use std::sync::Arc;

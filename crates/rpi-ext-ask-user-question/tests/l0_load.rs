@@ -12,6 +12,7 @@
 //! One `#[tokio::test]` per binary: the env overrides below (HOME /
 //! XDG_CONFIG_HOME / agent dir) are process-global.
 
+#[path = "integration/common.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -65,7 +66,7 @@ fn package(tag: &str, capabilities: Option<&str>, plugin: &Path) -> PathBuf {
     let plugin_dir = dir.join("plug");
     std::fs::create_dir_all(&plugin_dir).expect("plugin dir");
     let plugin_name = plugin.file_name().expect("plugin file name");
-    std::fs::copy(plugin, plugin_dir.join(plugin_name)).expect("copy cdylib");
+    rpi_test_env::stage_readonly_file(plugin, &plugin_dir.join(plugin_name)).expect("stage cdylib");
     let manifest =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("rpi-extension.json"))
             .expect("crate manifest");
