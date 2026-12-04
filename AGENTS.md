@@ -92,7 +92,7 @@ it is in scope.
 | `external/` | **Pinned, read-only upstream references** (git submodules): `pi` (gold standard), `pi-subagents`, `agent-smart-fetch`, `rpiv-mono`. Never commit changes inside `external/`. |
 | `vendor/syntect` | Patched fork of syntect (visibility patches for the build-time grammar rewrite, issue #47). Any new patch must be documented in `vendor/syntect/PATCHES.md`. |
 | `fixtures/` | Recorded golden data (sessions, themes, upstream snapshots). Re-recording follows the documented runbooks. |
-| `scripts/` | Parity harnesses (`subagents-parity`, `mcp-parity`, `interactive-ui-parity`, …) and release tooling (`unwrap-release-notes.py`). |
+| `scripts/` | Quality-gate runner (`run-gates.sh`, `run-test-binaries-parallel.py`), disk cleanup (`clean-workspace-disk.py`), parity harnesses (`subagents-parity`, `mcp-parity`, `interactive-ui-parity`, …), and release tooling (`unwrap-release-notes.py`). |
 | `changes/` | Per-version release notes — the changelog single source of truth. |
 | `docs/` | Public protocol/reference contracts (`json-rpc.md`, `codemode.md`). |
 
@@ -106,21 +106,42 @@ it is in scope.
    rebase process, never opportunistically. (mcp-adapter was removed from the
    pin set with ADR-0037, TE49.)
 2. **Quality gates are local and mandatory.** CI builds releases but is not
-   the test gate (see the rc.12 note in `changes/v0.1.4.md`). Before every
-   merge, run and pass:
-   - `cargo fmt --check`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`
-   - `sh scripts/test-install-sh.sh` (POSIX installer; also exercises the
-     profile/pty paths)
-   - `pwsh -NoProfile -File scripts/test-install-ps1.ps1` (PowerShell
-     installer helpers; runs on Linux pwsh and Windows PowerShell 5.1)
-   Before a release, double-run the full test suite. A handful of tests are
-   environment-sensitive (fixed ports, timing under load); if one flakes,
-   verify it in isolation before drawing conclusions.
+   the test gate (see the rc.12 note in `changes/v0.1.4.md`). Use the unified
+   fail-fast gate runner before every merge:
+   - `bash scripts/run-gates.sh` — runs fast checks first (`cargo fmt --check`,
+     G15 workspace/MSRV/no-`mod.rs` checks, `scripts/verify-upstream.sh`,
+     `cargo clippy --workspace --all-targets -- -D warnings`), then compiles
+     once with unified `--workspace` features and runs the consolidated test
+     binaries in parallel plus doctests via
+     `scripts/run-test-binaries-parallel.py` (also supports
+     `--runner cargo-test` / `--runner nextest`), followed by the POSIX
+     (`sh scripts/test-install-sh.sh`) and PowerShell
+     (`pwsh -NoProfile -File scripts/test-install-ps1.ps1`) installer suites.
+     The script automatically strips `RPI_NO_GLOBAL_CONTEXT`,
+     `RPI_SUBAGENT_CHILD`, and `AI_AGENT` and checks the `/tmp` free-space
+     floor.
+   - During iteration or review-fix rounds, `bash scripts/run-gates.sh --diff-base <ref>`
+     skips untouched surfaces (untouched installers; docs-only commits skip
+     Rust tests and installers). Final merges run the full suite (do not
+     substitute partial `-p` runs); before a release, double-run
+     `bash scripts/run-gates.sh --full`.
+   - Keep local disk usage bounded: do not leave per-task standalone
+     `CARGO_TARGET_DIR` trees around, and periodically reclaim stale target
+     hashes, aged subagent artifacts (preserving `handoffs/` and
+     `worktree-diffs/`), and old `/tmp` scratch dirs with
+     `python3 scripts/clean-workspace-disk.py --apply` (dry-run without
+     `--apply`).
 3. **Regression tests or it didn't happen.** Bug fixes land with a test that
    fails when the fix is reverted ("only revert the source, keep the test"
-   red/green evidence is the house style for review-driven fixes).
+   red/green evidence is the house style for review-driven fixes). Add new
+   integration tests as submodules under each crate's consolidated
+   `tests/integration/main.rs` (zero `mod.rs`; only create a separate
+   top-level `tests/<name>.rs` when process-level isolation is genuinely
+   required). Use `rpi_test_env::lock_env()` for process-wide env mutations,
+   `rpi_test_env::stage_readonly_file` for large read-only fixture/cdylib
+   staging, Drop guards for temp-dir cleanup, and deterministic
+   `FauxProvider::hold_next_response` / `hold_after_content_start` gates
+   instead of `tokens_per_second` pacing sleeps.
 4. **Changelog discipline.** User-visible changes update
    `changes/v<version>.md` (single source of truth) **and** the two compiled
    surfaces in the same change set: `CHANGELOG.md` (embedded into the binary
