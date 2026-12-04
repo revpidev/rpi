@@ -11,7 +11,7 @@
 
 Rpi 是一个用 Rust 编写的终端 AI 编程助手，源自 [Pi coding agent](https://github.com/earendil-works/pi)：继承了 Pi 的架构，行为持续与钉死的上游版本对拍验证——当前行为基线为 **Pi v1.7.0**（`fb0fe823`，见 [`UPSTREAM.md`](./UPSTREAM.md)）。rpi 是独立项目，随着两者演进可能出现偏差。编译产出为单个静态二进制，不依赖 Node、Python 或任何运行时。
 
-当前发布线为 **v0.1.8**，即最新稳定版（2026-11-12）。使用下方脚本安装，已有安装用 `rpi update` 更新（见[状态](#状态)）。
+当前发布线为 **v0.1.9**，即最新稳定版（2026-11-28）。使用下方脚本安装，已有安装用 `rpi update` 更新（见[状态](#状态)）。
 
 ## 特性
 
@@ -19,7 +19,7 @@ Rpi 是一个用 Rust 编写的终端 AI 编程助手，源自 [Pi coding agent]
 - 🖥️ **完整的终端体验** —— 多轮对话、流式输出、语法高亮、斜杠命令、Unicode 感知渲染、内联图片、LaTeX 与 Mermaid，以及 regular/fullscreen 两种 TUI 模式。
 - 🛠️ **真正能干活** —— 内置 `read` / `bash` / `edit` / `write` 工具（另有可选的 `grep` / `find` / `ls`），长对话自动压缩上下文，会话可导出 HTML 或生成分享链接。
 - 🧰 **内建 agent 能力** —— `codemode`（在沙箱中运行 JavaScript，组合工具与非 LLM 模型）、`tool_search`（BM25 工具发现）、内建 MCP 客户端（stdio 与 streamable HTTP，支持 OAuth）。
-- ☁️ **42 家模型服务商内置** —— OpenAI、Anthropic、Claude Code、OpenAI Codex、Google、Vertex、Bedrock、Azure、Mistral、DeepSeek、Groq、OpenRouter、Qwen Token Plan、Kimi、Meta、MiniMax、xAI、Xiaomi MiMo、Cloudflare 等，模型目录由 `revpi.dev` 在线提供。
+- ☁️ **43 家模型服务商内置** —— OpenAI、Anthropic、Claude Code、OpenAI Codex、Google、Vertex、Bedrock、Azure、Mistral、DeepSeek、Groq、OpenRouter、Qwen Token Plan、Kimi、Meta、MiniMax、xAI、Xiaomi MiMo、Cloudflare 等，模型目录由 `revpi.dev` 在线提供。
 - 🔌 **插件可扩展** —— L1 Wasm / L0 原生动态库两种插件形态；七款第一方插件（`rpi-subagents`、`rpi-smart-fetch`、`rpi-statusline`、`rpi-ask-user-question`、`rpi-todo`、`rpi-plan-mode`、`rpi-usage`），并支持 skills、提示模板与主题。
 - 🔒 **隐私由你掌控** —— 一切本地运行；每个网络端点都可关闭（见[配置](#配置)）。
 
@@ -302,9 +302,10 @@ workspace 使用 edition 2024、MSRV 1.95。CI 负责构建发布资产；强制
 | v0.1.5 | 2026-09 | Pi v0.86.1 对齐；`rpi-todo`；prompt cache warming；验证式剪贴板链 |
 | v0.1.6 | 2026-10 | Pi v1.0.0 对齐；内建 `codemode` 与 MCP；`rpi-plan-mode` / `rpi-usage`；权限模式与 usage-provider 框架 |
 | v0.1.7 | 2026-10 | Pi v1.1.0 对齐；issue #57–#71；移除 `rpi-mcp-adapter`；实验性 `rpi-durable` 栈；`rpi-subagents` v0.76.1 |
-| **v0.1.8** | **2026-11** | **Pi v1.4.0 对齐；durable 运行时/存储增量；安装 profile；七插件锁步；流式与 statusline 加固** |
+| v0.1.8 | 2026-11 | Pi v1.4.0 对齐；durable 运行时/存储增量；安装 profile；七插件锁步；流式与 statusline 加固 |
+| v0.1.9 | 2026-11 | Pi v1.5.2 对齐；流式性能与 Linux 内存专项；statusline `estimate` 模式；Windows 启动时自更新；`rpi-subagents` v0.88.1 / `rpi-smart-fetch` v0.3.23 重定基 |
 
-**当前发布线：v0.1.8。** 最新已发布稳定版为 v0.1.8。使用 `rpi update`（或 `rpi update --all` 同时更新七款锁步插件）；`rpi update --rc` 选择预发布通道。各版本发布说明见 [`changes/`](./changes) 与 [`CHANGELOG.md`](./CHANGELOG.md)。
+**当前发布线：v0.1.9。** 最新已发布稳定版为 v0.1.9。使用 `rpi update`（或 `rpi update --all` 同时更新七款锁步插件）；`rpi update --rc` 选择预发布通道。各版本发布说明见 [`changes/`](./changes) 与 [`CHANGELOG.md`](./CHANGELOG.md)。
 
 ## 许可证
 

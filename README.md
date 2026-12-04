@@ -11,7 +11,7 @@
 
 Rpi is a terminal AI coding agent written in Rust, derived from the [Pi coding agent](https://github.com/earendil-works/pi). It inherits Pi's architecture, and behavior is continuously verified against a pinned upstream release — the current behavioral baseline is **Pi v1.7.0** (`fb0fe823`, see [`UPSTREAM.md`](./UPSTREAM.md)). Rpi is an independent project and may diverge from Pi as both evolve. It compiles to a single static binary with no Node, Python, or other runtime dependency.
 
-The current release line is **v0.1.8**, the latest stable release (2026-11-12). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
+The current release line is **v0.1.9**, the latest stable release (2026-11-28). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
 
 ## Highlights
 
@@ -19,7 +19,7 @@ The current release line is **v0.1.8**, the latest stable release (2026-11-12). 
 - 🖥️ **A complete terminal experience** — multi-turn conversation, streaming output, syntax highlighting, slash commands, Unicode-aware rendering, inline images, LaTeX and Mermaid, and regular/fullscreen TUI modes.
 - 🛠️ **Gets real work done** — built-in `read` / `bash` / `edit` / `write` tools (plus optional `grep` / `find` / `ls`), long-conversation context compaction, HTML session export, and share links.
 - 🧰 **Built-in agent surfaces** — `codemode` (sandboxed JavaScript that composes tools and non-LLM models), `tool_search` (BM25 tool discovery), and a built-in MCP client for stdio and streamable-HTTP servers with OAuth.
-- ☁️ **42 model providers built in** — OpenAI, Anthropic, Claude Code, OpenAI Codex, Google, Vertex, Bedrock, Azure, Mistral, DeepSeek, Groq, OpenRouter, Qwen Token Plan, Kimi, Meta, MiniMax, xAI, Xiaomi MiMo, Cloudflare, and more, with a remote model catalog served from `revpi.dev`.
+- ☁️ **43 model providers built in** — OpenAI, Anthropic, Claude Code, OpenAI Codex, Google, Vertex, Bedrock, Azure, Mistral, DeepSeek, Groq, OpenRouter, Qwen Token Plan, Kimi, Meta, MiniMax, xAI, Xiaomi MiMo, Cloudflare, and more, with a remote model catalog served from `revpi.dev`.
 - 🔌 **Extensible** — L1 Wasm and L0 native dynamic-library plugins; seven first-party extensions (`rpi-subagents`, `rpi-smart-fetch`, `rpi-statusline`, `rpi-ask-user-question`, `rpi-todo`, `rpi-plan-mode`, `rpi-usage`), plus skills, prompt templates, and themes.
 - 🔒 **Privacy under your control** — everything runs locally; every network endpoint can be disabled (see [Configuration](#configuration)).
 
@@ -302,9 +302,10 @@ The workspace uses edition 2024 and MSRV 1.95. CI builds release artifacts; the 
 | v0.1.5 | 2026-09 | Pi v0.86.1 parity; `rpi-todo`; cache warming; verified clipboard chain |
 | v0.1.6 | 2026-10 | Pi v1.0.0 parity; built-in `codemode` and MCP; `rpi-plan-mode` / `rpi-usage`; permission modes and usage-provider framework |
 | v0.1.7 | 2026-10 | Pi v1.1.0 parity; issues #57–#71; `rpi-mcp-adapter` removal; experimental `rpi-durable` stack; `rpi-subagents` v0.76.1 |
-| **v0.1.8** | **2026-11** | **Pi v1.4.0 parity; durable runtime/storage increments; install profiles; seven-plugin lockstep; streaming and statusline hardening** |
+| v0.1.8 | 2026-11 | Pi v1.4.0 parity; durable runtime/storage increments; install profiles; seven-plugin lockstep; streaming and statusline hardening |
+| v0.1.9 | 2026-11 | Pi v1.5.2 parity; streaming performance and Linux memory main line; statusline `estimate` mode; Windows startup self-update; `rpi-subagents` v0.88.1 / `rpi-smart-fetch` v0.3.23 rebase |
 
-**Current line: v0.1.8.** The latest published stable release is v0.1.8. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
+**Current line: v0.1.9.** The latest published stable release is v0.1.9. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## License
 
