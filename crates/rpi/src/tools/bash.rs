@@ -487,6 +487,7 @@ impl ShellTracker {
         {
             use std::process::{Command, Stdio};
             use std::time::{Duration, Instant};
+            let pids: Vec<u32> = pids.iter().copied().collect();
             let (taskkill, args) = windows_taskkill_tree_invocation(&pids);
             // `CREATE_NO_WINDOW` stands in for `windowsHide`: a console close
             // (CTRL_CLOSE_EVENT) must not end taskkill too.

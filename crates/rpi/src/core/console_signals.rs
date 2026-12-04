@@ -69,7 +69,7 @@ pub fn install_console_close_handler(on_close: ConsoleCloseCallback) -> bool {
     let _ = CONSOLE_CLOSE_CALLBACK.set(on_close);
     #[cfg(windows)]
     {
-        install_windows_console_close_handler()
+        windows::install_windows_console_close_handler()
     }
     #[cfg(not(windows))]
     {

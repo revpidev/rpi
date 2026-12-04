@@ -1199,8 +1199,9 @@ async fn exec_command(
 }
 
 /// Exit-code mapping shared with the usage-provider script runner: a
-/// signal-terminated child reports `128 + signal` (#12088/#12089).
-#[cfg(any(unix, test))]
+/// signal-terminated child reports `128 + signal` (#12088/#12089). Compiled
+/// on every platform (the non-unix branch keeps the plain exit code): the
+/// `exec` and script runner call sites are not platform-gated.
 pub(crate) fn exit_code_or_signal(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
