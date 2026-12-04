@@ -1556,7 +1556,12 @@ fn dispatch_message(message: &Value) -> Value {
                         calls: &state.calls,
                         cookie: state.cookie,
                     };
-                    actions::refresh_advertised_catalog(Some(&host), &host.cwd(), &config);
+                    let cwd = host.cwd();
+                    artifacts::cleanup_project_artifacts_dir(
+                        std::path::Path::new(&cwd),
+                        config.cleanup_days_or_default(),
+                    );
+                    actions::refresh_advertised_catalog(Some(&host), &cwd, &config);
                     // #3025: mark foreground runs cut off by a host exit as
                     // stopped with their persisted child session so `status`
                     // and `resume` can see them.

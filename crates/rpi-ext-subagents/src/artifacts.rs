@@ -430,7 +430,7 @@ fn cleanup_dir_recursive(dir: &Path, root: &Path, cutoff: u64) {
             continue;
         }
         if file_type.is_dir() {
-            if name == "handoffs" {
+            if name == "handoffs" || name == "worktree-diffs" {
                 continue;
             }
             cleanup_dir_recursive(&path, root, cutoff);
@@ -650,6 +650,22 @@ pub fn cleanup_all_artifact_dirs(max_age_days: u64) {
         let artifacts_dir = dir.path().join("subagent-artifacts");
         cleanup_old_artifacts(&artifacts_dir, max_age_days);
     }
+}
+
+/// Sweep aged artifacts in a project's `<cwd>/.rpi/subagents/artifacts` folder.
+///
+/// `cleanup_all_artifact_dirs` covers the temp root and `<agentDir>/sessions/*`
+/// (upstream `cleanupAllArtifactDirs`), while `ArtifactDirPreference::Project`
+/// writes into `<cwd>/.rpi/subagents/artifacts`. Invoking this on `session_start`
+/// applies the same 24h-throttled `cleanupDays` retention (preserving
+/// `handoffs/`, `worktree-diffs/`, and `*.patch`) so project artifact folders
+/// do not grow without bound.
+pub fn cleanup_project_artifacts_dir(project_cwd: &Path, max_age_days: u64) {
+    if project_cwd.as_os_str().is_empty() {
+        return;
+    }
+    let dir = paths::get_project_artifacts_dir(project_cwd);
+    cleanup_old_artifacts(&dir, max_age_days);
 }
 
 /// RFC3339 UTC timestamp with milliseconds, the rpi session/`timestamp`
@@ -1272,5 +1288,71 @@ mod recursive_cleanup_tests {
         assert!(target.exists(), "symlink target untouched");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_project_artifacts_dir_sweeps_old_project_files_and_keeps_recent_and_patches() {
+        let project = std::env::temp_dir().join(format!(
+            "rpi-project-artifacts-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let artifacts_dir = paths::get_project_artifacts_dir(&project);
+        let handoffs = artifacts_dir.join("handoffs");
+        let worktree_diffs = artifacts_dir.join("worktree-diffs");
+        std::fs::create_dir_all(&handoffs).unwrap();
+        std::fs::create_dir_all(&worktree_diffs).unwrap();
+
+        let old_jsonl = artifacts_dir.join("old_worker_0.jsonl");
+        let recent_jsonl = artifacts_dir.join("recent_worker_0.jsonl");
+        let old_patch = artifacts_dir.join("worktree.patch");
+        let old_handoff = handoffs.join("run.json");
+        let old_diff_note = worktree_diffs.join("summary.txt");
+        for path in [
+            &old_jsonl,
+            &recent_jsonl,
+            &old_patch,
+            &old_handoff,
+            &old_diff_note,
+        ] {
+            std::fs::write(path, "{}").unwrap();
+        }
+
+        // Backdate old files by 20 days.
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(20 * 86_400);
+        for path in [&old_jsonl, &old_patch, &old_handoff, &old_diff_note] {
+            let status = std::process::Command::new("touch")
+                .args(["-d", &format!("@{past}")])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // cleanupDays = 0 must leave everything intact.
+        cleanup_project_artifacts_dir(&project, 0);
+        assert!(old_jsonl.exists(), "cleanupDays=0 disables project sweep");
+
+        // cleanupDays = 7 removes aged jsonl while preserving recent, patch, handoffs, and worktree-diffs.
+        cleanup_project_artifacts_dir(&project, 7);
+        assert!(!old_jsonl.exists(), "old project artifact removed");
+        assert!(recent_jsonl.exists(), "recent project artifact preserved");
+        assert!(old_patch.exists(), "worktree patch preserved");
+        assert!(old_handoff.exists(), "handoff record preserved");
+        assert!(old_diff_note.exists(), "worktree-diffs entry preserved");
+        assert!(
+            artifacts_dir.join(CLEANUP_MARKER_FILE).exists(),
+            "throttle marker written"
+        );
+
+        let _ = std::fs::remove_dir_all(&project);
     }
 }
