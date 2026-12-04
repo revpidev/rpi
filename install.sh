@@ -1277,11 +1277,18 @@ acquire_lock() { # acquire_lock <lock>
 }
 
 start_heartbeat() {
-    ( while :; do
-        sleep 30
-        [ -n "$LOCK_PATH" ] && [ -f "$LOCK_PATH" ] || exit 0
-        touch "$LOCK_PATH" 2>/dev/null || exit 0
-    done ) &
+    (
+        _sleep_pid=""
+        trap '[ -z "$_sleep_pid" ] || kill "$_sleep_pid" 2>/dev/null || true; exit 0' TERM INT HUP
+        while :; do
+            sleep 30 &
+            _sleep_pid=$!
+            wait "$_sleep_pid" 2>/dev/null || true
+            _sleep_pid=""
+            [ -n "$LOCK_PATH" ] && [ -f "$LOCK_PATH" ] || exit 0
+            touch "$LOCK_PATH" 2>/dev/null || exit 0
+        done
+    ) </dev/null >/dev/null 2>&1 &
     HEARTBEAT_PID=$!
 }
 
@@ -1471,11 +1478,21 @@ download_asset() { # download_asset <asset> <candidates-newline-list> <expected-
             _pid=$!
             PROGRESS_LAST_MARK=0
             _validators_saved=0
+            _poll_tick=0
+            if [ -z "$SLEEP_FRACTIONAL" ]; then
+                if sleep 0.01 2>/dev/null; then
+                    SLEEP_FRACTIONAL=1
+                else
+                    SLEEP_FRACTIONAL=0
+                fi
+            fi
             while [ ! -f "$_sentinel" ]; do
                 _now_size=0
                 [ -f "$_part" ] && _now_size=$(wc -c <"$_part" | tr -d ' ')
-                _total=$(progress_total "$_hdr" "$_offset" "$_now_size")
-                print_progress "$_now_size" "$_total" "$_offset"
+                if [ "$SLEEP_FRACTIONAL" != 1 ] || [ $((_poll_tick % 20)) -eq 0 ]; then
+                    _total=$(progress_total "$_hdr" "$_offset" "$_now_size")
+                    print_progress "$_now_size" "$_total" "$_offset"
+                fi
                 # Save validators while the transfer is still running, so an
                 # interrupt (Ctrl-C) that kills the parent before the
                 # post-transfer write still leaves a resumable partial.
@@ -1503,7 +1520,13 @@ download_asset() { # download_asset <asset> <candidates-newline-list> <expected-
                         _validators_saved=1
                     fi
                 fi
-                sleep 1
+                [ ! -f "$_sentinel" ] || break
+                _poll_tick=$((_poll_tick + 1))
+                if [ "$SLEEP_FRACTIONAL" = 1 ]; then
+                    sleep 0.05
+                else
+                    sleep 1
+                fi
             done
             wait "$_pid" 2>/dev/null || true
             _code=$(cat "$_sentinel" 2>/dev/null || echo 1)

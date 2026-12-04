@@ -1047,7 +1047,7 @@ EOF
         check "pty prompt y writes the block" grep -Fxq "$DEFAULT_PATH_LINE" "$H26/.profile"
 
         H27=$TMP/home27
-        if (sleep 5) | timeout 25 script -qec "env HOME=$H27 SHELL=/bin/bash CI= TERM=xterm RPI_INSTALL_ADD_PATH= RPI_NONINTERACTIVE= RPI_INSTALL_PROMPT_TIMEOUT=1 RPI_GITHUB_API_URL=$API_URL RPI_VERSION_CHECK_URL=$ENDPOINT_URL RPI_RELEASE_BASE_URL=$BASE/releases bash $TMP/pty-install-bash.sh" /dev/null >"$TMP/pty-timeout-out" 2>&1; then
+        if (sleep 2) | timeout 25 script -qec "env HOME=$H27 SHELL=/bin/bash CI= TERM=xterm RPI_INSTALL_ADD_PATH= RPI_NONINTERACTIVE= RPI_INSTALL_PROMPT_TIMEOUT=1 RPI_GITHUB_API_URL=$API_URL RPI_VERSION_CHECK_URL=$ENDPOINT_URL RPI_RELEASE_BASE_URL=$BASE/releases bash $TMP/pty-install-bash.sh" /dev/null >"$TMP/pty-timeout-out" 2>&1; then
             pass "pty timeout prompt exits 0"
         else
             fail "pty timeout prompt exits 0"
@@ -1080,7 +1080,7 @@ EOF
         check "pty mini output names the mini profile" grep -q 'profile mini' "$TMP/pty-profile-mini-out"
 
         H30=$TMP/home30-pty
-        if (sleep 5) | timeout 30 script -qec "env HOME=$H30 SHELL=/bin/bash CI= TERM=xterm RPI_INSTALL_ADD_PATH=0 RPI_INSTALL_PROFILE= RPI_NONINTERACTIVE= RPI_INSTALL_PROMPT_TIMEOUT=1 RPI_GITHUB_API_URL=$API_URL RPI_VERSION_CHECK_URL=$ENDPOINT_URL RPI_RELEASE_BASE_URL=$BASE/releases RPI_SITE_BASE_URL=$BASE bash $TMP/pty-install-bash.sh" /dev/null >"$TMP/pty-profile-timeout-out" 2>&1; then
+        if (sleep 2) | timeout 30 script -qec "env HOME=$H30 SHELL=/bin/bash CI= TERM=xterm RPI_INSTALL_ADD_PATH=0 RPI_INSTALL_PROFILE= RPI_NONINTERACTIVE= RPI_INSTALL_PROMPT_TIMEOUT=1 RPI_GITHUB_API_URL=$API_URL RPI_VERSION_CHECK_URL=$ENDPOINT_URL RPI_RELEASE_BASE_URL=$BASE/releases RPI_SITE_BASE_URL=$BASE bash $TMP/pty-install-bash.sh" /dev/null >"$TMP/pty-profile-timeout-out" 2>&1; then
             fail "pty profile timeout is refused (unexpected success)"
         else
             pass "pty profile timeout is refused"
@@ -1495,15 +1495,16 @@ H49B=$TMP/home49b
         sh "$INSTALL_SH" --profile mini >"$TMP/stall-out" 2>&1
 ) &
 _installer_pid=$!
-sleep 6
-echo "DEBUG before-kill marker=$(test -e "$TMP/stall-once" && echo yes || echo no) part=$(wc -c <"$CACHE49B/parts/$HOST_ARCHIVE" 2>/dev/null || echo 0) meta=$(test -e "$CACHE49B/parts/$HOST_ARCHIVE.meta" && echo yes || echo no)"
-ls -la "$CACHE49B/parts" | sed 's/^/  DBG /'
-grep STALL "$TMP/server.log" | tail -3 | sed 's/^/  DBG /'
-ps -ef | grep -E "curl|install.sh" | grep -v grep | head -8 | sed 's/^/  DBG /'
-ps aux | grep -E "curl.*tar.gz|install.sh" | grep -v grep | head -5 | sed 's/^/  DBG /'
-cat "$TMP/stall-out" | tail -5 | sed 's/^/  DBG /'
+_wait=0
+while [ "$_wait" -lt 60 ]; do
+    if [ -s "$CACHE49B/parts/$HOST_ARCHIVE" ] && [ -s "$CACHE49B/parts/$HOST_ARCHIVE.meta" ]; then
+        break
+    fi
+    sleep 0.1
+    _wait=$((_wait + 1))
+done
 kill -INT "$_installer_pid" 2>/dev/null || true
-sleep 1
+sleep 0.2
 kill -KILL "$_installer_pid" 2>/dev/null || true
 wait "$_installer_pid" 2>/dev/null || true
 check "interrupt during transfer leaves a partial" \
