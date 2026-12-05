@@ -554,12 +554,9 @@ impl MountState {
     /// component was focused before AND is still visible. A component that
     /// became visible while the dialog was open is mounted now.
     fn dialog_closed(&self) {
-        // std 1.100 deprecates `fetch_update` in favour of `try_update`; the
-        // MSRV (1.95) and the gate toolchain only carry `fetch_update`.
-        #[allow(deprecated)]
         let previous = self
             .dialog_depth
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
                 Some(depth.saturating_sub(1))
             })
             .unwrap_or(0);
@@ -1499,12 +1496,9 @@ impl ComponentRegistry {
     }
 
     pub(crate) fn dialog_closed(&self) {
-        // std 1.100 deprecates `fetch_update` in favour of `try_update`; the
-        // MSRV (1.95) and the gate toolchain only carry `fetch_update`.
-        #[allow(deprecated)]
         let previous = self
             .dialog_depth
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
                 Some(depth.saturating_sub(1))
             })
             .unwrap_or(0);
