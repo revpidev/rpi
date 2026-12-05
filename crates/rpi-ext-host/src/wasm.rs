@@ -528,8 +528,11 @@ pub async fn instantiate_and_init(
         // `memory.grow` until the host RSS is exhausted. 128 MiB per guest
         // is orders of magnitude above any legitimate first-party extension
         // footprint while capping accidental or hostile growth.
+        //
+        // The store belongs to the module's engine (a module can only be
+        // instantiated on a store of the engine that compiled it).
         let mut store = wasmtime::Store::new(
-            &engine(),
+            module.engine(),
             HostState {
                 api,
                 capabilities,
@@ -591,10 +594,27 @@ pub async fn instantiate_and_init(
             let _ = ready_tx.send(Err(format!("linker: {error}")));
             return;
         }
+        // Instantiation runs guest code: wasmtime compiles the module
+        // startup (data-segment copies, global initializers, table
+        // segments and the `start` function) into one fuel-metered function
+        // that `instantiate` invokes. A store starts with 0 fuel, so without
+        // a budget here every guest whose startup is not skipped traps with
+        // "all fuel consumed" before `rpi_extension_init` runs — on Windows
+        // for every guest with data segments (copy-on-write memory
+        // initialization is unsupported there, so the startup function copies
+        // them; KI-18), on every platform for a `start` function, table
+        // initializers or non-constant global initializers. Same budget as
+        // the `Init` and `Dispatch` segments, which reset it before their
+        // own guest calls.
+        let _ = store.set_fuel(CALL_FUEL);
         let instance = match linker.instantiate(&mut store, &module) {
             Ok(instance) => instance,
             Err(error) => {
-                let _ = ready_tx.send(Err(format!("instantiate: {error}")));
+                // The full cause chain, like `Init`/`Dispatch`: the
+                // top-level `Display` is only the backtrace context where
+                // frame information exists, and the trap reason ("all fuel
+                // consumed by WebAssembly") is what the loader reports.
+                let _ = ready_tx.send(Err(format!("instantiate: {}", format_wasm_error(&error))));
                 return;
             }
         };
@@ -918,6 +938,16 @@ mod tests {
     }
 
     async fn guest(wat: &str, path: &str) -> (WasmGuest, Arc<TestUiBridge>) {
+        guest_on(&engine(), wat, path).await
+    }
+
+    /// [`guest`] on a caller-supplied engine (the module and the store must
+    /// belong to the same engine).
+    async fn guest_on(
+        engine: &wasmtime::Engine,
+        wat: &str,
+        path: &str,
+    ) -> (WasmGuest, Arc<TestUiBridge>) {
         let runtime = crate::api::ExtensionRuntime::new();
         let bridge = Arc::new(TestUiBridge::new());
         runtime.set_ui_bridge(
@@ -926,11 +956,15 @@ mod tests {
         );
         let extension = Arc::new(LoadedExtension::new(path, path));
         let api = ExtensionApi::for_extension(extension, runtime, "/wasm-c2-cwd");
-        let module = compile_module(wat.as_bytes()).expect("compile fixture");
+        let module = wasmtime::Module::new(engine, wat.as_bytes()).expect("compile fixture");
         let guest = instantiate_and_init(&module, api, HashSet::from([Capability::Ui]))
             .await
             .expect("guest init");
         (guest, bridge)
+    }
+
+    fn plain_event() -> serde_json::Value {
+        json!({"kind": "event"})
     }
 
     /// V14-22 FR-A/FR-G (R-U6.2 / R-U7.2): fuel exhaustion inside a wasm
@@ -997,5 +1031,116 @@ mod tests {
             .expect("dispatch");
         assert_eq!(value, json!({"ok": true}));
         assert!(bridge.aborts().is_empty());
+    }
+    /// [`guest_wat`] with a `start` function that leaves a marker byte at
+    /// address 8; `rpi_dispatch` reports whether the marker is there.
+    fn start_guest_wat(start_body: &str) -> String {
+        format!(
+            r#"(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 4096))
+  (func (export "rpi_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $ptr))
+  (func (export "rpi_dealloc") (param i32 i32) nop)
+  (func $strlen (param $ptr i32) (result i32)
+    (local $n i32)
+    (block $done
+      (loop $scan
+        (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $ptr) (local.get $n)))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $scan)))
+    (local.get $n))
+  (func $pack (param $ptr i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (call $strlen (local.get $ptr)))))
+  (func $start
+    {start_body})
+  (start $start)
+  (func (export "rpi_extension_init") (result i64)
+    (call $pack (i32.const 16)))
+  (func (export "rpi_dispatch") (param i32 i32) (result i64)
+    (if (result i64)
+      (i32.eq (i32.load8_u (i32.const 8)) (i32.const 65))
+      (then (call $pack (i32.const 32)))
+      (else (call $pack (i32.const 64)))))
+  (data (i32.const 16) "{{\"ok\":true}}\00")
+  (data (i32.const 32) "{{\"startRan\":true}}\00")
+  (data (i32.const 64) "{{\"startRan\":false}}\00")
+)
+"#
+        )
+    }
+
+    async fn dispatch_event(guest: &WasmGuest) -> Result<Value, String> {
+        guest.forward().dispatch(plain_event(), false).await
+    }
+
+    /// KI-18: instantiation runs guest code (wasmtime compiles the module
+    /// startup — data-segment copies, global initializers, table segments
+    /// and `start` — into one fuel-metered function that `instantiate`
+    /// invokes), so it needs a fuel budget like `Init` and `Dispatch`. A
+    /// `start` function forces the startup function on every platform; with
+    /// no budget it trapped "all fuel consumed" before `rpi_extension_init`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wasm_guest_with_a_start_function_loads_on_the_instantiation_fuel_budget() {
+        let (guest, _bridge) = guest(
+            &start_guest_wat("(i32.store8 (i32.const 8) (i32.const 65))"),
+            "wasm-start",
+        )
+        .await;
+        assert_eq!(
+            dispatch_event(&guest).await.expect("dispatch"),
+            json!({"startRan": true})
+        );
+    }
+
+    /// KI-18 (the Windows carrier): without copy-on-write memory
+    /// initialization — unsupported on Windows, where the data segments are
+    /// copied by the startup function instead of being mapped — even the
+    /// plain ABI skeleton (no `start` function) runs guest code during
+    /// `instantiate` and needs the instantiation fuel budget. The engine
+    /// here reproduces that condition on every platform.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wasm_copy_initialized_memory_loads_on_the_instantiation_fuel_budget() {
+        let mut config = wasmtime::Config::new();
+        config.consume_fuel(true);
+        config.memory_init_cow(false);
+        let engine = wasmtime::Engine::new(&config).expect("engine config is valid");
+        let (guest, bridge) = guest_on(
+            &engine,
+            &guest_wat("(call $pack (i32.const 16))"),
+            "wasm-cow",
+        )
+        .await;
+        assert_eq!(
+            dispatch_event(&guest).await.expect("dispatch"),
+            json!({"ok": true})
+        );
+        assert!(bridge.aborts().is_empty());
+    }
+
+    /// The instantiation budget is bounded like the dispatch budget: a
+    /// `start` function that never yields is stopped by fuel and surfaces
+    /// as a load error (never a panic, never a hang).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wasm_runaway_start_function_is_stopped_by_the_instantiation_fuel_budget() {
+        let runtime = crate::api::ExtensionRuntime::new();
+        let extension = Arc::new(LoadedExtension::new(
+            "wasm-runaway-start",
+            "wasm-runaway-start",
+        ));
+        let api = ExtensionApi::for_extension(extension, runtime, "/wasm-c2-cwd");
+        let module = compile_module(start_guest_wat("(loop $l (br $l))").as_bytes())
+            .expect("compile fixture");
+        let error = match instantiate_and_init(&module, api, HashSet::new()).await {
+            Ok(_) => panic!("runaway start function must not load"),
+            Err(error) => error,
+        };
+        assert!(error.starts_with("instantiate: "), "{error}");
+        assert!(error.contains("all fuel consumed"), "{error}");
     }
 }

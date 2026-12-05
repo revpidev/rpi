@@ -124,6 +124,41 @@ const LOOP_GUEST_WAT: &str = r#"
 )
 "#;
 
+/// KI-18: guest with a `start` function. Instantiation runs the compiled
+/// module startup (data segments, global initializers, table segments and
+/// `start`), so it needs a fuel budget; the start function leaves a marker
+/// byte and `rpi_extension_init` answers an error receipt without it.
+const START_GUEST_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "rpi_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "rpi_dealloc") (param i32 i32) nop)
+  (func $strlen (param $ptr i32) (result i32)
+    (local $n i32)
+    (block $done
+      (loop $scan
+        (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $ptr) (local.get $n)))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $scan)))
+    (local.get $n))
+  (func $pack (param $ptr i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (call $strlen (local.get $ptr)))))
+  (func $start (i32.store8 (i32.const 8) (i32.const 65)))
+  (start $start)
+  (func (export "rpi_extension_init") (result i64)
+    (if (result i64)
+      (i32.eq (i32.load8_u (i32.const 8)) (i32.const 65))
+      (then (call $pack (i32.const 16)))
+      (else (call $pack (i32.const 32)))))
+  (func (export "rpi_dispatch") (param i32 i32) (result i64)
+    (return (i64.const 0)))
+  (data (i32.const 16) "{\"ok\":true}\00")
+  (data (i32.const 32) "{\"error\":{\"kind\":\"startMissing\",\"message\":\"start function did not run\"}}\00")
+)
+"#;
+
 /// Guest missing the rpi_dispatch export.
 const NO_DISPATCH_GUEST_WAT: &str = r#"
 (module
@@ -315,6 +350,19 @@ async fn wasm_fuel_stops_runaway_guest_init() {
         1,
         "fuel trap surfaces as load error: {errors:?}"
     );
+}
+
+/// KI-18: a guest whose instantiation runs guest code (`start`) loads; before
+/// the instantiation fuel budget it failed with "instantiate: wasm trap: all
+/// fuel consumed by WebAssembly" on every platform, and on Windows every
+/// guest failed the same way (the data segments are copied by the startup
+/// function there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasm_guest_with_a_start_function_loads() {
+    let tmp = TempDir::new("start");
+    let wasm = tmp.write_guest("start", START_GUEST_WAT, None);
+    let (_host, errors) = host_loading(&[wasm]).await;
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
