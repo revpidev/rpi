@@ -190,12 +190,8 @@ pub fn filter_orchestration_entries(entries: &mut Vec<Value>) {
         {
             return false;
         }
-        if message.get("role").and_then(Value::as_str) == Some("toolResult")
-            && message.get("toolName").and_then(Value::as_str) == Some("subagent")
-        {
-            return false;
-        }
-        true
+        !(message.get("role").and_then(Value::as_str) == Some("toolResult")
+            && message.get("toolName").and_then(Value::as_str) == Some("subagent"))
     });
     for entry in entries.iter_mut() {
         let Some(message) = entry.get_mut("message").and_then(Value::as_object_mut) else {

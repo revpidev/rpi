@@ -1391,6 +1391,8 @@ impl std::fmt::Debug for ExtensionSessionCommand {
 pub(crate) enum ProgramResumeReport {
     Report,
     IfNone,
+    /// Constructed by the SIGCONT handler only (unix); tests cover it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Again,
     Clear,
 }
