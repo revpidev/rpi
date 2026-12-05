@@ -76,8 +76,9 @@ jobs:
         shell: pwsh
 
       # KI-18 / KI-21: both extension carriers end to end through the real
-      # binary. The test step below stops at its first failing binary (three
-      # native-plugin fixtures still hardcode Linux cdylib names, KI-21), so
+      # binary. The test step below stops at its first failing binary (KI-21:
+      # two native-plugin fixtures hardcode Linux cdylib names and a wasm
+      # loader-order test compares verbatim/8.3 canonical keys), so
       # this probe runs first and independently: it builds rpi, then
       # scripts/test-windows-wasm-carrier.ps1 loads a wasm guest with data
       # segments (the shape that trapped at instantiation before 5b821e5b:
