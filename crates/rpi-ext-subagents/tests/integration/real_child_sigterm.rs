@@ -12,6 +12,11 @@
 //! (`cargo build --workspace` first — the gate order does), like
 //! `e2e_real_rpi.rs`.
 
+// Unix-only contract: SIGTERM to a process group and `/proc` inspection
+// have no Windows equivalent (the windows-tests workflow compiles every
+// target on windows-latest).
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
