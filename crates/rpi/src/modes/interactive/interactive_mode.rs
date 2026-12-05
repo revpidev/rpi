@@ -11436,6 +11436,18 @@ mod tests {
             })
         })
         .await;
+        // The summary entry is written inside `navigate_tree`; the selector's
+        // follow-up only then clears the transcript and shows the status, so
+        // the entry can be observable while the chat container is still
+        // empty (KI-20). Wait for that status to reach the render before
+        // sampling it (same shape as the skip-prompt test above).
+        wait_until("navigation status", || {
+            lock(&ui.chat_container)
+                .render(80)
+                .join("\n")
+                .contains("Navigated to selected point")
+        })
+        .await;
         let rendered = lock(&ui.chat_container).render(80).join("\n");
         assert!(
             rendered.contains("Navigated to selected point"),
