@@ -61,16 +61,13 @@ fn log_path() -> Option<&'static PathBuf> {
 /// Whether frames are recorded: a log path is configured, or (tests only)
 /// [`enable_probe_for_test`] forced the probe on without a file.
 fn probe_enabled() -> bool {
-    if log_path().is_some() {
-        return true;
+    #[cfg(not(test))]
+    {
+        log_path().is_some()
     }
     #[cfg(test)]
     {
-        FORCE_PROBE.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
+        log_path().is_some() || FORCE_PROBE.with(std::cell::Cell::get)
     }
 }
 

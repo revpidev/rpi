@@ -1322,11 +1322,8 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
 
         // Don't trigger if we're typing a slash command at the start of the
         // line.
-        if text_before_cursor.trim().starts_with('/') && !text_before_cursor.trim().contains(' ') {
-            return false;
-        }
-
-        true
+        let text = text_before_cursor.trim();
+        !(text.starts_with('/') && !text.contains(' '))
     }
 }
 
