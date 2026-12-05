@@ -131,7 +131,8 @@ async fn w7_install_list_disable_enable_remove_wasm_package() {
         "./gate-pkg".to_owned(),
     ])
     .expect("parse install");
-    let code = rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None);
+    let code =
+        rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None, None);
     assert_eq!(code, 0, "install failed");
     let settings: Value = serde_json::from_str(
         &std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings"),
@@ -158,7 +159,8 @@ async fn w7_install_list_disable_enable_remove_wasm_package() {
     // list output includes the package.
     let parsed =
         rpi::cli::package_command::parse_package_command(&["list".to_owned()]).expect("parse list");
-    let code = rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None);
+    let code =
+        rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None, None);
     assert_eq!(code, 0);
 
     // config (disable/enable): the config TUI's toggle persists as a settings
@@ -207,7 +209,8 @@ async fn w7_install_list_disable_enable_remove_wasm_package() {
         "./gate-pkg".to_owned(),
     ])
     .expect("parse remove");
-    let code = rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None);
+    let code =
+        rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None, None);
     assert_eq!(code, 0, "remove failed");
     let settings: Value = serde_json::from_str(
         &std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings"),
@@ -239,7 +242,7 @@ async fn w7_installed_wasm_package_loads_and_blocks() {
     ])
     .expect("parse");
     assert_eq!(
-        rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None),
+        rpi::cli::package_command::run_package_command_in(&parsed, &cwd, &agent_dir, None, None),
         0
     );
 

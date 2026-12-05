@@ -17,6 +17,15 @@ The script also checks that `rpi list` discovers both packages and that
 diagnostic path; a fresh agent directory without a model then only reports
 "No models available").
 
+On Windows, with the native fixture, a fourth check exercises the load
+preflight child of `rpi update` (KI-22): `rpi --verify-extension <package>`
+— the hidden entry `rpi update` starts to prove in a short-lived child that
+a freshly downloaded native extension loads before it is placed — accepts
+the native probe (exit 0, `ok:` on stderr) and rejects a package whose
+carrier is missing (exit 1, `rejected:`). The `rpi` lib tests inject that
+preflight (inside a lib test `current_exe()` is the test harness), so this
+is the end-to-end check of the real child.
+
 Why the wasm probe has data segments: wasmtime 48 compiles the module
 startup — data-segment copies, global initializers, table segments and the
 `start` function — into one fuel-metered function that `instantiate`

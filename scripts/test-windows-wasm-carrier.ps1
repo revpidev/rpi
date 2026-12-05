@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    End-to-end extension-carrier probe for the real rpi binary (KI-18 / KI-21).
+    End-to-end extension-carrier probe for the real rpi binary (KI-18 / KI-21 / KI-22).
 
 .DESCRIPTION
     Loads two probe extensions through the built rpi binary in a throw-away
@@ -29,6 +29,10 @@
       3. `rpi -p hi` reports no `Failed to load extension` on stderr (the
          non-interactive diagnostic path; a fresh agent directory without a
          model then only reports "No models available").
+      4. On Windows, with the native fixture: `rpi --verify-extension
+         <package>` — the load preflight child of `rpi update` — accepts the
+         native probe (exit 0, "ok:") and rejects a package whose carrier
+         is missing (exit 1, "rejected:"); KI-22.
 
     The native probe is skipped with a notice when the fixture cdylib is not
     found (pass -NativePlugin or build `cargo build -p rpi-test-native-plugin`).
@@ -175,6 +179,44 @@ try {
         Write-Host 'PASS: rpi -p hi reports no Failed to load extension'
         if ($diagnostics.Trim()) { Write-Host "rpi -p hi stderr (exit $($run.ExitCode)):`n$($diagnostics.Trim())" }
     }
+    # 4. The load preflight child of `rpi update` (Windows only): `rpi
+    #    --verify-extension <package>` proves in a short-lived child that a
+    #    freshly downloaded native extension loads before it is placed
+    #    (ADR-0050 design, section 11.4 step 6). The lib tests inject the
+    #    preflight (KI-22), so this is the end-to-end check of the real child
+    #    against the built binary: the native probe passes, a package whose
+    #    carrier is missing is rejected with exit 1.
+    if ($isWindowsHost -and $nativeProbeInstalled) {
+        $savedAgentDir = $env:RPI_CODING_AGENT_DIR
+        try {
+            # The child pins the directory it verifies; keep that in the
+            # throw-away agent directory.
+            $env:RPI_CODING_AGENT_DIR = $agent
+            $verify = Invoke-Rpi @('--verify-extension', $nativeDir)
+            if ($verify.ExitCode -ne 0 -or $verify.StdErr -notmatch 'ok: ') {
+                Fail "rpi --verify-extension rejected the native probe (exit $($verify.ExitCode)):`n$($verify.StdErr)"
+            }
+            else {
+                Write-Host 'PASS: rpi --verify-extension accepts the native probe'
+            }
+            $broken = Join-Path $agent 'broken-probe'
+            New-Item -ItemType Directory -Force -Path $broken | Out-Null
+            $brokenManifest = '{"name":"broken-probe","version":"0.0.1","native":"missing.dll","rpiAbi":1}'
+            [System.IO.File]::WriteAllText((Join-Path $broken 'rpi-extension.json'), $brokenManifest, (New-Object System.Text.UTF8Encoding($false)))
+            $verify = Invoke-Rpi @('--verify-extension', $broken)
+            if ($verify.ExitCode -ne 1 -or $verify.StdErr -notmatch 'rejected: ') {
+                Fail "rpi --verify-extension did not reject a package whose carrier is missing (exit $($verify.ExitCode)):`n$($verify.StdErr)"
+            }
+            else {
+                Write-Host 'PASS: rpi --verify-extension rejects a package whose carrier is missing'
+            }
+        }
+        finally {
+            if ($null -eq $savedAgentDir) { Remove-Item Env:RPI_CODING_AGENT_DIR -ErrorAction SilentlyContinue }
+            else { $env:RPI_CODING_AGENT_DIR = $savedAgentDir }
+        }
+    }
+
     if ($script:failures -gt 0) {
         Write-Host "FAILED: $($script:failures) check(s) failed"
         exit 1

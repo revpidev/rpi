@@ -960,7 +960,7 @@ fn build_install_confirm(yes: bool) -> Option<InstallConfirmCallback> {
 pub async fn run_update(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let agent_dir = crate::config::get_agent_dir();
-    run_update_in(args, &cwd, &agent_dir, None, None, None).await
+    run_update_in(args, &cwd, &agent_dir, None, None, None, None).await
 }
 
 /// V18-12 FR-D: plan table printed before any download/confirmation.
@@ -1065,10 +1065,16 @@ fn print_update_summary(summary: &UpdateApplySummary, staged: bool) {
     print!("{}", update_summary_output(summary, staged));
 }
 
+/// The load preflight a package command runs before an extension lands
+/// (tests inject one so no process is spawned; production takes the platform
+/// default — a child `rpi --verify-extension` on Windows, which inside a
+/// lib test would be the test harness, KI-22).
+pub type ExtensionPreflight = Option<crate::core::windows_update::preflight::Preflight>;
+
 /// [`run_update`] against explicit directories with injectable command
-/// runner, release transport, and binary self-update seam (tests inject
-/// fakes so no real `~/.rpi`, process, network, or running executable is
-/// touched).
+/// runner, release transport, binary self-update seam and extension load
+/// preflight (tests inject fakes so no real `~/.rpi`, process, network, or
+/// running executable is touched).
 pub async fn run_update_in(
     args: &[String],
     cwd: &Path,
@@ -1076,6 +1082,7 @@ pub async fn run_update_in(
     runner: Option<Arc<dyn PackageCommandRunner>>,
     transport: Option<Arc<dyn LatestVersionTransport>>,
     binary_seam: Option<BinarySelfUpdateSeam>,
+    preflight: ExtensionPreflight,
 ) -> i32 {
     let parsed = parse_update_args(args);
     if parsed.help {
@@ -1232,6 +1239,9 @@ pub async fn run_update_in(
         })));
         manager.set_install_confirm_callback(build_install_confirm(parsed.yes));
         manager.set_download_observer(Some(progress.clone()));
+        if let Some(preflight) = preflight {
+            manager.set_extension_preflight(preflight);
+        }
         // V19-09 (ADR-0050): on Windows an extension lands as a new
         // generation; with `--all` it waits in staging for the startup
         // transaction together with the executable.
@@ -1990,7 +2000,7 @@ pub fn run_package_command_with(
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let agent_dir = crate::config::get_agent_dir();
-    run_package_command_in(&parsed, &cwd, &agent_dir, runner)
+    run_package_command_in(&parsed, &cwd, &agent_dir, runner, None)
 }
 
 /// [`run_package_command`] against explicit directories (tests inject a
@@ -2000,6 +2010,7 @@ pub fn run_package_command_in(
     cwd: &Path,
     agent_dir: &Path,
     runner: Option<Arc<dyn PackageCommandRunner>>,
+    preflight: ExtensionPreflight,
 ) -> i32 {
     if parsed.help {
         print!("{}", package_command_help(parsed.command));
@@ -2102,6 +2113,9 @@ pub fn run_package_command_in(
         }
     })));
     manager.set_install_confirm_callback(build_install_confirm(parsed.yes));
+    if let Some(preflight) = preflight {
+        manager.set_extension_preflight(preflight);
+    }
     #[cfg(test)]
     let install_progress: Arc<dyn crate::core::download::DownloadObserver> =
         Arc::new(crate::core::download::NoopDownloadObserver);
@@ -2403,6 +2417,15 @@ mod package_command_tests {
         }
     }
 
+    /// The extension load preflight these tests assume (KI-22): nothing is
+    /// spawned. On Windows the production preflight starts `rpi
+    /// --verify-extension` as a child of `current_exe()`, which inside a lib
+    /// test is the test harness; the real child is exercised by the Windows
+    /// test leg's carrier probe against the built binary.
+    fn test_preflight() -> ExtensionPreflight {
+        Some(crate::core::windows_update::preflight::accept_all())
+    }
+
     /// Any command execution is a bug in these tests (local sources never
     /// spawn); captures fail loudly.
     struct NoSpawnRunner {
@@ -2599,15 +2622,19 @@ mod package_command_tests {
         std::fs::create_dir_all(dirs.cwd.join("pkg/extensions")).unwrap();
         std::fs::write(dirs.cwd.join("pkg/extensions/index.ts"), "").unwrap();
         let parsed = parse(&["install", "./pkg"]);
-        let code = run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None);
+        let code =
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight());
         assert_eq!(code, 0);
 
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dirs.agent_dir.join("settings.json")).unwrap(),
         )
         .unwrap();
-        // Stored relative to the agent dir (settings base).
-        assert_eq!(settings["packages"][0].as_str().unwrap(), "../cwd/pkg");
+        // Stored relative to the agent dir (settings base). The spelling
+        // follows the platform separators, as upstream's `path.relative`
+        // (`..\\cwd\\pkg` on Windows), so compare the paths, not the text.
+        let stored = Path::new(settings["packages"][0].as_str().unwrap());
+        assert_eq!(stored, Path::new("../cwd/pkg"));
     }
 
     #[test]
@@ -2620,14 +2647,18 @@ mod package_command_tests {
         std::fs::create_dir_all(dirs.cwd.join("pkg/extensions")).unwrap();
         std::fs::write(dirs.cwd.join("pkg/extensions/index.ts"), "").unwrap();
         let parsed = parse(&["install", "./pkg", "-l"]);
-        let code = run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None);
+        let code =
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight());
         assert_eq!(code, 0);
 
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dirs.cwd.join(".rpi/settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(settings["packages"][0].as_str().unwrap(), "../pkg");
+        assert_eq!(
+            Path::new(settings["packages"][0].as_str().unwrap()),
+            Path::new("../pkg")
+        );
     }
 
     #[test]
@@ -2641,7 +2672,8 @@ mod package_command_tests {
         std::fs::write(dirs.cwd.join("pkg/extensions/index.ts"), "").unwrap();
 
         let parsed = parse(&["install", "./pkg", "-l"]);
-        let code = run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None);
+        let code =
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight());
         assert_eq!(code, 1);
         assert_eq!(
             std::fs::read_to_string(dirs.cwd.join(".rpi/settings.json")).unwrap(),
@@ -2650,20 +2682,25 @@ mod package_command_tests {
 
         // `-a` approves for this command.
         let parsed = parse(&["install", "./pkg", "-l", "-a"]);
-        let code = run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None);
+        let code =
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight());
         assert_eq!(code, 0);
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dirs.cwd.join(".rpi/settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(settings["packages"][0].as_str().unwrap(), "../pkg");
+        assert_eq!(
+            Path::new(settings["packages"][0].as_str().unwrap()),
+            Path::new("../pkg")
+        );
     }
 
     #[test]
     fn test_remove_without_match_exits_1() {
         let dirs = TestDirs::new();
         let parsed = parse(&["remove", "npm:not-configured"]);
-        let code = run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None);
+        let code =
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight());
         assert_eq!(code, 1);
     }
 
@@ -2674,13 +2711,13 @@ mod package_command_tests {
         std::fs::write(dirs.cwd.join("pkg/extensions/index.ts"), "").unwrap();
         let parsed = parse(&["install", "./pkg"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
 
         let parsed = parse(&["uninstall", "./pkg"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
         let settings: serde_json::Value = serde_json::from_str(
@@ -2703,14 +2740,25 @@ mod package_command_tests {
 
         let parsed = parse(&["uninstall", "rpi-todo"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
-        assert!(!install_dir.exists());
+        // In-place removal (Unix) deletes the directory; the generational
+        // landing (Windows) retires the container — every reader then sees
+        // "not installed" and the startup cleanup removes it.
+        if cfg!(windows) {
+            assert!(
+                rpi_ext_host::install_layout::is_retired(&install_dir),
+                "retired, not deleted: {}",
+                install_dir.display()
+            );
+        } else {
+            assert!(!install_dir.exists());
+        }
 
         let parsed = parse(&["uninstall", "rpi-todo"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             1
         );
     }
@@ -2720,7 +2768,7 @@ mod package_command_tests {
         let dirs = TestDirs::new();
         let parsed = parse(&["list"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
 
@@ -2728,12 +2776,12 @@ mod package_command_tests {
         std::fs::write(dirs.cwd.join("pkg/extensions/index.ts"), "").unwrap();
         let parsed = parse(&["install", "./pkg"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
         let parsed = parse(&["list"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
     }
@@ -2743,12 +2791,12 @@ mod package_command_tests {
         let dirs = TestDirs::new();
         let parsed = parse(&["install"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             1
         );
         let parsed = parse(&["remove"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             1
         );
     }
@@ -2759,7 +2807,7 @@ mod package_command_tests {
         let parsed = parse(&["install", "--bogus", "npm:foo"]);
         assert_eq!(parsed.invalid_option.as_deref(), Some("--bogus"));
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             1
         );
     }
@@ -2777,7 +2825,7 @@ mod package_command_tests {
         .unwrap();
         let parsed = parse(&["list", "-na"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None),
+            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, None, test_preflight()),
             0
         );
         // The project scope stays untrusted: its settings are treated as
@@ -2796,7 +2844,13 @@ mod package_command_tests {
         });
         let parsed = parse(&["install", "./pkg"]);
         assert_eq!(
-            run_package_command_in(&parsed, &dirs.cwd, &dirs.agent_dir, Some(runner.clone())),
+            run_package_command_in(
+                &parsed,
+                &dirs.cwd,
+                &dirs.agent_dir,
+                Some(runner.clone()),
+                test_preflight()
+            ),
             0
         );
         assert!(runner.calls.lock().unwrap().is_empty());
@@ -2850,6 +2904,15 @@ mod update_cli_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// The extension load preflight these tests assume (KI-22): nothing is
+    /// spawned. On Windows the production preflight starts `rpi
+    /// --verify-extension` as a child of `current_exe()`, which inside a lib
+    /// test is the test harness; the real child is exercised by the Windows
+    /// test leg's carrier probe against the built binary.
+    fn test_preflight() -> ExtensionPreflight {
+        Some(crate::core::windows_update::preflight::accept_all())
     }
 
     type CaptureHandler = Box<dyn Fn(&CommandRequest) -> Result<String, String> + Send + Sync>;
@@ -2954,8 +3017,31 @@ mod update_cli_tests {
         }
     }
 
-    /// A fake release asset (`tar.gz` + `sha256sum`-format sidecar) with
-    /// `binary` as the `rpi` entry.
+    /// A fake release asset (archive + `sha256sum`-format sidecar) with
+    /// `binary` as the executable entry, in the platform's asset shape
+    /// ([`crate::core::self_update::asset_file_name`]): a `tar.gz` with
+    /// `rpi` on Unix, a ZIP with `rpi.exe` on Windows (KI-22 class E: the
+    /// stub used to serve the tarball under the `.zip` URL on Windows too).
+    fn fake_release(binary: &[u8]) -> (Vec<u8>, String) {
+        #[cfg(windows)]
+        {
+            let archive = crate::core::windows_update::zip_archive::test_support::build_zip(&[(
+                "rpi.exe", binary, false,
+            )]);
+            let sidecar = format!(
+                "{}  asset.zip\n",
+                crate::core::self_update::sha256_hex(&archive)
+            );
+            (archive, sidecar)
+        }
+        #[cfg(not(windows))]
+        {
+            fake_release_tarball(binary)
+        }
+    }
+
+    /// [`fake_release`] as the Unix asset: a `tar.gz` with `rpi`.
+    #[cfg_attr(windows, allow(dead_code))]
     fn fake_release_tarball(binary: &[u8]) -> (Vec<u8>, String) {
         use sha2::Digest;
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2999,7 +3085,7 @@ mod update_cli_tests {
         let target = crate::config::build_target().unwrap();
         let asset_url =
             crate::core::self_update::asset_url("https://releases.test", version, target);
-        let (tarball, sidecar) = fake_release_tarball(binary);
+        let (tarball, sidecar) = fake_release(binary);
         let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let transport = StubBinaryTransport {
             responses: std::collections::HashMap::from([
@@ -3015,7 +3101,10 @@ mod update_cli_tests {
             exe_path: exe.clone(),
             base_urls: vec!["https://releases.test".to_string()],
             transport: Arc::new(transport),
-            stage_for_next_start: None,
+            // These tests pin the in-place landing of the Unix branch on
+            // every platform (KI-22); `staged_binary_seam` opts into the
+            // Windows staging landing explicitly.
+            stage_for_next_start: Some(false),
         };
         (exe, seam, downloads)
     }
@@ -3267,6 +3356,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport.clone()),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3320,6 +3410,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport.clone()),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3340,6 +3431,7 @@ mod update_cli_tests {
             Some(runner),
             Some(transport),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 1);
@@ -3379,6 +3471,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(StubTransport::newer_version()),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3400,6 +3493,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(StubTransport::newer_version()),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3438,6 +3532,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3470,6 +3565,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3500,6 +3596,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3531,6 +3628,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 1);
@@ -3586,6 +3684,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3620,6 +3719,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3650,6 +3750,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3680,6 +3781,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(StubTransport::responds(Ok(None))),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 1);
@@ -3691,6 +3793,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(StubTransport::responds(Err("dns".to_string()))),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 1);
@@ -3727,6 +3830,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             None,
+            test_preflight(),
         )
         .await;
         // Current version → already up to date → exit 0.
@@ -3755,6 +3859,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             None,
+            test_preflight(),
         )
         .await;
         // Same surface as an unreachable endpoint (upstream !ok → undefined).
@@ -3800,6 +3905,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         // Extensions update succeeded; the binary self-update then ran to
@@ -3925,6 +4031,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             None,
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -3951,6 +4058,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -4019,6 +4127,7 @@ mod update_cli_tests {
                     Some(FakeRunner::npm_view_latest()),
                     Some(transport),
                     seam,
+                    test_preflight(),
                 )
                 .await
             }
@@ -4081,6 +4190,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -4114,6 +4224,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(StubTransport::newer_version()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -4171,6 +4282,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(StubTransport::newer_version()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(
@@ -4186,6 +4298,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(StubTransport::newer_version()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -4221,6 +4334,7 @@ mod update_cli_tests {
             Some(FakeRunner::npm_view_latest()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 1);
@@ -4264,6 +4378,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);
@@ -4489,6 +4604,7 @@ mod update_cli_tests {
             Some(runner.clone()),
             Some(transport.clone()),
             Some(seam),
+            test_preflight(),
         )
         .await;
         assert_eq!(code, 0);

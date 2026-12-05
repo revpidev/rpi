@@ -8897,6 +8897,16 @@ mod registry_tests {
             }),
             builtin_extensions: Vec::new(),
         });
+        // These tests pin the Unix landing explicitly (KI-22): in-place
+        // activation behind no load preflight. On Windows the platform
+        // default is generational activation behind a child-process
+        // preflight that needs the real `rpi` executable — inside a lib test
+        // `current_exe()` is the test harness, and this module forbids
+        // spawned processes anyway. The generational tests below opt in.
+        manager.set_extension_activation(
+            crate::core::windows_update::generations::ExtensionActivation::InPlace,
+        );
+        manager.set_extension_preflight(crate::core::windows_update::preflight::accept_all());
         manager.set_install_confirm_callback(confirm);
         manager
     }

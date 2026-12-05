@@ -85,8 +85,11 @@ jobs:
       # scripts/test-windows-wasm-carrier.ps1 loads a wasm guest with data
       # segments (the shape that trapped at instantiation before 5b821e5b:
       # wasmtime runs the data-segment copies inside the fuel-metered module
-      # startup function on Windows) and the native fixture as a package, and
-      # checks the flags their inits register. The dev-profile build shares
+      # startup function on Windows) and the native fixture as a package,
+      # checks the flags their inits register and, on Windows, the load
+      # preflight child of `rpi update` (`--verify-extension`: accepts the
+      # native probe, rejects a package whose carrier is missing — KI-22:
+      # the lib tests inject that preflight). The dev-profile build shares
       # the test steps' artifacts; the first run pays for the rest.
       - name: Extension carrier probe (wasm and native through the real binary)
         shell: pwsh

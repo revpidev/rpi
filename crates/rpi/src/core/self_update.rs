@@ -1069,9 +1069,29 @@ mod tests {
         }
     }
 
-    /// Build a release asset pair (`tar.gz` bytes + `sha256sum`-format
-    /// sidecar) with `binary` as the `rpi` entry.
+    /// Build a release asset pair (archive bytes + `sha256sum`-format
+    /// sidecar) with `binary` as the executable entry — the asset shape of
+    /// the platform, as [`asset_file_name`] names it: a `tar.gz` with `rpi`
+    /// on Unix, a ZIP with `rpi.exe` on Windows (KI-22 class E: the loopback
+    /// e2e test used to serve the tarball on Windows too).
     fn fake_release(binary: &[u8]) -> (Vec<u8>, String) {
+        #[cfg(windows)]
+        {
+            let archive = crate::core::windows_update::zip_archive::test_support::build_zip(&[(
+                "rpi.exe", binary, false,
+            )]);
+            let sidecar = format!("{}  rpi-1.2.3-test-target.zip\n", sha256_hex(&archive));
+            (archive, sidecar)
+        }
+        #[cfg(not(windows))]
+        {
+            fake_tarball_release(binary)
+        }
+    }
+
+    /// [`fake_release`] as the Unix asset: a `tar.gz` with `rpi`.
+    #[cfg_attr(windows, allow(dead_code))]
+    fn fake_tarball_release(binary: &[u8]) -> (Vec<u8>, String) {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut builder = tar::Builder::new(encoder);
         let mut header = tar::Header::new_gnu();
@@ -1762,8 +1782,16 @@ mod tests {
         // `confirm: None` is the non-interactive path: never ask, keep.
         let code = fixture.run(false, None);
         assert_eq!(code, 0);
-        assert!(!fixture.exe.exists(), "binary removed");
-        assert!(!install_manifest_path_for(&fixture.exe).exists());
+        // Unix removes the binary and its manifest; on Windows the running
+        // executable cannot delete itself (phase 1), so both stay and the
+        // command prints the manual removal instead.
+        if binary_delete_supported() {
+            assert!(!fixture.exe.exists(), "binary removed");
+            assert!(!install_manifest_path_for(&fixture.exe).exists());
+        } else {
+            assert!(fixture.exe.exists(), "kept on Windows");
+            assert!(install_manifest_path_for(&fixture.exe).exists());
+        }
         assert!(fixture.data_dir.join("agent/sessions").exists());
         assert!(fixture.data_dir.join("agent/auth.json").exists());
         // Leftovers report sees the kept data.
@@ -1777,7 +1805,7 @@ mod tests {
         fixture.write_manifest();
         let code = fixture.run(true, None);
         assert_eq!(code, 0);
-        assert!(!fixture.exe.exists());
+        assert_eq!(fixture.exe.exists(), !binary_delete_supported());
         assert!(!fixture.data_dir.exists(), "--purge deletes the data root");
         assert!(leftover_paths(&fixture.data_dir).is_empty());
     }
@@ -1801,7 +1829,8 @@ mod tests {
         let fixture = UninstallFixture::new();
         let code = fixture.run(false, None);
         assert_eq!(code, 0);
-        assert!(!fixture.exe.exists());
+        assert_eq!(fixture.exe.exists(), !binary_delete_supported());
+        assert!(!install_manifest_path_for(&fixture.exe).exists());
         assert!(fixture.data_dir.exists());
     }
 
@@ -1812,7 +1841,12 @@ mod tests {
         std::fs::remove_file(&fixture.exe).unwrap();
         let code = fixture.run(false, None);
         assert_eq!(code, 0);
-        assert!(!install_manifest_path_for(&fixture.exe).exists());
+        // The manifest goes where the binary goes: removed on Unix, kept on
+        // Windows (phase 1 keeps both and prints the manual removal).
+        assert_eq!(
+            install_manifest_path_for(&fixture.exe).exists(),
+            !binary_delete_supported()
+        );
     }
 
     #[test]

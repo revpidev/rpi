@@ -866,15 +866,21 @@ mod tests {
         .unwrap();
         assert_eq!(child.wait().unwrap(), 0);
 
-        // A path with spaces reaches the child as one argument.
+        // A path with spaces reaches the child as one argument: `cmd`'s `for`
+        // hands the quoted group to `%~I`, which strips the quotes — the
+        // output is `a b` only when the quoted argument arrived intact
+        // (`echo "a b"` would print the quotes; KI-22 class F).
         let out = probe_temp_dir("quoted space").join("out.txt");
         let line = trampoline_command_line(
             &cmd,
-            &format!(r#" /c echo "a b" > "{}""#, out.to_string_lossy()),
+            &format!(
+                r#" /c for %I in ("a b") do @echo [%~I] > "{}""#,
+                out.to_string_lossy()
+            ),
         );
         let child = launch(&cmd, &line, &[], &|_: &str| {}).unwrap();
         assert_eq!(child.wait().unwrap(), 0);
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "a b");
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "[a b]");
         let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 

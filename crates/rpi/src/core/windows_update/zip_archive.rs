@@ -214,19 +214,21 @@ pub fn member_names(archive: &[u8]) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Test support: a ZIP writer for the fixtures of tests that feed the
+/// reader (the Windows release asset of the self-update tests).
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use std::io::Write;
 
-    fn crc32(bytes: &[u8]) -> u32 {
+    pub(crate) fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = flate2::Crc::new();
         crc.update(bytes);
         crc.sum()
     }
 
     /// Build a small ZIP with the given `(name, bytes, deflate)` members.
-    fn build_zip(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    pub(crate) fn build_zip(members: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, bytes, deflate) in members {
@@ -282,7 +284,12 @@ mod tests {
         out.extend_from_slice(&0u16.to_le_bytes());
         out
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::test_support::build_zip;
+    use super::*;
     #[test]
     fn reads_stored_and_deflated_members() {
         let exe = vec![0u8; 100_000];
