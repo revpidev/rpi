@@ -349,28 +349,30 @@ async fn loader_load_order_cli_then_local_then_global_then_packages_then_inline(
 
     // Path loads fail in W1 (wasm lands in W6) but the error list preserves
     // the load order; the inline extension loads last and succeeds.
-    let order: Vec<String> = result.errors.iter().map(|e| e.path.clone()).collect();
-    let canonical = |p: &Path| {
+    //
+    // Compare by canonical key (KI-21): the loader reports each path in the
+    // spelling it received — CLI and package strings as given, discovered
+    // entries as `read_dir` yields them — and the spellings differ in
+    // separators on Windows (and in 8.3 names or verbatim prefixes
+    // elsewhere); the order is what the test pins, not the spelling.
+    let key = |p: &Path| {
         std::fs::canonicalize(p)
             .expect("canonicalize")
             .to_string_lossy()
             .into_owned()
     };
+    let order: Vec<String> = result
+        .errors
+        .iter()
+        .map(|e| key(Path::new(&e.path)))
+        .collect();
+    let expected: Vec<String> = [&cli, &local, &global, &package]
+        .into_iter()
+        .map(|p| key(p))
+        .collect();
     assert_eq!(
-        order,
-        [
-            cli.to_string_lossy().into_owned(),
-            local.to_string_lossy().into_owned(),
-            global.to_string_lossy().into_owned(),
-            package.to_string_lossy().into_owned(),
-        ],
-        "expected CLI → local → global → package order; canonical keys: {:?}",
-        [
-            canonical(&cli),
-            canonical(&local),
-            canonical(&global),
-            canonical(&package)
-        ]
+        order, expected,
+        "expected CLI → local → global → package order (canonical keys)"
     );
     // The duplicated local path appears exactly once, and the inline
     // extension trails.

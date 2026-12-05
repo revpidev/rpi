@@ -6,10 +6,13 @@ name: windows-tests
 # manually dispatched distribution build (build.yml), so a `#[cfg(windows)]`
 # compile error only surfaced when a release was tagged. This workflow is
 # the development gate for the Windows-only code: format, clippy, a locked
-# check of every target, the platform-independent update tests re-run on
-# Windows, the `#[cfg(windows)]` probes (running-image rename, loaded-DLL
-# directory, trampoline launch) and both PowerShell installer suites under
-# PowerShell 7 and Windows PowerShell 5.1.
+# check of every target, an end-to-end probe of both extension carriers
+# (wasm and native) through the real binary, the `rpi-ext-host` unit and
+# integration tests with their cdylib fixtures (KI-18, KI-21), the
+# platform-independent update tests re-run on Windows, the `#[cfg(windows)]`
+# probes (running-image rename, loaded-DLL directory, trampoline launch) and
+# both PowerShell installer suites under PowerShell 7 and Windows PowerShell
+# 5.1.
 #
 # `rpi-durable` is excluded from the workspace clippy and check: the
 # experimental durable crate never compiled on Windows (`node_watch.rs` used
@@ -75,11 +78,10 @@ jobs:
         run: cargo build -p rpi-test-native-plugin --locked 2>&1 | Tee-Object -FilePath fixture.log; exit $LASTEXITCODE
         shell: pwsh
 
-      # KI-18 / KI-21: both extension carriers end to end through the real
-      # binary. The test step below stops at its first failing binary (KI-21:
-      # two native-plugin fixtures hardcode Linux cdylib names and a wasm
-      # loader-order test compares verbatim/8.3 canonical keys), so
-      # this probe runs first and independently: it builds rpi, then
+      # KI-18: both extension carriers end to end through the real binary.
+      # This probe runs first and independently of the test step below, so a
+      # carrier regression is reported even when that step stops at an
+      # unrelated failure: it builds rpi, then
       # scripts/test-windows-wasm-carrier.ps1 loads a wasm guest with data
       # segments (the shape that trapped at instantiation before 5b821e5b:
       # wasmtime runs the data-segment copies inside the fuel-metered module
@@ -101,6 +103,16 @@ jobs:
               Select-Object -First 1 -ExpandProperty FullName
           pwsh -NoProfile -File scripts/test-windows-wasm-carrier.ps1 -Rpi $exe -NativePlugin $dll 2>&1 | Tee-Object -FilePath tests-carrier-probe.log
           exit $LASTEXITCODE
+
+      # KI-21: the rpi-ext-host integration tests load three first-party
+      # extension cdylibs (subagents, todo, smart-fetch) from target/debug.
+      # `cargo test -p rpi-ext-host` does not build cdylibs of non-dependency
+      # crates, and the fixtures hard-fail on a missing artifact (TE49 FR-A:
+      # no skip path), so build them first — the Linux gates' workspace build
+      # step does the same before their test step.
+      - name: Build the extension cdylibs (L0 test fixtures)
+        run: cargo build -p rpi-ext-subagents -p rpi-ext-todo -p rpi-ext-smart-fetch --locked 2>&1 | Tee-Object -FilePath build-cdylibs.log; exit $LASTEXITCODE
+        shell: pwsh
 
       - name: Update tests (platform-independent and cfg(windows) probes)
         shell: pwsh
@@ -143,6 +155,7 @@ jobs:
             check.log
             fixture.log
             build-rpi.log
+            build-cdylibs.log
             tests-*.log
             install-ps1*.log
           if-no-files-found: ignore

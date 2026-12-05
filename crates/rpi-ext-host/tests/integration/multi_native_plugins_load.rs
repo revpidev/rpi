@@ -3,68 +3,31 @@
 //! bug: `RpiNativeModule_Ref::load_from_file` memoizes per TYPE
 //! (`RootModule::load_from` → `root_module_statics().root_mod.try_init`),
 //! so the second plugin path silently re-ran the FIRST plugin's
-//! `rpi_extension_init` — every extension registered the first .so's tools
+//! `rpi_extension_init` — every extension registered the first cdylib's tools
 //! (found installing all three rpi plugins together). The per-path loader
 //! in `native::load_native_plugin` fixed it; this test pins it.
 //!
-//! Packaging follows the `l0_load.rs` pattern used by the plugin crates:
-//! copies each cdylib from target/debug into a throwaway package dir with its crate manifest. The cdylibs are built
-//! by `cargo build` (G1) before the test gate (G2); a missing artifact is
-//! a hard failure, never a silent skip (TE49 FR-A: no skip path).
+//! Packaging (`native_fixture.rs`): each cdylib from target/debug lands in a
+//! throwaway package directory under the `native` file name of the crate's
+//! checked-in manifest — the release packaging rule, so the same test runs
+//! on every target (KI-21: the fixtures used to hardcode the Linux `.so`
+//! artifact name). The cdylibs are built before the test step (see
+//! `native_fixture.rs`); a missing artifact is a hard failure, never a silent
+//! skip (TE49 FR-A: no skip path).
 //!
 //! Carriers (TE49): rpi-ext-subagents / rpi-ext-todo / rpi-ext-smart-fetch
 //! — three first-party cdylibs with disjoint tool sets. The previous third
 //! carrier was removed with its crate (ADR-0037).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rpi_ext_host::host::NativeExtensionHost;
 
-fn target_dir() -> PathBuf {
-    std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("target")
-        })
-}
+use crate::native_fixture::package;
 
-/// One packaged plugin: temp dir + crate manifest + the release of
-/// `librpi_ext_<name>.so` from target/debug. Hard-fails when the cdylib is
-/// missing (run `cargo build -p rpi-ext-<name>` / `cargo test --workspace`
-/// after a workspace build first) — the pre-TE49 silent skip hid the test.
-fn package(tag: &str, spec: &str, plugin_root: &Path) -> PathBuf {
-    let so = target_dir()
-        .join("debug")
-        .join(format!("librpi_ext_{}.so", spec.replace('-', "_")));
-    assert!(
-        so.is_file(),
-        "cdylib missing at {} — build it first: cargo build -p rpi-ext-{spec}",
-        so.display()
-    );
-    let manifest = plugin_root.join(format!("crates/rpi-ext-{spec}/rpi-extension.json"));
-    assert!(
-        manifest.is_file(),
-        "plugin manifest missing at {}",
-        manifest.display()
-    );
-    let dir = std::env::temp_dir().join(format!(
-        "rpi-multi-native-{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0),
-    ));
-    std::fs::create_dir_all(&dir).expect("temp package dir");
-    std::fs::copy(&so, dir.join(so.file_name().unwrap())).expect("copy cdylib");
-    std::fs::copy(&manifest, dir.join("rpi-extension.json")).expect("copy manifest");
-    dir
-}
-
+/// Best-effort removal: on Windows a loaded DLL stays mapped for the process
+/// lifetime and cannot be deleted here (`native_fixture.rs` sweeps the
+/// leftovers at the start of the next run).
 fn cleanup(dirs: &[PathBuf]) {
     for dir in dirs {
         let _ = std::fs::remove_dir_all(dir);
@@ -89,12 +52,9 @@ async fn each_native_plugin_gets_its_own_module_table() {
     ] {
         rpi_test_env::remove_var(name);
     }
-    let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..");
-    let subagents = package("a", "subagents", &plugin_root);
-    let todo = package("b", "todo", &plugin_root);
-    let smart_fetch = package("c", "smart-fetch", &plugin_root);
+    let subagents = package("a", "subagents");
+    let todo = package("b", "todo");
+    let smart_fetch = package("c", "smart-fetch");
     let paths = [subagents.clone(), todo.clone(), smart_fetch.clone()];
 
     // subagents FIRST on purpose: the memoization bug returned the first
@@ -106,10 +66,12 @@ async fn each_native_plugin_gets_its_own_module_table() {
 
     let exts = host.core().extensions().to_vec();
     assert_eq!(exts.len(), 3, "all three loaded: {}", exts.len());
-    let tools_of = |so_suffix: &str| -> Vec<String> {
+    // Extensions are identified by the carrier file name their manifests
+    // declare (`native`), which is identical on every platform.
+    let tools_of = |native_suffix: &str| -> Vec<String> {
         exts.iter()
-            .find(|ext| ext.path.ends_with(so_suffix))
-            .unwrap_or_else(|| panic!("extension for {so_suffix} missing"))
+            .find(|ext| ext.path.ends_with(native_suffix))
+            .unwrap_or_else(|| panic!("extension for {native_suffix} missing"))
             .tools()
             .iter()
             .map(|(name, _)| name.clone())
@@ -139,10 +101,10 @@ async fn each_native_plugin_gets_its_own_module_table() {
         "smart-fetch registers its two tools"
     );
     // The commands face too (subagents and todo are command registrars).
-    let commands_of = |so_suffix: &str| -> Vec<String> {
+    let commands_of = |native_suffix: &str| -> Vec<String> {
         exts.iter()
-            .find(|ext| ext.path.ends_with(so_suffix))
-            .unwrap_or_else(|| panic!("extension for {so_suffix} missing"))
+            .find(|ext| ext.path.ends_with(native_suffix))
+            .unwrap_or_else(|| panic!("extension for {native_suffix} missing"))
             .commands()
             .iter()
             .map(|(name, _)| name.clone())

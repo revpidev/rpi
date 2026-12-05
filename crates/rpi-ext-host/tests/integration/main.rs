@@ -9,6 +9,7 @@ mod interactive_ui_parity;
 mod loader_test;
 mod mcp_registry_test;
 mod multi_native_plugins_load;
+mod native_fixture;
 mod native_plugin_test;
 mod native_same_path_reload;
 mod reload_test;
