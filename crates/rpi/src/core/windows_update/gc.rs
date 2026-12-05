@@ -1487,19 +1487,23 @@ mod tests {
         f.write(&aside_staging.join("rpi-extension.json"), "{}");
         f.probe.spawn(1000, 1);
         let report = cleanup_scan(&*f.fs, &f.context(UpdateState::Idle));
-        let mut removed: Vec<String> = report
+        // Compared as (kind, path) pairs: `Path` equality is independent of
+        // the separator spelling (the fixture joins with `/`, `read_dir`
+        // reports `\\` on Windows).
+        let key = |kind: &LeftoverKind, path: &Path| (format!("{kind:?}"), path.to_path_buf());
+        let mut removed: Vec<(String, PathBuf)> = report
             .removed
             .iter()
-            .map(|(kind, path)| format!("{kind:?} {}", path.display()))
+            .map(|(kind, path)| key(kind, path))
             .collect();
         removed.sort();
-        let mut expected: Vec<String> = [
+        let mut expected: Vec<(String, PathBuf)> = [
             (LeftoverKind::Generation, &aside),
             (LeftoverKind::Staging, &aside_root),
             (LeftoverKind::Staging, &aside_staging),
         ]
         .iter()
-        .map(|(kind, path)| format!("{kind:?} {}", path.display()))
+        .map(|(kind, path)| key(kind, path))
         .collect();
         expected.sort();
         assert_eq!(removed, expected, "{report:?}");

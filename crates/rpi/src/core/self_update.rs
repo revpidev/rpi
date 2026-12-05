@@ -1070,27 +1070,24 @@ mod tests {
     }
 
     /// Build a release asset pair (archive bytes + `sha256sum`-format
-    /// sidecar) with `binary` as the executable entry — the asset shape of
-    /// the platform, as [`asset_file_name`] names it: a `tar.gz` with `rpi`
-    /// on Unix, a ZIP with `rpi.exe` on Windows (KI-22 class E: the loopback
-    /// e2e test used to serve the tarball on Windows too).
-    fn fake_release(binary: &[u8]) -> (Vec<u8>, String) {
-        #[cfg(windows)]
-        {
+    /// sidecar) with `binary` as the executable entry, in the asset shape
+    /// [`asset_file_name`] gives `target`: a `tar.gz` with `rpi` for a Unix
+    /// target, a ZIP with `rpi.exe` for a Windows target (KI-22 class E:
+    /// the fixtures used to be tarballs whatever the target, which the
+    /// Windows extraction refused with "not a ZIP archive").
+    fn fake_release(binary: &[u8], target: &str) -> (Vec<u8>, String) {
+        if target.contains("windows") {
             let archive = crate::core::windows_update::zip_archive::test_support::build_zip(&[(
                 "rpi.exe", binary, false,
             )]);
             let sidecar = format!("{}  rpi-1.2.3-test-target.zip\n", sha256_hex(&archive));
             (archive, sidecar)
-        }
-        #[cfg(not(windows))]
-        {
+        } else {
             fake_tarball_release(binary)
         }
     }
 
-    /// [`fake_release`] as the Unix asset: a `tar.gz` with `rpi`.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// [`fake_release`] for a Unix target: a `tar.gz` with `rpi`.
     fn fake_tarball_release(binary: &[u8]) -> (Vec<u8>, String) {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut builder = tar::Builder::new(encoder);
@@ -1203,7 +1200,7 @@ mod tests {
 
     #[test]
     fn test_extract_rpi_binary_root_entry() {
-        let (tarball, _) = fake_release(b"new-rpi-binary");
+        let (tarball, _) = fake_tarball_release(b"new-rpi-binary");
         assert_eq!(extract_rpi_binary(&tarball).unwrap(), b"new-rpi-binary");
     }
 
@@ -1313,8 +1310,8 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, sidecar) = fake_release(b"new-binary");
         let target = "x86_64-unknown-linux-gnu";
+        let (tarball, sidecar) = fake_release(b"new-binary", target);
         let asset_url = asset_url("https://releases.test", "9.9.9", target);
         let transport = MapTransport::new(std::collections::HashMap::from([
             (asset_url.clone(), Ok(tarball.clone())),
@@ -1371,8 +1368,8 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, _) = fake_release(b"new-binary");
         let target = "aarch64-unknown-linux-musl";
+        let (tarball, _) = fake_release(b"new-binary", target);
         let asset_url = asset_url("https://releases.test", "9.9.9", target);
         let transport = MapTransport::new(std::collections::HashMap::from([
             (asset_url.clone(), Ok(tarball)),
@@ -1408,8 +1405,8 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, sidecar) = fake_release(b"mirror-binary");
         let target = "x86_64-unknown-linux-gnu";
+        let (tarball, sidecar) = fake_release(b"mirror-binary", target);
         let github_url = asset_url("https://github.test", "9.9.9", target);
         let mirror_url = asset_url("https://site.test", "9.9.9", target);
         let transport = MapTransport::new(std::collections::HashMap::from([
@@ -1491,11 +1488,11 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, _) = fake_release(b"new-binary");
         let target = "x86_64-unknown-linux-gnu";
+        let (tarball, _) = fake_release(b"new-binary", target);
         let github_url = asset_url("https://github.test", "9.9.9", target);
         let mirror_url = asset_url("https://site.test", "9.9.9", target);
-        let (mirror_tarball, mirror_sidecar) = fake_release(b"mirror-binary");
+        let (mirror_tarball, mirror_sidecar) = fake_release(b"mirror-binary", target);
         let transport = MapTransport::new(std::collections::HashMap::from([
             (github_url.clone(), Ok(tarball)),
             (
@@ -1569,8 +1566,8 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, sidecar) = fake_release(b"new-binary");
         let target = "x86_64-unknown-linux-gnu";
+        let (tarball, sidecar) = fake_release(b"new-binary", target);
         let asset_url = asset_url("https://releases.test", "9.9.9", target);
         let transport = MapTransport::new(std::collections::HashMap::from([
             (asset_url.clone(), Ok(tarball)),
@@ -1610,8 +1607,8 @@ mod tests {
         let dir = TestDir::new();
         let exe = dir.path().join("rpi");
         std::fs::write(&exe, b"old-binary").unwrap();
-        let (tarball, sidecar) = fake_release(b"loopback-new-binary");
         let target = build_target().unwrap().to_string();
+        let (tarball, sidecar) = fake_release(b"loopback-new-binary", &target);
         let asset_path = format!(
             "/releases/download/v2.0.0/{}",
             asset_file_name("2.0.0", &target)
