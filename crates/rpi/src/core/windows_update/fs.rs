@@ -36,6 +36,7 @@ pub enum FsOp {
     RemoveDirAll,
     HashFile,
     ProbeDeletable,
+    ProbeWritable,
     Append,
     FileLen,
 }
@@ -55,6 +56,7 @@ impl FsOp {
             FsOp::RemoveDirAll => "remove_dir_all",
             FsOp::HashFile => "sha256_file",
             FsOp::ProbeDeletable => "probe_deletable",
+            FsOp::ProbeWritable => "probe_writable",
             FsOp::Append => "append",
             FsOp::FileLen => "file_len",
         }
@@ -83,6 +85,13 @@ pub trait UpdateFs: Send + Sync {
     /// without share-delete, or no permission); succeed without changing
     /// anything otherwise.
     fn probe_deletable(&self, path: &Path) -> io::Result<()>;
+    /// Fail when `path` cannot be opened for writing right now — a mapped
+    /// image (a loaded library or a running executable) or a handle another
+    /// process holds without share-write; succeed without changing anything
+    /// otherwise. The DELETE-access probe sees neither: Windows grants
+    /// DELETE access to a mapped image, which is also why the directory of
+    /// a loaded library renames (see [`tree_in_use`]).
+    fn probe_writable(&self, path: &Path) -> io::Result<()>;
     /// Append `bytes` to `path` (the log). The default is a read-modify-write
     /// over [`Self::write_atomic`]; the real file system appends in place.
     fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -189,6 +198,10 @@ impl UpdateFs for RealFs {
         probe_deletable(path)
     }
 
+    fn probe_writable(&self, path: &Path) -> io::Result<()> {
+        probe_writable(path)
+    }
+
     fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
         if let Some(dir) = path.parent() {
@@ -283,6 +296,70 @@ pub fn probe_deletable(path: &Path) -> io::Result<()> {
     }
 }
 
+/// [`UpdateFs::probe_writable`] for the real file system: on Windows, open
+/// `path` with `GENERIC_WRITE` and every sharing mode, then close the handle
+/// — nothing is written. A mapped image (a loaded library, a running
+/// executable) is held without share-write, so the open fails with a
+/// sharing violation; a scanner's read handle or a share-all DELETE probe
+/// does not interfere. Elsewhere the check is the metadata lookup (tests
+/// inject the in-use case through `SpyFs`).
+pub fn probe_writable(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        super::platform::open_for_write(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path).map(|_| ())
+    }
+}
+
+/// Whether a failed [`UpdateFs::probe_writable`] means a process holds the
+/// file: a sharing violation (32), a lock violation (33) or a user-mapped
+/// section (1224). An access denial (a read-only attribute, an ACL) or a
+/// missing path does not — the deletion that follows reports those itself.
+pub fn is_in_use_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32) | Some(33) | Some(1224))
+}
+
+/// Whether a process holds a file inside the directory tree `dir` in a way
+/// the DELETE-access probe cannot see (KI-23): a mapped image — a loaded
+/// library, a running executable — refuses write access while it still
+/// grants DELETE access, and Windows renames the directory of a loaded
+/// library, so renaming a directory aside proves nothing about its
+/// contents. Every file of the tree is opened for writing through
+/// [`UpdateFs::probe_writable`]; `Some(error)` names the first file a
+/// process holds, `None` when no file is (or the tree cannot be read, which
+/// the removal that follows reports). Symlinked directories are not
+/// followed (`read_dir` reports them as files).
+pub fn tree_in_use(fs: &dyn UpdateFs, dir: &Path) -> Option<io::Error> {
+    fn walk(fs: &dyn UpdateFs, dir: &Path, found: &mut Option<io::Error>) {
+        if found.is_some() {
+            return;
+        }
+        let entries = match fs.read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        for entry in entries {
+            if entry.is_dir {
+                walk(fs, &entry.path, found);
+            } else if let Err(error) = fs.probe_writable(&entry.path)
+                && is_in_use_error(&error)
+            {
+                *found = Some(error);
+                return;
+            }
+            if found.is_some() {
+                return;
+            }
+        }
+    }
+    let mut found = None;
+    walk(fs, dir, &mut found);
+    found
+}
+
 /// Whether a failed rename is worth retrying: Windows reports a transient
 /// sharing violation (32) or an access denial (5) while a scanner holds the
 /// file; a test injects the same codes through [`SpyFs`].
@@ -366,6 +443,15 @@ impl Fault {
     fn make_error(&self) -> io::Error {
         self.error.make(self.op, &self.path_contains)
     }
+}
+
+/// Whether `path` contains the path fragment `needle`, independent of the
+/// platform's separators: tests write needles with `/` (`rpi-todo/0.1.0`)
+/// and they match a Windows path (`...\rpi-todo\0.1.0`) the same way.
+fn path_matches_needle(path: &Path, needle: &str) -> bool {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .contains(&needle.replace('\\', "/"))
 }
 
 /// [`RealFs`] with a call log and fault injection.
@@ -456,7 +542,7 @@ impl SpyFs {
     pub fn called(&self, op: FsOp, path_contains: &str) -> bool {
         self.calls()
             .iter()
-            .any(|call| call.op == op && call.path.to_string_lossy().contains(path_contains))
+            .any(|call| call.op == op && path_matches_needle(&call.path, path_contains))
     }
 
     /// Number of calls of `op`.
@@ -489,9 +575,8 @@ impl SpyFs {
             op,
             path: path.to_path_buf(),
         });
-        let text = path.to_string_lossy();
         let index = state.faults.iter().position(|fault| {
-            fault.op == op && fault.remaining > 0 && text.contains(&fault.path_contains)
+            fault.op == op && fault.remaining > 0 && path_matches_needle(path, &fault.path_contains)
         });
         if let Some(index) = index {
             state.faults[index].remaining -= 1;
@@ -528,6 +613,7 @@ impl UpdateFs for SpyFs {
     forward!(create_dir_all, CreateDirAll, ());
     forward!(sha256_file, HashFile, String);
     forward!(probe_deletable, ProbeDeletable, ());
+    forward!(probe_writable, ProbeWritable, ());
     forward!(remove_file, RemoveFile, ());
     forward!(remove_dir_all, RemoveDirAll, ());
 
@@ -720,5 +806,97 @@ mod tests {
         let fs = SpyFs::new();
         fs.set_now("2026-11-28T00:00:00Z");
         assert_eq!(fs.now_iso8601(), "2026-11-28T00:00:00Z");
+    }
+
+    /// A needle written with `/` matches a path built with the other
+    /// separator (KI-22: the scripted faults did not fire on Windows, where
+    /// the fixture paths carry `\\`).
+    #[test]
+    fn fault_needles_match_independent_of_separators() {
+        assert!(path_matches_needle(
+            Path::new(r"C:\t\rpi-todo\0.1.0\lib"),
+            "rpi-todo/0.1.0"
+        ));
+        assert!(path_matches_needle(
+            Path::new("/t/rpi-todo/0.1.0/lib"),
+            "rpi-todo/0.1.0"
+        ));
+        assert!(!path_matches_needle(
+            Path::new(r"C:\t\rpi-todo\0.2.0\lib"),
+            "rpi-todo/0.1.0"
+        ));
+
+        // A fault scripted with `/` fires for a real path however the
+        // platform spells it, and only as often as scripted.
+        let temp = TempDir::new();
+        let generation = temp.0.join("rpi-todo").join("0.1.0");
+        std::fs::create_dir_all(&generation).unwrap();
+        let fs = SpyFs::new();
+        fs.fail_with(
+            FsOp::ProbeDeletable,
+            "rpi-todo/0.1.0",
+            1,
+            io::Error::from_raw_os_error(32),
+        );
+        let error = fs.probe_deletable(&generation).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert!(fs.called(FsOp::ProbeDeletable, "rpi-todo/0.1.0"));
+        fs.probe_deletable(&generation).unwrap();
+    }
+
+    /// Only a sharing violation, a lock violation or a user-mapped section
+    /// means a process holds the file; an access denial or a missing path
+    /// is left to the removal to report.
+    #[test]
+    fn in_use_errors_are_the_sharing_lock_and_mapped_section_codes() {
+        for code in [32, 33, 1224] {
+            assert!(
+                is_in_use_error(&io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        for code in [2, 3, 5, 123] {
+            assert!(
+                !is_in_use_error(&io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        assert!(!is_in_use_error(&io::Error::other("x")));
+    }
+
+    /// The tree probe opens every file of the tree for writing, follows
+    /// subdirectories, and names the first file a process holds.
+    #[test]
+    fn tree_in_use_walks_the_tree_and_names_the_held_file() {
+        let temp = TempDir::new();
+        let generation = temp.0.join("rpi-todo/0.1.0");
+        std::fs::create_dir_all(generation.join("lib")).unwrap();
+        std::fs::create_dir_all(generation.join("assets")).unwrap();
+        std::fs::write(generation.join("rpi-extension.json"), "{}").unwrap();
+        std::fs::write(generation.join("lib/lib.dll"), "dll").unwrap();
+        std::fs::write(generation.join("assets/theme.css"), "css").unwrap();
+
+        let fs = SpyFs::new();
+        assert!(tree_in_use(&fs, &generation).is_none());
+        assert_eq!(fs.count(FsOp::ProbeWritable), 3);
+
+        fs.fail_with(
+            FsOp::ProbeWritable,
+            "lib/lib.dll",
+            1,
+            io::Error::from_raw_os_error(32),
+        );
+        let held = tree_in_use(&fs, &generation).expect("the library is held");
+        assert_eq!(held.raw_os_error(), Some(32));
+
+        // An access denial is not "in use": the deletion reports it itself.
+        fs.fail_with(
+            FsOp::ProbeWritable,
+            "lib/lib.dll",
+            1,
+            io::Error::from_raw_os_error(5),
+        );
+        assert!(tree_in_use(&fs, &generation).is_none());
+        assert!(tree_in_use(&fs, &temp.0.join("missing")).is_none());
     }
 }

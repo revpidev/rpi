@@ -232,11 +232,14 @@ fn holders_of_dir(context: &ScanContext<'_>, dir: &Path) -> Vec<u32> {
 /// holds open without share-delete is *live* and is never touched — a
 /// loaded library would otherwise keep a half-deleted tree. The probe
 /// cannot see an image that is mapped (Windows grants DELETE access to a
-/// running executable) nor a library loaded from inside a directory, so
-/// a directory is additionally renamed aside before it is deleted: the
-/// rename fails as a whole where the recursive delete would stop halfway,
-/// and that failure classifies the directory as live. `NotFound` means
-/// the path vanished meanwhile and counts as removed.
+/// running executable), so a directory is additionally probed file by file
+/// for write access before anything moves ([`super::fs::tree_in_use`],
+/// KI-23): a library loaded from inside the directory refuses it. The
+/// rename aside that follows only isolates the deletion — Windows renames
+/// the directory of a loaded library, so a refused rename (a handle on the
+/// directory itself) classifies the directory as live too, but a successful
+/// one proves nothing. `NotFound` means the path vanished meanwhile and
+/// counts as removed.
 fn remove_leftover(
     fs: &dyn UpdateFs,
     context: &ScanContext<'_>,
@@ -264,6 +267,16 @@ fn remove_leftover(
             });
             return;
         }
+    }
+    // A library mapped from inside the directory is invisible to the probe
+    // above and survives the rename aside; classify before anything moves.
+    if directory && super::fs::tree_in_use(fs, path).is_some() {
+        report.live.push(LiveLeftover {
+            kind,
+            path: path.to_path_buf(),
+            holders: holders_for(fs, context, kind, path),
+        });
+        return;
     }
     if !remove {
         report.garbage.push((kind, path.to_path_buf()));
@@ -1608,6 +1621,138 @@ mod tests {
             names.iter().all(|name| !name.contains(".garbage-")),
             "{names:?}"
         );
+    }
+
+    /// KI-23: a library mapped from inside a generation is invisible to the
+    /// DELETE-access probe, and Windows renames the directory of a loaded
+    /// library, so the rename aside proves nothing — the tree is probed for
+    /// write access before anything moves. The generation is live, whole and
+    /// keeps its name; once the library is released the next scan removes it.
+    #[test]
+    fn a_generation_whose_library_is_mapped_is_live_whole_and_keeps_its_name() {
+        let f = Fixture::new();
+        let container = f.root().join("rpi-todo");
+        let v1 = f.generation("rpi-todo", "0.1.0");
+        let v2 = f.generation("rpi-todo", "0.2.0");
+        f.write(&v1.join("lib/lib.so"), "library");
+        f.write(
+            &container.join("current.json"),
+            r#"{"schemaVersion":1,"version":"0.2.0","path":"0.2.0"}"#,
+        );
+        // Held for two scans (the removing one and the classify-only one).
+        f.fs.fail_with(
+            FsOp::ProbeWritable,
+            "rpi-todo/0.1.0/lib/lib.so",
+            2,
+            std::io::Error::from_raw_os_error(32),
+        );
+        let report = cleanup_scan(&*f.fs, &f.context(UpdateState::Idle));
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(report.stuck.is_empty(), "{report:?}");
+        assert_eq!(
+            report.live,
+            vec![LiveLeftover {
+                kind: LeftoverKind::Generation,
+                path: v1.clone(),
+                holders: vec![],
+            }]
+        );
+        assert!(v1.join("rpi-extension.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(v1.join("lib/lib.so")).unwrap(),
+            "library"
+        );
+        assert!(!f.fs.called(FsOp::Rename, "rpi-todo/0.1.0"));
+        let names: Vec<_> = std::fs::read_dir(&container)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.contains(".garbage-")),
+            "{names:?}"
+        );
+
+        // A classify-only scan agrees (the live classification is not a
+        // surprise of the removing scan).
+        let report = cleanup_scan_with(&*f.fs, &f.context(UpdateState::Idle), false);
+        assert!(report.garbage.is_empty(), "{report:?}");
+        assert_eq!(report.live.len(), 1, "{report:?}");
+
+        // Released: the next scan removes it.
+        let report = cleanup_scan(&*f.fs, &f.context(UpdateState::Idle));
+        assert_eq!(report.removed, vec![(LeftoverKind::Generation, v1.clone())]);
+        assert!(!v1.exists());
+        assert!(v2.exists());
+    }
+
+    /// The real file system with the fixture library mapped (the Windows
+    /// test leg sets `RPI_TEST_NATIVE_PLUGIN_DLL`): the probe sees the
+    /// mapped image, the scan leaves the generation whole under its own
+    /// name, and after the library is released the next scan removes it.
+    #[cfg(windows)]
+    #[test]
+    fn a_mapped_library_keeps_its_generation_live_on_the_real_file_system() {
+        use crate::core::windows_update::fs::RealFs;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+        let Ok(source) = std::env::var("RPI_TEST_NATIVE_PLUGIN_DLL") else {
+            eprintln!(
+                "skipping: RPI_TEST_NATIVE_PLUGIN_DLL is unset (the Windows test leg \
+                 sets it to the built native-plugin fixture)"
+            );
+            return;
+        };
+        let f = Fixture::new();
+        let container = f.root().join("rpi-todo");
+        let v1 = f.generation("rpi-todo", "0.1.0");
+        let v2 = f.generation("rpi-todo", "0.2.0");
+        f.write(
+            &container.join("current.json"),
+            r#"{"schemaVersion":1,"version":"0.2.0","path":"0.2.0"}"#,
+        );
+        let library = v1.join("lib/lib.dll");
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::copy(&source, &library).unwrap();
+        let wide: Vec<u16> = library.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated path to a file that exists.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(
+            !module.is_null() && module as usize != usize::MAX,
+            "the fixture loads: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let report = cleanup_scan(&RealFs, &f.context(UpdateState::Idle));
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(report.stuck.is_empty(), "{report:?}");
+        assert!(report.live.iter().any(|live| live.path == v1), "{report:?}");
+        assert!(v1.join("rpi-extension.json").is_file());
+        assert!(library.is_file());
+        let names: Vec<_> = std::fs::read_dir(&container)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.contains(".garbage-")),
+            "{names:?}"
+        );
+
+        // SAFETY: the handle was returned by `LoadLibraryW` above.
+        unsafe {
+            FreeLibrary(module as _);
+        }
+        let report = cleanup_scan(&RealFs, &f.context(UpdateState::Idle));
+        assert!(
+            report
+                .removed
+                .iter()
+                .any(|(kind, path)| *kind == LeftoverKind::Generation && *path == v1),
+            "{report:?}"
+        );
+        assert!(!v1.exists());
+        assert!(v2.exists());
     }
 
     /// A same-version reinstall (R7.2.3) parks an image whose version

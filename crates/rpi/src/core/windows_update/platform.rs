@@ -1,5 +1,6 @@
 //! Windows-only Win32 layer of the update machinery: process start times,
-//! DELETE-access probes, console control handlers and the trampoline launch
+//! DELETE- and write-access probes, console control handlers and the
+//! trampoline launch
 //! (design §11.6). Everything here is `#[cfg(windows)]`; the platform
 //! independent logic lives in the sibling modules and is tested on Linux.
 //! The cross-target compile probe (`cargo check --target
@@ -123,6 +124,32 @@ pub fn open_for_delete(path: &Path) -> io::Result<()> {
 pub fn open_for_delete_all(paths: &[&Path]) -> io::Result<()> {
     for path in paths {
         open_for_delete(path)?;
+    }
+    Ok(())
+}
+
+/// Open `path` with `GENERIC_WRITE` and every sharing mode, then close the
+/// handle; nothing is written. A mapped image — a loaded library, a running
+/// executable — is held without share-write, so the open fails with a
+/// sharing violation (32) where [`open_for_delete`] succeeds; this is the
+/// probe that sees a library loaded from inside a directory (KI-23).
+pub fn open_for_write(path: &Path) -> io::Result<()> {
+    let name = wide(path);
+    // SAFETY: plain CreateFileW call; the returned handle is closed.
+    unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        CloseHandle(handle);
     }
     Ok(())
 }
@@ -705,11 +732,18 @@ mod tests {
         assert!(!parked.exists());
     }
 
-    /// Premise 2 (ADR-0050 background): a directory holding a loaded
-    /// library can be neither renamed nor deleted until the library is
-    /// unloaded — the reason extensions install as generations.
+    /// Premise 2 (ADR-0050 background), as measured on windows-latest
+    /// (KI-23): a directory holding a loaded library *renames* — Windows
+    /// locks the mapped file, not its directory entry — and only its
+    /// deletion fails, at the library. So a refused rename says nothing
+    /// about a directory's contents; what sees a mapped image is the
+    /// write-access probe: the library grants DELETE access while loaded,
+    /// refuses `GENERIC_WRITE` with a sharing violation, and accepts it
+    /// again once released.
     #[test]
-    fn a_directory_with_a_loaded_library_is_neither_renamable_nor_deletable() {
+    fn a_loaded_library_refuses_write_access_while_its_directory_still_renames() {
+        use super::super::fs::{RealFs, is_in_use_error, tree_in_use};
+
         let Ok(source) = std::env::var("RPI_TEST_NATIVE_PLUGIN_DLL") else {
             eprintln!(
                 "skipping: RPI_TEST_NATIVE_PLUGIN_DLL is unset (the Windows test leg \
@@ -720,6 +754,10 @@ mod tests {
         let dir = probe_temp_dir("dll");
         let library = dir.join("probe.dll");
         std::fs::copy(&source, &library).unwrap();
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"plain").unwrap();
+        open_for_write(&plain).expect("an unmapped file opens for writing");
+        assert!(tree_in_use(&RealFs, &dir).is_none());
         let wide: Vec<u16> = library.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated path to a file that exists.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -729,19 +767,43 @@ mod tests {
             io::Error::last_os_error()
         );
         let _free = FreeOnDrop(module as usize);
+
+        // Mapped: DELETE access is granted, write access is refused with an
+        // in-use error (a sharing violation, 32, is the expected code).
+        open_for_delete(&library).expect("a mapped image grants DELETE access");
+        let refused = open_for_write(&library).unwrap_err();
+        assert!(
+            is_in_use_error(&refused),
+            "write access is refused with an in-use error: {refused}"
+        );
+        open_for_write(&plain).expect("the other file is not held");
+        assert!(
+            tree_in_use(&RealFs, &dir).is_some(),
+            "the tree probe sees the mapped library"
+        );
+
+        // The directory renames while the library is loaded; the deletion
+        // fails at the library, which survives.
         let renamed = dir.with_file_name(format!(
             "{}.renamed",
             dir.file_name().unwrap().to_string_lossy()
         ));
-        std::fs::rename(&dir, &renamed).unwrap_err();
-        std::fs::remove_dir_all(&dir).unwrap_err();
+        std::fs::rename(&dir, &renamed).expect("Windows renames the directory of a loaded library");
         assert!(
-            library.exists(),
+            std::fs::remove_dir_all(&renamed).is_err(),
+            "the deletion fails at the loaded library"
+        );
+        assert!(
+            renamed.join("probe.dll").exists(),
             "the loaded library survived the delete attempt"
         );
+        assert!(tree_in_use(&RealFs, &renamed).is_some());
+
         drop(_free);
-        std::fs::rename(&dir, &renamed).expect("unloaded: the directory renames again");
-        std::fs::remove_dir_all(&renamed).unwrap();
+        open_for_write(&renamed.join("probe.dll"))
+            .expect("released: the library opens for writing");
+        assert!(tree_in_use(&RealFs, &renamed).is_none());
+        std::fs::remove_dir_all(&renamed).expect("released: the directory deletes");
     }
 
     fn system_cmd() -> Option<PathBuf> {

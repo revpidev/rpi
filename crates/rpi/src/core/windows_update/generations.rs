@@ -215,11 +215,12 @@ pub fn place_generation(
 }
 
 /// Move an existing, unpinned generation out of the way (same volume, under
-/// the staging root as `<name>-<version>-<pid>.replaced`) and drop it. `Err`
-/// when the move fails (a loaded library keeps the directory pinned to its
-/// name): the caller then applies the reuse rules. A copy that moved but
-/// cannot be deleted yet stays under `.staging` and is swept by the next
-/// cleanup scan.
+/// the staging root as `<name>-<version>-<pid>.replaced`) and drop it.
+/// `Err` when a process holds a file of the generation — a library mapped
+/// from inside it refuses write access ([`super::fs::tree_in_use`], KI-23;
+/// Windows would rename the directory regardless) — or when the move fails:
+/// the caller then applies the reuse rules. A copy that moved but cannot be
+/// deleted yet stays under `.staging` and is swept by the next cleanup scan.
 pub fn replace_generation_copy(
     fs: &dyn UpdateFs,
     root: &Path,
@@ -231,6 +232,9 @@ pub fn replace_generation_copy(
     let aside = PathBuf::from(format!("{}.replaced", aside.display()));
     if fs.exists(&aside).unwrap_or(false) {
         fs.remove_dir_all(&aside)?;
+    }
+    if let Some(error) = super::fs::tree_in_use(fs, generation) {
+        return Err(error);
     }
     if let Some(parent) = aside.parent() {
         fs.create_dir_all(parent)?;
@@ -290,7 +294,7 @@ pub fn retire_container(fs: &dyn UpdateFs, container: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::core::windows_update::boot::FakeProcessProbe;
-    use crate::core::windows_update::fs::SpyFs;
+    use crate::core::windows_update::fs::{FsOp, SpyFs};
     use crate::core::windows_update::pins::PinHandle;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -338,6 +342,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// KI-23: a generation whose library a process has mapped is not moved
+    /// aside — the write-access probe refuses before the rename (Windows
+    /// renames the directory of a loaded library), so the caller keeps the
+    /// generation and applies its reuse rules; released, the copy goes.
+    #[test]
+    fn a_generation_with_a_held_file_is_not_moved_aside() {
+        let f = Fixture::new();
+        let generation = f.root.join("rpi-todo").join("0.1.0");
+        std::fs::create_dir_all(generation.join("lib")).unwrap();
+        std::fs::write(generation.join("rpi-extension.json"), "{}").unwrap();
+        std::fs::write(generation.join("lib/lib.so"), "old").unwrap();
+
+        f.fs.fail_with(
+            FsOp::ProbeWritable,
+            "rpi-todo/0.1.0/lib/lib.so",
+            1,
+            std::io::Error::from_raw_os_error(32),
+        );
+        let error =
+            replace_generation_copy(&*f.fs, &f.root, "rpi-todo", "0.1.0", &generation).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        assert!(
+            !f.fs.called(FsOp::Rename, "rpi-todo/0.1.0"),
+            "{:?}",
+            f.fs.calls()
+        );
+        assert_eq!(
+            std::fs::read_to_string(generation.join("lib/lib.so")).unwrap(),
+            "old"
+        );
+
+        replace_generation_copy(&*f.fs, &f.root, "rpi-todo", "0.1.0", &generation).unwrap();
+        assert!(!generation.exists());
     }
 
     #[test]
