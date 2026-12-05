@@ -121,26 +121,37 @@ jobs:
               Select-Object -First 1 -ExpandProperty FullName
           if (-not $dll) { throw 'native plugin fixture not built' }
           $env:RPI_TEST_NATIVE_PLUGIN_DLL = $dll
+          # Every command runs and the step fails at the end if any did, so
+          # one run reports the failures of all three (KI-22).
           cargo test -p rpi-ext-host --locked 2>&1 | Tee-Object -FilePath tests-ext-host.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rcExtHost = $LASTEXITCODE
           cargo test -p rpi --lib --locked -- windows_update package_command package_manager::registry_tests self_update 2>&1 | Tee-Object -FilePath tests-update.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rcUpdate = $LASTEXITCODE
           cargo test -p rpi --test extension_host_w7_test --locked 2>&1 | Tee-Object -FilePath tests-extension-host.log
-          exit $LASTEXITCODE
+          $rcExtensionHost = $LASTEXITCODE
+          if ($rcExtHost -ne 0 -or $rcUpdate -ne 0 -or $rcExtensionHost -ne 0) { exit 1 }
+          exit 0
 
+      # The installer suites exercise install.ps1 against a fake Release with
+      # fake binaries and need none of the Rust artifacts, so they run after a
+      # failed Rust step too (one run reports every leg).
       - name: PowerShell installer tests (PowerShell 7)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: pwsh -NoProfile -File scripts/test-install-ps1.ps1 2>&1 | Tee-Object -FilePath install-ps1.log; exit $LASTEXITCODE
 
       - name: PowerShell main-flow tests (PowerShell 7)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: pwsh -NoProfile -File scripts/test-install-ps1-main.ps1 2>&1 | Tee-Object -FilePath install-ps1-main.log; exit $LASTEXITCODE
 
       - name: PowerShell installer tests (Windows PowerShell 5.1)
+        if: ${{ !cancelled() }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1 2>&1 | Tee-Object -FilePath install-ps1-51.log; exit $LASTEXITCODE
 
       - name: PowerShell main-flow tests (Windows PowerShell 5.1)
+        if: ${{ !cancelled() }}
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1-main.ps1 2>&1 | Tee-Object -FilePath install-ps1-main-51.log; exit $LASTEXITCODE
 
