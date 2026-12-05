@@ -75,6 +75,32 @@ jobs:
         run: cargo build -p rpi-test-native-plugin --locked 2>&1 | Tee-Object -FilePath fixture.log; exit $LASTEXITCODE
         shell: pwsh
 
+      # KI-18 / KI-21: both extension carriers end to end through the real
+      # binary. The test step below stops at its first failing binary (three
+      # native-plugin fixtures still hardcode Linux cdylib names, KI-21), so
+      # this probe runs first and independently: it builds rpi, then
+      # scripts/test-windows-wasm-carrier.ps1 loads a wasm guest with data
+      # segments (the shape that trapped at instantiation before 5b821e5b:
+      # wasmtime runs the data-segment copies inside the fuel-metered module
+      # startup function on Windows) and the native fixture as a package, and
+      # checks the flags their inits register. The dev-profile build shares
+      # the test steps' artifacts; the first run pays for the rest.
+      - name: Extension carrier probe (wasm and native through the real binary)
+        shell: pwsh
+        run: |
+          cargo build -p rpi --locked 2>&1 | Tee-Object -FilePath build-rpi.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Final artifacts are uplifted to target/debug; search the build
+          # directory as a fallback, like the fixture lookup below.
+          $exe = if (Test-Path target/debug/rpi.exe) { (Resolve-Path target/debug/rpi.exe).Path } else {
+              Get-ChildItem -Path target/debug -Filter 'rpi.exe' -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $exe) { throw 'rpi.exe not found after cargo build -p rpi' }
+          $dll = Get-ChildItem -Path target/debug -Filter 'rpi_test_native_plugin.dll' -Recurse -File |
+              Select-Object -First 1 -ExpandProperty FullName
+          pwsh -NoProfile -File scripts/test-windows-wasm-carrier.ps1 -Rpi $exe -NativePlugin $dll 2>&1 | Tee-Object -FilePath tests-carrier-probe.log
+          exit $LASTEXITCODE
+
       - name: Update tests (platform-independent and cfg(windows) probes)
         shell: pwsh
         run: |
@@ -115,6 +141,7 @@ jobs:
             clippy.log
             check.log
             fixture.log
+            build-rpi.log
             tests-*.log
             install-ps1*.log
           if-no-files-found: ignore

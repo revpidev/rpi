@@ -165,6 +165,21 @@ pub extern "C" fn init(calls: RpiHostCalls, cookie: PluginCookie) -> RVec<u8> {
         // Without `tools` the fixture tool is unavailable; the parity harness
         // always grants it and fails loudly when the definition is missing.
     }
+    // Native-carrier probe (scripts/test-windows-wasm-carrier.ps1): a flag
+    // is the outward sign that this plugin's init ran in the real binary —
+    // `rpi --help` lists `--rpi-test-native-plugin`. Additive like the
+    // fixture tool: without the `commands` capability the registration is
+    // refused and the load goes on.
+    let _ = host_call(
+        &calls,
+        cookie,
+        "registerFlag",
+        json!({
+            "name": "rpi-test-native-plugin",
+            "type": "boolean",
+            "description": "Loaded the native (L0) fixture plugin",
+        }),
+    );
     pack(json!({"ok": true}))
 }
 

@@ -1,0 +1,8 @@
+{
+  "name": "ki18-probe",
+  "version": "0.0.1",
+  "description": "KI-18 probe: an ABI v1 wasm guest with data segments that registers a flag in its init",
+  "wasm": "dist/guest.wasm",
+  "capabilities": ["commands"],
+  "rpiAbi": 1
+}
