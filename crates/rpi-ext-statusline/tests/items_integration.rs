@@ -193,6 +193,25 @@ fn last_widget_contains(records: &[(String, Value)], needle: &str) -> bool {
         .is_some_and(|text| text.contains(needle))
 }
 
+/// The token row (the first ` · `-separated field) of the last items frame.
+fn tokens_row(records: &[(String, Value)]) -> Option<String> {
+    widget_texts(records)
+        .last()
+        .and_then(|text| text.split(" · ").next().map(str::to_owned))
+}
+
+/// The `tok/s` field of one items frame.
+fn rate_row_of(text: &str) -> Option<&str> {
+    text.split(" · ").find(|field| field.ends_with(" tok/s"))
+}
+
+/// The rate row of the last items frame.
+fn rate_row(records: &[(String, Value)]) -> Option<String> {
+    widget_texts(records)
+        .last()
+        .and_then(|text| rate_row_of(text).map(str::to_owned))
+}
+
 fn status_texts(records: &[(String, Value)]) -> Vec<String> {
     calls_of(records, "ui.setStatus")
         .iter()
@@ -697,10 +716,19 @@ fn items_mode_lifecycle_over_the_carrier_seam() {
         "placement": "widget",
         "useColors": false
     }}));
+    // The event path debounces; wait for the frame that carries the new model
+    // and the rate row before starting the stream (KI-19: the subscription
+    // list cannot tell that frame — `message_update` has been subscribed
+    // since install — and a stream started before the model switch lands is
+    // first counted by the heuristic, which switches the rate's source a
+    // second time mid-stream).
+    let frames_before_settings = widget_texts(&records()).len();
     send_event("model_select", json!({"type": "model_select"}));
     poll_until("delta-mode settings applied", |records| {
-        let events = subscribed(records);
-        events.iter().any(|event| event == "message_update")
+        widget_texts(records).len() > frames_before_settings
+            && widget_texts(records)
+                .last()
+                .is_some_and(|text| text.contains(" tok/s"))
     });
     send_event(
         "message_start",
@@ -749,26 +777,26 @@ fn items_mode_lifecycle_over_the_carrier_seam() {
         Some("2")
     );
 
-    // rpi#78 B: once the rate is stable, provider usage replaces the local
+    // rpi#78 B: once the rate is visible, provider usage replaces the local
     // tokenizer total. That switching frame must hold the exact previous
-    // reading; the following frame resumes on the provider basis.
-    let before_source_switch = poll_until("streaming rate is visible", |records| {
-        widget_texts(records).last().is_some_and(|text| {
-            text.lines()
-                .any(|line| line.ends_with(" tok/s") && line != "- tok/s")
-        })
+    // rate reading (one window must not mix the two bases); the following
+    // frame resumes on the provider basis. The provider total is 50 against
+    // the local count of 2 so the bases differ by the token row and by a
+    // rate no 2-token reading can round to (KI-19: with 2 == 2 only the
+    // elapsed-time rate told the frames apart, and under load two frames
+    // rounded to the same `tok/s`: a held reading is 2000/decode_ms of some
+    // earlier frame, and the resumed reading is 2000/decode_ms of this one).
+    // A 50-token rate stays above 5.0 tok/s for ten seconds of decode; a
+    // 2-token reading is at most 4.0 tok/s at the 0.5 s window, and a
+    // heuristic reading carries `~`.
+    poll_until("streaming rate is visible", |records| {
+        rate_row(records).is_some_and(|rate| rate != "- tok/s")
     });
-    let previous_rate = widget_texts(&before_source_switch)
-        .last()
-        .and_then(|text| text.lines().find(|line| line.ends_with(" tok/s")))
-        .expect("rate line")
-        .to_owned();
-    let frames_before_provider = widget_texts(&records()).len();
     send_event(
         "message_update_delta",
         json!({
             "type": "message_update_delta",
-            "usage": {"output": 2},
+            "usage": {"output": 50},
             "assistantMessageEvent": {
                 "type": "text_delta",
                 "contentIndex": 0,
@@ -776,30 +804,40 @@ fn items_mode_lifecycle_over_the_carrier_seam() {
             },
         }),
     );
+    // The switching frame is the first one on the provider total: the token
+    // row takes the provider value at once, the rate row holds. Frames
+    // published between the send and that frame are still on the local
+    // basis, so the previous reading is the frame right before it.
     let source_switch = poll_until("source-switch frame published", |records| {
-        widget_texts(records).len() > frames_before_provider
+        tokens_row(records).is_some_and(|tokens| tokens == "50")
     });
-    let switched_rate = widget_texts(&source_switch)
+    let frames = widget_texts(&source_switch);
+    let (switch_frame, before_switch) = frames.split_last().expect("switch frame");
+    let previous_rate = before_switch
         .last()
-        .and_then(|text| text.lines().find(|line| line.ends_with(" tok/s")))
-        .map(str::to_owned)
-        .expect("held rate line");
-    assert_eq!(switched_rate, previous_rate);
-    let frames_after_switch = widget_texts(&records()).len();
+        .and_then(|text| rate_row_of(text))
+        .expect("rate line before the switch")
+        .to_owned();
+    let switched_rate = rate_row_of(switch_frame).expect("held rate line");
+    assert_eq!(switched_rate, previous_rate, "frames: {frames:#?}");
+    let frames_after_switch = frames.len();
     let after_source_switch = poll_until("post-switch frame published", |records| {
         widget_texts(records).len() > frames_after_switch
     });
-    let resumed_rate = widget_texts(&after_source_switch)
-        .last()
-        .and_then(|text| text.lines().find(|line| line.ends_with(" tok/s")))
-        .map(str::to_owned)
-        .expect("resumed rate line");
-    assert_ne!(resumed_rate, previous_rate);
+    let frames = widget_texts(&after_source_switch);
+    let resumed = frames.last().cloned().expect("post-switch frame");
+    let resumed_rate = rate_row_of(&resumed).expect("resumed rate line");
+    assert_ne!(resumed_rate, previous_rate, "frames: {frames:#?}");
+    assert_eq!(
+        resumed.split(" · ").next(),
+        Some("50"),
+        "the following frame stays on the provider total: {frames:#?}"
+    );
     send_event(
         "message_end",
         json!({
             "type": "message_end",
-            "message": {"role": "assistant", "usage": {"output": 2}},
+            "message": {"role": "assistant", "usage": {"output": 50}},
         }),
     );
     // Reconciliation is poll-driven and skipped while streaming, so the switch
