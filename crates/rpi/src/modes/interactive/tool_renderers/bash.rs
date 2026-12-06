@@ -966,6 +966,47 @@ mod tests {
         assert_eq!(render(80), render(0));
     }
 
+    /// KI-25: the `timeout` suffix is rendered after the command, so partial
+    /// `args` that carry `timeout` before the command move the suffix right
+    /// while the command grows — the tail is rewritten, not appended. With a
+    /// multi-byte command the old text's length lands inside a character of
+    /// the new text; the resumable wrap must fall back to the whole-text wrap
+    /// instead of panicking on the `rpi-tui-driver` thread.
+    #[test]
+    fn timeout_suffix_before_a_multibyte_command_rewrites_the_tail() {
+        let theme = theme();
+        let state = RendererStateSlot::default();
+        let renderer = BashToolRenderer;
+        let mut ctx = context(&state);
+        ctx.args_complete = false;
+        // Wide enough to pause inside the command (80 columns), CJK so the
+        // old length can fall inside a three-byte character.
+        let command = format!("echo {}", "件".repeat(100));
+        let chars: Vec<char> = command.chars().collect();
+        ctx.args = json!({"timeout": 30, "command": chars[..6].iter().collect::<String>()});
+        let _ = renderer
+            .render_call(&ctx.args, &theme, &ctx)
+            .expect("call component")
+            .render(80);
+        for end in 7..=chars.len() {
+            let prefix: String = chars[..end].iter().collect();
+            ctx.args = json!({"timeout": 30, "command": prefix});
+            let incremental = renderer
+                .render_call(&ctx.args, &theme, &ctx)
+                .expect("call component")
+                .render(80);
+            let fresh = RendererStateSlot::default();
+            let mut whole_ctx = context(&fresh);
+            whole_ctx.args_complete = false;
+            whole_ctx.args = ctx.args.clone();
+            let whole = renderer
+                .render_call(&whole_ctx.args, &theme, &whole_ctx)
+                .expect("call component")
+                .render(80);
+            assert_eq!(incremental, whole, "end {end}");
+        }
+    }
+
     /// V110-07 R4.1.1: a `command` argument that grows by appends wraps
     /// incrementally — the same bytes as the whole-text path at every step,
     /// and the lines laid out again per step stay bounded by the appended

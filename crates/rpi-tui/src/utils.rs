@@ -1609,18 +1609,19 @@ fn normalize_wrap_text(text: &str) -> String {
 /// line pauses at a breakpoint — right before its last token, or inside a
 /// long word right after its last processed grapheme — keeping the loop
 /// variables ([`LineLoop`]) and how far the text was consumed. A text that
-/// extends the consumed prefix at the same width continues from there: the
-/// paused token is re-tokenized together with the appended bytes (so a word
-/// that grows is seen whole), then every new line runs through the original
-/// loop. The output equals a full wrap of the new text —
+/// continues this one at the same width continues from there: the paused token
+/// is re-tokenized together with the appended bytes (so a word that grows is
+/// seen whole), then every new line runs through the original loop. The
+/// output equals a full wrap of the new text —
 /// `resumed_wrap_matches_the_full_wrap` checks it against
 /// `wrap_text_with_ansi` on random append sequences — because the
 /// continuation is the same loop resumed from its own variables; the only
 /// bytes it re-reads are the ones after the pause point.
 ///
-/// A width change, a non-append rewrite, or an appended character that
-/// merges with the grapheme before the pause point (a combining mark, ZWJ,
-/// variation selector, ...) falls back to a full wrap.
+/// A width change, a rewrite of the bytes before the pause point, or a
+/// character that merges with a grapheme the state already classified (a
+/// combining mark, ZWJ, variation selector, ...) falls back to a full wrap
+/// (see [`TextWrapResume::can_resume`]).
 #[derive(Debug, Clone)]
 pub struct TextWrapResume {
     width: usize,
@@ -1686,49 +1687,66 @@ impl TextWrapResume {
         (lines, resume)
     }
 
-    /// Whether `text` extends this state at the same width: the normalized
-    /// bytes up to the pause point are unchanged and the grapheme before the
-    /// pause point does not merge with the first appended character.
+    /// Whether `text` continues this state at the same width: the bytes the
+    /// state already read (up to the pause point) are unchanged, and the bytes
+    /// after the pause point are either appended or the old text's trailing
+    /// codes.
+    ///
+    /// The bytes after the pause point are re-read, so a themed streaming
+    /// preview — whose closing reset codes move to the new end while the
+    /// visible content grows — keeps resuming. A rewritten tail with *visible*
+    /// content does not: it can re-tokenize the token in front of the pause
+    /// point (a rewritten `中` tail continues the word before it) or change
+    /// the trailing whitespace a whole-text wrap would keep, so those texts
+    /// take the whole-text wrap. `can_resume` used to check only the pause
+    /// point and then index the new text at the old text's length, which is
+    /// not a char boundary once a rewrite moves a multi-byte character across
+    /// it — the `rpi-tui-driver` panic `start byte index N is not a char
+    /// boundary` (KI-25).
     pub fn can_resume(&self, text: &str, width: usize) -> bool {
         if width != self.width {
             return false;
         }
         let normalized = normalize_wrap_text(text);
-        let consumed = match &self.open {
+        let pause = match &self.open {
             Some(open) => open.start + open.consumed,
             None => self.text.len(),
         };
         // A shortened rewrite (the new text is a strict prefix of the old
-        // one, still long enough to cover the pause point) is not an append:
-        // whole-text wrap (review round 1, P2-2).
+        // one) is not an append: whole-text wrap (review round 1, P2-2).
         if normalized.len() < self.text.len() {
             return false;
         }
-        if normalized.len() < consumed
-            || normalized.as_bytes()[..consumed] != self.text.as_bytes()[..consumed]
+        // The state's output for the bytes before the pause point is final:
+        // they must be the same bytes in the new text (this also makes the
+        // pause point a char boundary of both).
+        if normalized.len() < pause
+            || normalized.as_bytes()[..pause] != self.text.as_bytes()[..pause]
         {
             return false;
         }
-        // An unterminated escape sequence anywhere in the old text (a CSI
-        // without its final byte, an OSC without BEL/ST) could be completed
-        // by the appended bytes and would then swallow the bytes the state
-        // already read as text — `extract_ansi_code` scans a CSI up to its
-        // final byte across anything in between. Such texts always take the
-        // full wrap.
-        if has_incomplete_escape(&self.text) {
+        // An unterminated escape sequence — in the old text, or in the tail
+        // that is re-read — can be completed by the appended bytes and would
+        // then swallow bytes this state read as text: `extract_ansi_code`
+        // scans a CSI up to its final byte across anything in between.
+        if has_incomplete_escape(&self.text) || has_incomplete_escape(&normalized[pause..]) {
             return false;
         }
-        // The first appended character must not merge with the last grapheme
-        // of the old text: that would re-segment the last token (its kind
-        // and width), which the state already classified.
-        let Some(next) = normalized[self.text.len()..].chars().next() else {
-            return true;
-        };
-        let Some(previous) = normalized[..self.text.len()].graphemes(true).next_back() else {
-            return true;
-        };
-        let joined = format!("{previous}{next}");
-        joined.graphemes(true).count() == 2
+        // Only an extension or a codes-only tail resumes (see above). The
+        // codes attach forward to the appended visible content in a
+        // whole-text wrap exactly as the resumed loop attaches them.
+        let codes_only_tail = split_trailing_codes(&self.text[pause..]).0.is_empty();
+        if !codes_only_tail && !normalized.starts_with(self.text.as_str()) {
+            return false;
+        }
+        // Both boundaries must be char boundaries of the new text and the
+        // character at them must not merge with the grapheme in front of it
+        // (a combining mark, ZWJ or variation selector re-segments a grapheme
+        // the state already classified). `merges_with_neighbour` answers
+        // `false` for an offset that is not a char boundary, which is the
+        // fallback the panic above needs.
+        merges_with_neighbour(&normalized, pause)
+            && merges_with_neighbour(&normalized, self.text.len())
     }
 
     /// Wrap `text` by continuing from the pause point (the caller checked
@@ -1878,6 +1896,13 @@ impl TextWrapResume {
         };
         let width = self.width;
         let Some((last, head)) = tokens.split_last() else {
+            // Nothing left to read: the tail after the pause point is empty,
+            // so the paused token — a copy of the *old* text's last token —
+            // is not part of this text any more. Dropping it keeps
+            // `close_open_line`/`output` from applying bytes that were
+            // rewritten away (a line that now ends right after the pause
+            // point closed with a stale `中` in KI-25).
+            open.paused = None;
             return;
         };
         run_tokens(head, width, &mut open.state);
@@ -1924,6 +1949,18 @@ impl TextWrapResume {
             open.paused = None;
             open.word_tail_kind = last_visible_kind(word);
             open.consumed = from + head_bytes + word_bytes - open.start;
+        } else if word.is_empty() && !open.state.current_line.is_empty() {
+            // Codes only, and the open line already has visible content:
+            // these are pending trailing codes. A full wrap attaches them to
+            // the token in front of them (a broken long word takes them
+            // without a width check), so the pause keeps them unconsumed in
+            // the pending-codes phase instead of pausing on them as a token
+            // — `run_tokens` would push a full line before them and put them
+            // on the next line (KI-25).
+            open.phase = Phase::Word;
+            open.paused = None;
+            open.word_tail_kind = last_visible_kind(&open.state.current_line);
+            open.consumed = from + head_bytes - open.start;
         } else {
             open.phase = Phase::Tokens;
             open.paused = Some(last.clone());
@@ -1939,6 +1976,14 @@ impl TextWrapResume {
     /// otherwise the word ends as `break_long_word` ends it and the loop
     /// takes the tokens from there.
     fn continue_word(&mut self, tokens: Vec<String>, from: usize) {
+        // Nothing new to read (the same text wrapped again): the pause state
+        // stays exactly as it is. Falling through used to run `end_word` and
+        // turn the pause into a `Phase::Tokens` one, so the next append
+        // re-tokenized the tail instead of continuing the word and the codes
+        // between them landed on the wrong line (KI-25).
+        if tokens.is_empty() {
+            return;
+        }
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -2055,15 +2100,45 @@ fn trim_wrapped(wrapped: &mut [String]) {
     }
 }
 
-/// Whether `text` contains an ESC byte that does not start a complete code
-/// (see [`TextWrapResume::can_resume`]).
+/// Whether `text` is a char boundary at `at` and the character after it does
+/// not merge with the grapheme in front of it (a combining mark, ZWJ or
+/// variation selector there re-segments that grapheme, which the resumable
+/// wrap has already classified).
+///
+/// `false` for an `at` that is not a char boundary: the caller then takes the
+/// whole-text wrap, which is also what keeps a rewritten tail from indexing a
+/// string at an offset taken from another one (KI-25).
+fn merges_with_neighbour(text: &str, at: usize) -> bool {
+    let (Some(prefix), Some(rest)) = (text.get(..at), text.get(at..)) else {
+        return false;
+    };
+    let Some(next) = rest.chars().next() else {
+        return true;
+    };
+    let Some(previous) = prefix.graphemes(true).next_back() else {
+        return true;
+    };
+    let joined = format!("{previous}{next}");
+    joined.graphemes(true).count() == 2
+}
+
+/// Whether `text` contains an ESC byte that does not start a complete,
+/// self-delimiting code (see [`TextWrapResume::can_resume`]).
+///
+/// A code that swallows another ESC (a malformed CSI whose scan runs across
+/// an OSC or the next sequence) is flagged too: the scan's result then
+/// depends on bytes that a later append can change, and a suffix of the text
+/// is no longer tokenized the way the whole text was (an unterminated OSC 8
+/// link whose ESC was swallowed by a preceding CSI is parsed as text until a
+/// BEL completes the link — KI-25). ST-terminated codes contain an ESC and
+/// are flagged for the same reason; both fall back to the full wrap.
 fn has_incomplete_escape(text: &str) -> bool {
     let mut i = 0;
     while let Some(offset) = text[i..].find('\x1b') {
         let position = i + offset;
         match extract_ansi_code(text, position) {
-            Some(ansi) => i = position + ansi.length,
-            None => return true,
+            Some(ansi) if !ansi.code[1..].contains('\x1b') => i = position + ansi.length,
+            _ => return true,
         }
     }
     false
@@ -2103,14 +2178,26 @@ enum TailKind {
 /// same kind (`space` or `word`) — the ways `splitIntoTokensWithAnsi` ends
 /// a token.
 fn continues_word(token: &str, tail_kind: Option<TailKind>) -> bool {
+    match first_visible_kind(token) {
+        Some(kind) => continues_kind(kind, tail_kind),
+        None => true,
+    }
+}
+
+/// The kind of `token`'s first visible grapheme (`None` for a codes-only
+/// token or an empty one).
+fn first_visible_kind(token: &str) -> Option<TailKind> {
     let mut i = 0;
     while let Some(ansi) = extract_ansi_code(token, i) {
         i += ansi.length;
     }
-    let Some(grapheme) = token[i..].graphemes(true).next() else {
-        return true;
-    };
-    match (visible_kind(grapheme), tail_kind) {
+    token[i..].graphemes(true).next().map(visible_kind)
+}
+
+/// `splitIntoTokensWithAnsi`'s two ways of ending a token: a CJK segment is a
+/// token of its own, and a space/word run ends when the kind changes.
+fn continues_kind(kind: TailKind, tail_kind: Option<TailKind>) -> bool {
+    match (kind, tail_kind) {
         (TailKind::Cjk, _) | (_, Some(TailKind::Cjk)) | (_, None) => false,
         (kind, Some(tail)) => kind == tail,
     }
@@ -2198,7 +2285,7 @@ fn open_output(open: &OpenLine, width: usize, rest: &str) -> Vec<String> {
 /// it streams (V110-07): owned by the renderer that rebuilds the component
 /// on every update, attached with `Text::new_with_wrap_state`.
 ///
-/// Every wrap goes through [`TextWrapResume`]: a text that extends the
+/// Every wrap goes through [`TextWrapResume`]: a text that continues the
 /// previous one at the same width resumes from the pause point, anything
 /// else is a full wrap that restarts the state.
 #[derive(Debug, Default)]
@@ -7279,7 +7366,7 @@ mod tests {
             "\x1b[K",
             "\x07",
         ];
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut state = 0x1234_5678_9abc_def1u64;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;
@@ -7332,7 +7419,7 @@ mod tests {
     /// newlines and long single words at every width.
     #[test]
     fn resumed_wrap_matches_the_full_wrap() {
-        let pieces: [&str; 30] = [
+        let pieces: [&str; 38] = [
             "a",
             "bc",
             "word",
@@ -7363,15 +7450,26 @@ mod tests {
             "\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07",
             "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
             "                                  ",
+            // Appends that complete a code, control characters and clusters
+            // whose segmentation depends on their neighbours (the shapes the
+            // resumable wrap must refuse or re-read).
+            "\u{7}",
+            "\u{0}",
+            "\x1b[24m",
+            "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\",
+            "👨‍👩‍👧‍👦",
+            "🏳️‍🌈",
+            "a中b",
+            "。、",
         ];
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut state = 0x1234_5678_9abc_def1u64;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             state
         };
-        let widths = [1usize, 2, 3, 5, 8, 13, 21, 40, 80];
+        let widths = [0usize, 1, 2, 3, 5, 8, 13, 21, 40, 80];
         for case in 0..12_000 {
             let width = widths[(next() as usize) % widths.len()];
             let steps = 1 + (next() % 12) as usize;
@@ -7488,6 +7586,162 @@ mod tests {
             wrap_state.wrap(&merged, width).lines,
             wrap_text_with_ansi(&merged, width)
         );
+    }
+
+    /// The reported panic (`start byte index N is not a char boundary`, on
+    /// the `rpi-tui-driver` thread): a streaming preview rewrites its tail
+    /// (a counter line, a re-highlighted open line, a partial `args` value),
+    /// and the old text's length is then not a char boundary of the new text.
+    /// A rewritten tail is not an extension, so it takes the whole-text wrap.
+    #[test]
+    fn rewritten_tail_with_a_multibyte_character_does_not_panic() {
+        let width = 10usize;
+        let state = TextWrapState::default();
+        // A long word pauses after its last visible grapheme, before the
+        // trailing codes: length 18, pause point 14.
+        let text = format!("{}\x1b[0m", "a".repeat(14));
+        let _ = state.wrap(&text, width);
+        // The rewritten tail puts byte 18 inside a three-byte character.
+        let rewritten = format!("{}件件件件件", "a".repeat(14));
+        let wrapped = state.wrap(&rewritten, width);
+        assert!(
+            !wrapped.resumed,
+            "a rewritten tail must not resume from the old state"
+        );
+        assert_eq!(wrapped.lines, wrap_text_with_ansi(&rewritten, width));
+    }
+
+    /// A pure append whose first character merges with the last grapheme of
+    /// the old text is a rewrite of that grapheme: whole-text wrap.
+    #[test]
+    fn appended_merging_character_falls_back() {
+        let width = 10usize;
+        let state = TextWrapState::default();
+        let text = "a".repeat(14);
+        let _ = state.wrap(&text, width);
+        for appended in ["\u{301}", "\u{200d}👍", "\u{fe0f}"] {
+            let extended = format!("{text}{appended}");
+            let wrapped = state.wrap(&extended, width);
+            assert!(
+                !wrapped.resumed,
+                "a merging character must not resume: {appended:?}"
+            );
+            assert_eq!(wrapped.lines, wrap_text_with_ansi(&extended, width));
+        }
+    }
+
+    /// Random rewrites of the tail: the wrap always equals the whole-text
+    /// wrap, whether the tail was re-read by a resume or the whole text was
+    /// wrapped again — the state may not index the new text with an offset it
+    /// took from the old one (the char-boundary panic, KI-25) and a rewritten
+    /// tail must not change the lines before the pause point. Streaming
+    /// previews rewrite their tail on every frame (the closing codes move to
+    /// the new end), so the corpus must exercise resumed rewrites.
+    #[test]
+    fn rewritten_tails_match_the_full_wrap() {
+        let pieces: [&str; 16] = [
+            "a",
+            "bc",
+            "word",
+            " ",
+            "\n",
+            "中",
+            "日本語",
+            "ｶ",
+            "👍",
+            "🇯🇵",
+            "\u{301}",
+            "\x1b[31m",
+            "\x1b[0m",
+            "xxxxxxxxxxxxxxxxxxxx",
+            "。",
+            "\u{200d}",
+        ];
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let widths = [1usize, 2, 3, 5, 8, 13, 21];
+        let mut rewrites = 0usize;
+        let mut rewritten_resumes = 0usize;
+        for case in 0..4_000 {
+            let width = widths[(next() as usize) % widths.len()];
+            let mut base = String::new();
+            for _ in 0..1 + next() % 8 {
+                base.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            let wrap_state = TextWrapState::default();
+            let _ = wrap_state.wrap(&base, width);
+            let mut text = base;
+            let mut history: Vec<String> = vec![format!("seed {text:?}")];
+            for _ in 0..1 + next() % 6 {
+                // Rewrite the tail from a random char boundary.
+                let boundaries: Vec<usize> = text
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+                let cut = boundaries[(next() % boundaries.len() as u64) as usize];
+                let mut rewritten = text[..cut].to_owned();
+                for _ in 0..next() % 5 {
+                    rewritten.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+                }
+                let wrapped = wrap_state.wrap(&rewritten, width);
+                assert_eq!(
+                    wrapped.lines,
+                    wrap_text_with_ansi(&rewritten, width),
+                    "case {case} width {width} previous {text:?} rewritten {rewritten:?} resumed {} history {history:?}",
+                    wrapped.resumed
+                );
+                history.push(format!("{} {rewritten:?}", wrapped.resumed));
+                if !rewritten.starts_with(text.as_str()) {
+                    rewrites += 1;
+                    if wrapped.resumed {
+                        rewritten_resumes += 1;
+                    }
+                }
+                text = rewritten;
+            }
+        }
+        assert!(rewrites > 0, "the corpus must exercise rewrites");
+        assert!(
+            rewritten_resumes > 0,
+            "the corpus must exercise a resumed rewrite of the tail"
+        );
+    }
+
+    /// The escape guard of [`TextWrapResume::can_resume`]: an ESC that does
+    /// not start a complete, self-delimiting code — including a malformed CSI
+    /// that swallows the next sequence's ESC — refuses the resume, because an
+    /// append can change how the bytes the state already read are parsed.
+    #[test]
+    fn incomplete_escape_detection() {
+        for complete in [
+            "\x1b[31m",
+            "\x1b[1;4m",
+            "\x1b]8;;https://example.invalid\x07",
+            "a\x1b[0mb",
+            "",
+        ] {
+            assert!(!has_incomplete_escape(complete), "{complete:?}");
+        }
+        for incomplete in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[31",
+            "\x1b]8;;https://example.invalid",
+            // A CSI whose scan runs across the next code's ESC: a BEL that
+            // later completes the OSC 8 link would re-parse the bytes before
+            // it (the reported shape of KI-25).
+            "\x1b[24\u{301}\n\n日本語\x1b]8;;https://example.inv\u{fe0f}",
+            // ST-terminated codes contain an ESC and are refused as well.
+            "\x1b]8;;https://example.invalid\x1b\\",
+        ] {
+            assert!(has_incomplete_escape(incomplete), "{incomplete:?}");
+        }
     }
 
     /// The pre-V110-07 `sliceWithWidth` (per-byte ANSI scan + one

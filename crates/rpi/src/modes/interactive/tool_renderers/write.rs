@@ -1325,6 +1325,41 @@ mod tests {
         );
     }
 
+    /// KI-25: the open line of a `write` preview is re-highlighted on every
+    /// delta, so the codes of the last line change while the content streams
+    /// — the preview text is rewritten, not appended. With CJK content the
+    /// old text's length then falls inside a character of the new text; the
+    /// resumable wrap must fall back to the whole-text wrap instead of
+    /// panicking on the `rpi-tui-driver` thread.
+    #[test]
+    fn rehighlighted_multibyte_preview_rewrites_the_tail() {
+        let theme = theme();
+        let state = RendererStateSlot::default();
+        let renderer = WriteToolRenderer;
+        let mut ctx = context(&state);
+        ctx.args_complete = false;
+        let content =
+            "fn main() {\n    let 消息 = \"件件件件件件件件\";\n    println!(\"{消息}\");\n}\n";
+        let mut streamed = String::new();
+        for ch in content.chars() {
+            streamed.push(ch);
+            ctx.args = json!({"path": "src/main.rs", "content": streamed});
+            let incremental = renderer
+                .render_call(&ctx.args, &theme, &ctx)
+                .expect("call component")
+                .render(80);
+            let fresh = RendererStateSlot::default();
+            let mut whole_ctx = context(&fresh);
+            whole_ctx.args_complete = false;
+            whole_ctx.args = ctx.args.clone();
+            let whole = renderer
+                .render_call(&whole_ctx.args, &theme, &whole_ctx)
+                .expect("call component")
+                .render(80);
+            assert_eq!(incremental, whole, "after {streamed:?}");
+        }
+    }
+
     /// V110-07 R4.1.1: a single-line `content` that grows by appends is
     /// wrapped incrementally — every frame's bytes equal the whole-text wrap
     /// of the same content, and the lines laid out again per frame stay
