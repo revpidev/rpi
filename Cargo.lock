@@ -3583,6 +3583,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+ "windows-sys 0.60.2",
  "zstd",
 ]
 
@@ -3607,6 +3608,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

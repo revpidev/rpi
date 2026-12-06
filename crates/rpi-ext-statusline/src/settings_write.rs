@@ -294,13 +294,14 @@ fn acquire_host_lock(path: &Path) -> Result<std::fs::File, WriteError> {
     acquire_host_lock_with(path, &|| {})
 }
 
-/// Whether the open handle `file` still names the file at `path`. On Unix
-/// the atomic replace renames a new file (a new inode) over the path, so a
-/// lock taken on a handle opened before that rename guards the retired
-/// file: reading through it would see the old content and the write that
-/// follows would drop the other writer's keys (KI-24; the host coordinator
-/// makes the same check). Windows cannot replace a file while a handle is
-/// open, so there the handle always names the path.
+/// Whether the open handle `file` still names the file at `path`. The
+/// atomic replace renames a new file over the path (a new inode on Unix),
+/// so a lock taken on a handle opened before that rename guards the
+/// retired file: reading through it would see the old content and the
+/// write that follows would drop the other writer's keys (KI-24; the host
+/// coordinator makes the same check). Std handles are opened share-all on
+/// Windows too, so the identity is compared there as well — the volume
+/// serial and file index of the handle and of the path.
 fn handle_names_path(file: &std::fs::File, path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -312,11 +313,56 @@ fn handle_names_path(file: &std::fs::File, path: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        file_identity(file)
+            .zip(file_identity_path(path))
+            .is_some_and(|(handle, current)| {
+                handle.volume == current.volume && handle.index == current.index
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, path);
         true
     }
+}
+
+/// The Windows identity of an open handle: volume serial and file index.
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> Option<WindowsFileIdentity> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file);
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `handle` is a live file handle owned by `file`; the output
+    // struct is passed by pointer and fully written on success.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(WindowsFileIdentity {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+#[cfg(windows)]
+struct WindowsFileIdentity {
+    volume: u32,
+    index: u64,
+}
+
+/// [`file_identity`] of the file currently at `path` (opened read-only,
+/// share-all like every std handle).
+#[cfg(windows)]
+fn file_identity_path(path: &Path) -> Option<WindowsFileIdentity> {
+    file_identity(&std::fs::File::open(path).ok()?)
 }
 
 /// [`acquire_host_lock`] with a hook between the open and the lock attempt
@@ -983,9 +1029,10 @@ mod tests {
     /// KI-24: the atomic replace renames a new file over the path, so a
     /// lock taken on a handle opened before that rename guards the retired
     /// file. Such a lock is dropped and the path reopened: the read through
-    /// the returned handle sees the other writer's content. Unix only — the
-    /// hook renames over the open, not yet locked handle, which Windows
-    /// refuses.
+    /// the returned handle sees the other writer's content. Unix only:
+    /// whether Windows lets the hook's rename replace a file this process
+    /// holds open is not established here; the check itself runs on Windows
+    /// too.
     #[cfg(unix)]
     #[test]
     fn a_lock_on_a_retired_file_is_dropped_and_the_path_reopened() {

@@ -52,3 +52,8 @@ libc.workspace = true
 # function the built-in footer uses). TE53 replaces the usage-side literal
 # with the real typed footer (linking both abi_stable root modules into one
 # test binary conflicts on the exported module-loader symbol).
+
+[target.'cfg(windows)'.dependencies]
+# KI-24: the settings writer's handle identity check (volume serial and
+# file index of the handle and of the path) — the workspace's windows-sys.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

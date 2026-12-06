@@ -1349,9 +1349,10 @@ mod tests {
     /// lock taken on a handle opened before that rename guards the retired
     /// file. Such a lock is dropped and the path reopened: the read through
     /// the returned handle sees the other writer's content, not the old one.
-    /// Unix only — the hook renames over the open, not yet locked handle,
-    /// which Windows refuses (an open handle keeps the file from being
-    /// replaced there, so the retired-file window does not exist).
+    /// Unix only: whether Windows lets the hook's rename replace a file
+    /// that this process holds open (std handles are opened share-all) is
+    /// not established here; the retired-file window is closed on Windows
+    /// by the same identity check either way.
     #[cfg(unix)]
     #[test]
     fn a_lock_on_a_retired_file_is_dropped_and_the_path_reopened() {

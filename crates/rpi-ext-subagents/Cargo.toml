@@ -45,3 +45,8 @@ rpi-ext-host.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 abi_stable = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# KI-24: the settings writer's handle identity check (volume serial and
+# file index of the handle and of the path) — the workspace's windows-sys.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
