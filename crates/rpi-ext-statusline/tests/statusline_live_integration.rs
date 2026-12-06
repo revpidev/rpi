@@ -168,15 +168,18 @@ fn live_tokens_lifecycle_over_the_carrier_seam() {
     let lock = agent.join("capture.lock");
     write_settings(json!({"statusLine": {
         "type": "command",
-        // Each run appends its stdin JSON (newline-terminated) + a
-        // monotonic timestamp. The three appends run under an exclusive
-        // lock: live refreshes can overlap under load, and two `cat`
-        // processes writing the same log in pipe-sized chunks interleaved
-        // their JSON on one line (KI-07). `flock` ships with util-linux
-        // like the GNU `date` this fixture already relies on.
+        // Each run records its start timestamp, then appends its stdin JSON
+        // (newline-terminated). The timestamp must be taken before the work:
+        // a run's duration varies with the load, and measuring its completion
+        // made the inter-run gap assertion flaky in a full parallel gate
+        // (243 ms, 2026-12-06). The three appends run under an exclusive lock:
+        // live refreshes can overlap under load, and two `cat` processes
+        // writing the same log in pipe-sized chunks interleaved their JSON on
+        // one line (KI-07). `flock` ships with util-linux like the GNU `date`
+        // this fixture already relies on.
         "command": format!(
-            "flock -w 10 {} sh -c 'cat >> {}; echo >> {}; date +%s%N >> {}'; echo live-ok",
-            lock.display(), stdin_log.display(), stdin_log.display(), runs_log.display(),
+            "flock -w 10 {} sh -c 'date +%s%N >> {}; cat >> {}; echo >> {}'; echo live-ok",
+            lock.display(), runs_log.display(), stdin_log.display(), stdin_log.display(),
         ),
         "liveTokens": {"refreshMs": 300},
     }}));
@@ -254,7 +257,9 @@ fn live_tokens_lifecycle_over_the_carrier_seam() {
     );
 
     // Inter-run spacing ≥ refreshMs (minus scheduling slack) among the
-    // live-tick runs (A4: 流式期间脚本 spawn ≤ 1/refreshMs).
+    // live-tick runs (A4: 流式期间脚本 spawn ≤ 1/refreshMs). The fixture
+    // timestamps each run at its start; a completion timestamp would include
+    // the script's own duration, which varies with the load.
     let timestamps: Vec<u64> = std::fs::read_to_string(&runs_log)
         .unwrap_or_default()
         .lines()
