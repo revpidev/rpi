@@ -291,6 +291,40 @@ fn is_lock_contended(error: &io::Error) -> bool {
 }
 
 fn acquire_host_lock(path: &Path) -> Result<std::fs::File, WriteError> {
+    acquire_host_lock_with(path, &|| {})
+}
+
+/// Whether the open handle `file` still names the file at `path`. On Unix
+/// the atomic replace renames a new file (a new inode) over the path, so a
+/// lock taken on a handle opened before that rename guards the retired
+/// file: reading through it would see the old content and the write that
+/// follows would drop the other writer's keys (KI-24; the host coordinator
+/// makes the same check). Windows cannot replace a file while a handle is
+/// open, so there the handle always names the path.
+fn handle_names_path(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(handle), Ok(current)) => {
+                handle.dev() == current.dev() && handle.ino() == current.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+/// [`acquire_host_lock`] with a hook between the open and the lock attempt
+/// (tests inject another writer's replace there, KI-24).
+fn acquire_host_lock_with(
+    path: &Path,
+    before_lock: &dyn Fn(),
+) -> Result<std::fs::File, WriteError> {
     let mut last = None;
     for attempt in 1..=LOCK_ATTEMPTS {
         let file = std::fs::OpenOptions::new()
@@ -300,7 +334,16 @@ fn acquire_host_lock(path: &Path) -> Result<std::fs::File, WriteError> {
             .truncate(false)
             .open(path)
             .map_err(|error| WriteError::io("opening settings for locking", error))?;
+        before_lock();
         match file.try_lock_exclusive() {
+            // A lock on a handle that no longer names the path guards the
+            // retired file: drop it and reopen at once (KI-24).
+            Ok(()) if !handle_names_path(&file, path) => {
+                last = Some(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "settings file was replaced while locking",
+                ));
+            }
             Ok(()) => return Ok(file),
             Err(error) if is_lock_contended(&error) => {
                 last = Some(error);
@@ -937,6 +980,35 @@ mod tests {
     /// Windows denies with `ERROR_LOCK_VIOLATION` (33) while the first one
     /// holds the exclusive `LockFileEx` range — every save failed with
     /// "reading settings" on Windows.
+    /// KI-24: the atomic replace renames a new file over the path, so a
+    /// lock taken on a handle opened before that rename guards the retired
+    /// file. Such a lock is dropped and the path reopened: the read through
+    /// the returned handle sees the other writer's content. Unix only — the
+    /// hook renames over the open, not yet locked handle, which Windows
+    /// refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_retired_file_is_dropped_and_the_path_reopened() {
+        let dir = temp_dir("retired-file");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}\n").expect("write");
+        let replaced = std::cell::Cell::new(false);
+        let before_lock = || {
+            // Another writer's full cycle between our first open and our
+            // lock attempt: its replace renames a new file over the path.
+            if replaced.replace(true) {
+                return;
+            }
+            let temp = dir.join("settings.json.other.tmp");
+            std::fs::write(&temp, "{\"other\": 1}\n").expect("write temp");
+            std::fs::rename(&temp, &path).expect("replace");
+        };
+        let file = acquire_host_lock_with(&path, &before_lock).expect("A");
+        assert_eq!(read_locked(&file).expect("read"), "{\"other\": 1}\n");
+        let _ = fs2::FileExt::unlock(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_locked_reads_through_the_handle_that_owns_lock_a() {
         let dir = temp_dir("read-locked");

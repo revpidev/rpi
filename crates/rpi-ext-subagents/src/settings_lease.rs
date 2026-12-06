@@ -302,6 +302,37 @@ fn lease_and_run<T>(
 }
 
 fn acquire_host_lock(path: &Path) -> io::Result<std::fs::File> {
+    acquire_host_lock_with(path, &|| {})
+}
+
+/// Whether the open handle `file` still names the file at `path`. On Unix
+/// the atomic replace renames a new file (a new inode) over the path, so a
+/// lock taken on a handle opened before that rename guards the retired
+/// file: reading through it would see the old content and the write that
+/// follows would drop the other writer's keys (KI-24; the host coordinator
+/// makes the same check). Windows cannot replace a file while a handle is
+/// open, so there the handle always names the path.
+fn handle_names_path(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(handle), Ok(current)) => {
+                handle.dev() == current.dev() && handle.ino() == current.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+/// [`acquire_host_lock`] with a hook between the open and the lock attempt
+/// (tests inject another writer's replace there, KI-24).
+fn acquire_host_lock_with(path: &Path, before_lock: &dyn Fn()) -> io::Result<std::fs::File> {
     const ATTEMPTS: u32 = 10;
     const DELAY: Duration = Duration::from_millis(20);
     let mut last = None;
@@ -312,7 +343,16 @@ fn acquire_host_lock(path: &Path) -> io::Result<std::fs::File> {
             .create(true)
             .truncate(false)
             .open(path)?;
+        before_lock();
         match fs2::FileExt::try_lock_exclusive(&file) {
+            // A lock on a handle that no longer names the path guards the
+            // retired file: drop it and reopen at once (KI-24).
+            Ok(()) if !handle_names_path(&file, path) => {
+                last = Some(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "settings file was replaced while locking",
+                ));
+            }
             Ok(()) => return Ok(file),
             Err(error) if is_lock_contended(&error) => {
                 last = Some(error);
@@ -881,6 +921,35 @@ mod tests {
     /// second handle, which Windows denies with `ERROR_LOCK_VIOLATION` (33)
     /// while A holds the exclusive `LockFileEx` range — "cannot read
     /// settings.json" on every subagents settings write on Windows.
+    /// KI-24: the atomic replace renames a new file over the path, so a
+    /// lock taken on a handle opened before that rename guards the retired
+    /// file. Such a lock is dropped and the path reopened: the read through
+    /// the returned handle sees the other writer's content. Unix only — the
+    /// hook renames over the open, not yet locked handle, which Windows
+    /// refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_retired_file_is_dropped_and_the_path_reopened() {
+        let dir = temp_dir("retired-file");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        let replaced = std::cell::Cell::new(false);
+        let before_lock = || {
+            // Another writer's full cycle between our first open and our
+            // lock attempt: its replace renames a new file over the path.
+            if replaced.replace(true) {
+                return;
+            }
+            let temp = dir.join("settings.json.other.tmp");
+            std::fs::write(&temp, "{\"other\": 1}\n").unwrap();
+            std::fs::rename(&temp, &path).unwrap();
+        };
+        let file = acquire_host_lock_with(&path, &before_lock).unwrap();
+        assert_eq!(read_locked(&file).unwrap(), "{\"other\": 1}\n");
+        let _ = fs2::FileExt::unlock(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn leased_content_is_read_through_the_host_lock_handle() {
         let dir = temp_dir("leased-content");

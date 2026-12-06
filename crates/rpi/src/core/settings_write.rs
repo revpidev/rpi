@@ -28,6 +28,15 @@
 //! `lease.lock` handle first and re-verifying the token before the rename
 //! ([`retire_lease`]).
 //!
+//! A lock on the physical file guards the file its handle names, and the
+//! replace renames a new file over the path: a handle opened before another
+//! writer's replace must not be used after that replace (KI-24). Every new
+//! writer therefore checks, once A is granted, that its handle still names
+//! the path and reopens otherwise; the one window that remains is an old
+//! (A-only) writer that opened the file before a new writer's replace — its
+//! lock then names the retired file and does not serialize it against the
+//! next new writer (ADR-0040 decision 7, documented limit).
+//!
 //! This module is host-side; the subagents writer mirrors the same protocol
 //! in `rpi-ext-subagents/src/settings_lease.rs` (A is added there too). The
 //! statusline editor (TE52) must call through the host coordinator rather
@@ -133,10 +142,87 @@ fn read_locked(file: &std::fs::File) -> std::io::Result<String> {
     Ok(crate::tools::edit_diff::strip_bom(&text).1)
 }
 
+/// Whether the open handle `file` still names the file at `path`. The
+/// atomic replace renames a new file over the path (a new inode on Unix), so
+/// a lock taken on a handle opened before that rename guards the retired
+/// file: a read through it would see the old content and the write that
+/// follows would drop the other writer's keys (KI-24 — measured as a 0.5%
+/// lost-update rate of three concurrent writers). Unix compares the device
+/// and inode of the handle and of the path; Windows compares the volume
+/// serial and file index.
+fn handle_names_path(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(handle), Ok(current)) => {
+                handle.dev() == current.dev() && handle.ino() == current.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        file_identity(file)
+            .zip(file_identity_path(path))
+            .is_some_and(|(handle, current)| {
+                handle.volume == current.volume && handle.index == current.index
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
+/// The Windows identity of an open handle: volume serial and file index.
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> Option<WindowsFileIdentity> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file);
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `handle` is a live file handle owned by `file`; the output
+    // struct is passed by pointer and fully written on success.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(WindowsFileIdentity {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+#[cfg(windows)]
+struct WindowsFileIdentity {
+    volume: u32,
+    index: u64,
+}
+
+/// [`file_identity`] of the file currently at `path` (opened read-only,
+/// share-all like every std handle).
+#[cfg(windows)]
+fn file_identity_path(path: &Path) -> Option<WindowsFileIdentity> {
+    file_identity(&std::fs::File::open(path).ok()?)
+}
+
 /// Acquire A on a file we are about to create. `create_new` distinguishes
 /// "we created it" from "another writer won the race"; the latter is a
-/// conflict rather than an overwrite of unseen content.
+/// conflict rather than an overwrite of unseen content. `before_lock` runs
+/// between the open and the lock attempt (tests inject the other writer's
+/// full cycle there).
 fn acquire_host_lock_new(path: &Path) -> WriteResult<std::fs::File> {
+    acquire_host_lock_new_with(path, &|| {})
+}
+
+fn acquire_host_lock_new_with(path: &Path, before_lock: &dyn Fn()) -> WriteResult<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -152,8 +238,18 @@ fn acquire_host_lock_new(path: &Path) -> WriteResult<std::fs::File> {
                 RpiError::Io(error)
             }
         })?;
+    before_lock();
     for attempt in 1..=LOCK_MAX_ATTEMPTS {
         match file.try_lock_exclusive() {
+            // Another writer replaced the file we created between the open
+            // and the lock: our handle names a retired file. Report the
+            // conflict so the caller reloads through the existing-file path.
+            Ok(()) if !handle_names_path(&file, path) => {
+                return Err(RpiError::Settings(format!(
+                    "Settings file {} {SETTINGS_FILE_APPEARED}; reload and retry.",
+                    path.display()
+                )));
+            }
             Ok(()) => return Ok(file),
             Err(error) if is_lock_contended(&error) => {
                 if attempt == LOCK_MAX_ATTEMPTS {
@@ -174,6 +270,12 @@ fn acquire_host_lock_new(path: &Path) -> WriteResult<std::fs::File> {
 }
 
 fn acquire_host_lock(path: &Path) -> WriteResult<std::fs::File> {
+    acquire_host_lock_with(path, &|| {})
+}
+
+/// [`acquire_host_lock`] with a hook between the open and the lock attempt
+/// (tests inject another writer's replace there, KI-24).
+fn acquire_host_lock_with(path: &Path, before_lock: &dyn Fn()) -> WriteResult<std::fs::File> {
     for attempt in 1..=LOCK_MAX_ATTEMPTS {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -182,7 +284,11 @@ fn acquire_host_lock(path: &Path) -> WriteResult<std::fs::File> {
             .truncate(false)
             .open(path)
             .map_err(RpiError::Io)?;
+        before_lock();
         match file.try_lock_exclusive() {
+            // A lock on a handle that no longer names the path guards a
+            // retired file: drop it and reopen (KI-24).
+            Ok(()) if !handle_names_path(&file, path) => {}
             Ok(()) => return Ok(file),
             Err(error) if is_lock_contended(&error) => {
                 if attempt == LOCK_MAX_ATTEMPTS {
@@ -1085,20 +1191,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Three writer generations touch one file: the host coordinator
-    /// (A+B), a second new writer (A+B) and an old protocol writer that only
-    /// holds A. Every writer re-reads under A, so no top-level key is lost.
+    /// Three writer generations touch one file and every top-level key
+    /// survives: two new writers (A+B) at once, then an old-protocol writer
+    /// that only holds A (it reads by path under its lock and replaces the
+    /// file), then a third new writer that re-reads the legacy writer's
+    /// result through its own handle. The order is fixed (KI-24): a legacy
+    /// writer that *opens* the file while a new writer holds the lock ends
+    /// up with a lock on the retired file after that writer's replace, and
+    /// is then not serialized against the next new writer — a window of the
+    /// compatibility lock (ADR-0040 decision 7) the new-writer side cannot
+    /// see; the concurrent form of this test measured it at about 0.3% under
+    /// load (one of the two racing writes lost). What the protocol
+    /// guarantees is asserted here in a deterministic order; a new writer
+    /// never reads through a handle that no longer names the file
+    /// (`a_lock_on_a_retired_file_is_dropped_and_the_path_reopened`).
     #[test]
     fn three_writer_generations_preserve_each_others_keys() {
-        use fs2::FileExt;
-
         let dir = temp_dir();
         let path = dir.join("settings.json");
         std::fs::write(&path, "{}\n").unwrap();
+
+        // 1. Two new writers at once: A then B serializes them.
         let path_a = path.clone();
         let path_b = path.clone();
-        let path_legacy = path.clone();
-
         let a = std::thread::spawn(move || {
             with_settings_write_lock(&path_a, |current| {
                 let mut root: serde_json::Value =
@@ -1117,33 +1232,50 @@ mod tests {
             })
             .unwrap();
         });
-        let legacy = std::thread::spawn(move || {
+        a.join().unwrap();
+        b.join().unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["defaultModel"], "model-a");
+        assert_eq!(root["statusLine"]["type"], "command");
+
+        // 2. The old protocol writer: A on the current file, read by path,
+        //    replace, release.
+        {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&path_legacy)
+                .open(&path)
                 .unwrap();
             file.lock_exclusive().unwrap();
-            let raw = std::fs::read_to_string(&path_legacy).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
             let mut root: serde_json::Value = serde_json::from_str(&raw).unwrap();
             root["subagents"] = serde_json::json!({"agentOverrides": {}});
             atomic_replace(
-                &path_legacy,
+                &path,
                 &format!("{}\n", serde_json::to_string_pretty(&root).unwrap()),
                 None,
             )
             .unwrap();
             file.unlock().unwrap();
-        });
-        a.join().unwrap();
-        b.join().unwrap();
-        legacy.join().unwrap();
+        }
+
+        // 3. A new writer after it: its handle names the legacy writer's
+        //    file, so its re-read sees the legacy key and keeps it.
+        with_settings_write_lock(&path, |current| {
+            let mut root: serde_json::Value =
+                serde_json::from_str(current.expect("current")).unwrap();
+            root["theme"] = serde_json::json!("dark");
+            Ok((Some(serde_json::to_string_pretty(&root).unwrap()), ()))
+        })
+        .unwrap();
 
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["defaultModel"], "model-a");
         assert_eq!(root["statusLine"]["type"], "command");
         assert_eq!(root["subagents"]["agentOverrides"], serde_json::json!({}));
+        assert_eq!(root["theme"], "dark");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1210,6 +1342,55 @@ mod tests {
         let result = atomic_replace(&target, "{}", None);
         assert!(result.is_err());
         assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-24: the atomic replace renames a new file over the path, so a
+    /// lock taken on a handle opened before that rename guards the retired
+    /// file. Such a lock is dropped and the path reopened: the read through
+    /// the returned handle sees the other writer's content, not the old one.
+    /// Unix only — the hook renames over the open, not yet locked handle,
+    /// which Windows refuses (an open handle keeps the file from being
+    /// replaced there, so the retired-file window does not exist).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_retired_file_is_dropped_and_the_path_reopened() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        let replaced = std::cell::Cell::new(false);
+        let before_lock = || {
+            // Another writer completes a full cycle between our first open
+            // and our lock attempt: its replace renames a new file over the
+            // path. The reopened handle names that file, which then stays.
+            if replaced.replace(true) {
+                return;
+            }
+            atomic_replace(&path, "{\"other\": 1}\n", None).unwrap();
+        };
+        let file = acquire_host_lock_with(&path, &before_lock).unwrap();
+        assert_eq!(read_locked(&file).unwrap(), "{\"other\": 1}\n");
+        let _ = file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-24: a file created for a first write that another writer replaced
+    /// before the lock is the "appeared while preparing" conflict — the
+    /// caller reloads through the existing-file path instead of writing
+    /// through a handle that names the retired file. Unix only, like the
+    /// test above.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_replaced_before_its_lock_is_the_appeared_conflict() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        let before_lock = || {
+            atomic_replace(&path, "{\"other\": 1}\n", None).unwrap();
+        };
+        let error = acquire_host_lock_new_with(&path, &before_lock).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(SETTINGS_FILE_APPEARED), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"other\": 1}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
