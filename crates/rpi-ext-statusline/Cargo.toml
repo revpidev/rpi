@@ -36,13 +36,10 @@ unicode-normalization.workspace = true
 # A+B settings coordination for the /statusline editor (same protocol as the
 # host and subagents writers; ADR-0040).
 fs2.workspace = true
-# KI-27 (N-3a of the rc.4 review): the settings writer resolves the local
-# hostname with `gethostname(2)` first, like the host coordinator and the
-# subagents writer, so all three writers classify each other's leases as
-# same-host (an `/etc/hostname`-only reader disagrees with them wherever the
-# kernel hostname differs from that file or the file is absent, and then
-# never reclaims a dead lease).
-libc.workspace = true
+# A+B settings coordination (ADR-0040): the shared protocol crate — the
+# same implementation the host coordinator and the subagents writer link
+# (KI-24/KI-27; until rc.5 this crate carried a copy that drifted).
+rpi-settings-lock.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Plugin-owned tokio runtime + script
@@ -53,8 +50,8 @@ tracing.workspace = true
 [dev-dependencies]
 rpi-test-env.workspace = true
 # V19-07 FR-F memory report example: `malloc_trim(0)` so the RssAnon deltas
-# reflect the tables a tokenizer retains, not the allocator's free lists
-# (`libc` is a regular dependency since KI-27).
+# reflect the tables a tokenizer retains, not the allocator's free lists.
+libc.workspace = true
 # TE52 joint frames use the host's exact status-line wrap helper (the same
 # function the built-in footer uses). TE53 replaces the usage-side literal
 # with the real typed footer (linking both abi_stable root modules into one

@@ -18,6 +18,7 @@ members = [
     "crates/rpi-ext-todo",
     "crates/rpi-ext-plan-mode",
     "crates/rpi-ext-usage",
+    "crates/rpi-settings-lock",
     "crates/rpi-test-native-plugin",
     "crates/rpi-test-support",
     "crates/rpi-test-env",
@@ -42,6 +43,9 @@ rpi-ext-ask-user-question = { path = "crates/rpi-ext-ask-user-question" }
 rpi-ext-sdk = { path = "crates/rpi-ext-sdk" }
 rpi-ext-smart-fetch = { path = "crates/rpi-ext-smart-fetch" }
 rpi-ext-statusline = { path = "crates/rpi-ext-statusline" }
+# Cross-writer settings-file coordination (ADR-0040): a leaf crate shared by
+# the host and the first-party settings writers (KI-24/KI-27).
+rpi-settings-lock = { path = "crates/rpi-settings-lock" }
 rpi-test-support = { path = "crates/rpi-test-support" }
 # Test-only env-var helpers (edition-2024 unsafe centralization; dev-dep only).
 rpi-test-env = { path = "crates/rpi-test-env" }

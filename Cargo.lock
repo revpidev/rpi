@@ -3338,6 +3338,7 @@ dependencies = [
  "rpi-codemode",
  "rpi-ext-host",
  "rpi-mcp",
+ "rpi-settings-lock",
  "rpi-test-env",
  "rpi-test-support",
  "rpi-tui",
@@ -3561,6 +3562,7 @@ dependencies = [
  "regex",
  "rpi-ext-host",
  "rpi-ext-sdk",
+ "rpi-settings-lock",
  "rpi-test-env",
  "rpi-tui",
  "serde",
@@ -3585,6 +3587,7 @@ dependencies = [
  "rpi-agent",
  "rpi-ai",
  "rpi-ext-host",
+ "rpi-settings-lock",
  "rpi-test-env",
  "serde",
  "serde_json",
@@ -3644,6 +3647,17 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "rpi-settings-lock"
+version = "0.1.10-rc.4"
+dependencies = [
+ "fs2",
+ "libc",
+ "serde",
+ "serde_json",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

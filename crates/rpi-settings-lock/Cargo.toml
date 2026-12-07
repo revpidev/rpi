@@ -1,0 +1,24 @@
+[package]
+name = "rpi-settings-lock"
+description = "Cross-writer settings-file coordination (ADR-0040): the A+B lock protocol, the lease and the atomic replace shared by the host and the first-party settings writers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# A leaf crate on purpose (coding-standards §2.2): the host coordinator, the
+# subagents settings lease and the statusline editor are distributed as
+# separate artifacts (binary + cdylib plugins) and each links this protocol
+# statically; it must not depend on any other workspace crate.
+[dependencies]
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# gethostname(2) and kill(pid, 0): the lease owner's identity and liveness.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# KI-24: the handle identity check of lock A (volume serial and file index
+# of the handle and of the path).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

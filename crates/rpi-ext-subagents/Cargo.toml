@@ -29,6 +29,10 @@ futures.workspace = true
 sha2.workspace = true
 # V18-02 R3.1.3: legacy host A-lock before the settings write lease.
 fs2.workspace = true
+# A+B settings coordination (ADR-0040): the shared protocol crate — the
+# same implementation the host coordinator and the statusline editor link
+# (KI-24/KI-27; until rc.5 this crate carried a copy that drifted).
+rpi-settings-lock.workspace = true
 # V19-03 S17/S28: raw structured_output validation against outputSchema.
 jsonschema.workspace = true
 

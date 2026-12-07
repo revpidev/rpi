@@ -32,6 +32,10 @@ rpi-agent.workspace = true
 rpi-codemode.workspace = true
 rpi-mcp.workspace = true
 rpi-tui.workspace = true
+# Cross-writer settings-file coordination (ADR-0040): the A+B lock protocol
+# behind `core/settings_write.rs`, shared with the first-party settings
+# writers since rc.5 (KI-24/KI-27).
+rpi-settings-lock.workspace = true
 rpi-ext-host.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
