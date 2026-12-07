@@ -58,30 +58,43 @@ pub(crate) fn pid_alive(pid: u64) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        if pid > u32::MAX as u64 {
-            return false;
+        // A live process owned by another user answers ERROR_ACCESS_DENIED;
+        // that is "alive". Every other failure is "no such process": on the
+        // Windows runners a pid that cannot exist does not report the
+        // documented ERROR_INVALID_PARAMETER (rc.5 Windows run 47752309350
+        // failed the dead-owner test under that rule), and treating those
+        // as "alive" left the legacy lease of a crashed writer behind
+        // forever — the Windows half of KI-27. The OS lease lock, not this
+        // probe, is the liveness proof for every lease that has one.
+        match open_process_error(pid) {
+            None | Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED) => true,
+            Some(_) => false,
         }
-        // SAFETY: plain Win32 calls with documented semantics; the handle
-        // returned on success is closed again at once.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
-        if !handle.is_null() {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return true;
-        }
-        // SAFETY: `GetLastError` reads the calling thread's last error.
-        // Only "no such pid" means dead; a live pid owned by someone else
-        // (ERROR_ACCESS_DENIED) or any other failure (quota, protected
-        // process) is "unknown, assume alive" — never a licence to evict.
-        unsafe { GetLastError() == ERROR_INVALID_PARAMETER }
     }
     #[cfg(not(any(unix, windows)))]
     {
         true
     }
+}
+
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` on `pid`: `None` when
+/// the handle was obtained (and closed again), `Some(error)` otherwise.
+#[cfg(windows)]
+fn open_process_error(pid: u64) -> Option<u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid > u32::MAX as u64 {
+        return Some(u32::MAX);
+    }
+    // SAFETY: plain Win32 calls with documented semantics; the handle
+    // returned on success is closed again at once.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+    if !handle.is_null() {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        return None;
+    }
+    // SAFETY: `GetLastError` reads the calling thread's last error.
+    Some(unsafe { GetLastError() })
 }
 
 /// The start time of `pid` (field 22 of `/proc/<pid>/stat`), `None` where
@@ -135,6 +148,22 @@ mod tests {
     fn this_process_is_alive_and_pid_zero_is_not() {
         assert!(pid_alive(std::process::id() as u64));
         assert!(!pid_alive(0));
+    }
+
+    /// A pid that cannot exist is dead on Windows too. The message carries
+    /// the raw `OpenProcess` error so the record shows which code the
+    /// platform reports (not the documented ERROR_INVALID_PARAMETER, 87 —
+    /// see the note in `pid_alive`).
+    #[cfg(windows)]
+    #[test]
+    fn a_pid_that_cannot_exist_is_dead_on_windows() {
+        assert!(!pid_alive(0));
+        assert!(
+            !pid_alive(4_000_000_000),
+            "OpenProcess error for a non-existent pid: {:?}",
+            open_process_error(4_000_000_000)
+        );
+        assert!(pid_alive(std::process::id() as u64));
     }
 
     #[cfg(target_os = "linux")]
