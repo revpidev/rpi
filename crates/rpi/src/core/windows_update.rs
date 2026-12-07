@@ -86,6 +86,15 @@ pub const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// Retries of a rename that fails with a transient sharing violation or
 /// access denial (antivirus scanners, search indexers), design §11.5.
 pub const RENAME_RETRIES: u32 = 5;
+/// Retries of the move that lands a staged extension as a generation. The
+/// staged tree is a freshly written library: a scanner can hold it for a
+/// moment and the preflight child that just loaded it may still be tearing
+/// its image down, and both refuse the directory rename with an access
+/// denial (KI-32: on Windows `rpi update --extensions` placed the first
+/// extension and failed every later one with "could not move the staged …
+/// into place … os error 5"). Fifty to two hundred milliseconds per retry,
+/// about four seconds in total.
+pub const STAGED_RENAME_RETRIES: u32 = 20;
 /// Timeout of the `--verify-extension` preflight child.
 pub const VERIFY_EXTENSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Age after which a leftover extension staging directory counts as garbage.

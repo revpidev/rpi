@@ -184,7 +184,18 @@ pub fn place_generation(
         }
     }
     if !reused {
-        fs.rename(staged_path, &generation).map_err(|error| {
+        // With retries (KI-32): the staged library was written a moment ago
+        // and the preflight child that loaded it has just exited — a scanner
+        // or the image teardown refuses the rename with an access denial for
+        // a while. The pointer flip below retries the same way.
+        super::fs::rename_with_retry(
+            fs,
+            staged_path,
+            &generation,
+            super::STAGED_RENAME_RETRIES,
+            &|duration| fs.retry_sleep(duration),
+        )
+        .map_err(|error| {
             format!(
                 "could not move the staged {name} {version} into place ({}): {error}",
                 generation.display()
@@ -239,7 +250,9 @@ pub fn replace_generation_copy(
     if let Some(parent) = aside.parent() {
         fs.create_dir_all(parent)?;
     }
-    fs.rename(generation, &aside)?;
+    super::fs::rename_with_retry(fs, generation, &aside, super::RENAME_RETRIES, &|duration| {
+        fs.retry_sleep(duration)
+    })?;
     let _ = fs.remove_dir_all(&aside);
     Ok(())
 }
@@ -622,6 +635,60 @@ mod tests {
             leftovers,
             vec!["current.json"],
             "only the intact pointer remains"
+        );
+    }
+
+    /// KI-32: the move of a staged extension into its generation directory
+    /// is refused for a while by a scanner holding the fresh library or by
+    /// the preflight child's image teardown (an access denial, 5, or a
+    /// sharing violation, 32) — it is retried like the pointer flip, with
+    /// the longer staged budget; a refusal that outlasts the budget is the
+    /// same error as before and leaves the staged tree in place.
+    #[test]
+    fn staged_move_retries_transient_refusals_and_gives_up_after_the_budget() {
+        let f = Fixture::new();
+        let staged = f.stage("rpi-todo", "0.2.0", "x");
+        f.fs.fail_with(
+            crate::core::windows_update::fs::FsOp::Rename,
+            "rpi-todo-0.2.0",
+            3,
+            io::Error::from_raw_os_error(5),
+        );
+        place_generation(&*f.fs, &f.root, "rpi-todo", "0.2.0", &staged, &[]).unwrap();
+        assert_eq!(
+            f.fs.sleeps(),
+            vec![
+                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(150),
+            ]
+        );
+        assert!(!staged.exists(), "the staged tree moved");
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("rpi-todo/0.2.0/lib/lib.so")).unwrap(),
+            "x"
+        );
+
+        // A refusal that outlasts the budget (more faults than retries).
+        let staged = f.stage("rpi-todo", "0.3.0", "y");
+        f.fs.fail_with(
+            crate::core::windows_update::fs::FsOp::Rename,
+            "rpi-todo-0.3.0",
+            100,
+            io::Error::from_raw_os_error(5),
+        );
+        let error =
+            place_generation(&*f.fs, &f.root, "rpi-todo", "0.3.0", &staged, &[]).unwrap_err();
+        assert!(
+            error.starts_with("could not move the staged rpi-todo 0.3.0 into place")
+                && error.contains("os error 5"),
+            "{error}"
+        );
+        assert!(staged.exists(), "the staged tree is left in place");
+        let sleeps_after = f.fs.sleeps().len() - 3;
+        assert_eq!(
+            sleeps_after,
+            crate::core::windows_update::STAGED_RENAME_RETRIES as usize
         );
     }
 
