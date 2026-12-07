@@ -3318,7 +3318,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "comrak",
  "flate2",
@@ -3368,7 +3368,7 @@ name = "rpi-agent"
 version = "0.1.10-rc.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "ignore",
  "libc",
@@ -3392,7 +3392,7 @@ version = "0.1.10-rc.6"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "fs2",
  "futures",
@@ -3441,7 +3441,7 @@ name = "rpi-durable"
 version = "0.1.10-rc.6"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "ignore",
  "image",
@@ -3629,7 +3629,7 @@ version = "0.1.10-rc.6"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "libc",
@@ -3690,7 +3690,7 @@ dependencies = [
 name = "rpi-tui"
 version = "0.1.10-rc.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "comrak",
  "crossterm",
  "libc",
