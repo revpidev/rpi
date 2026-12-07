@@ -28,7 +28,7 @@ rpi-ai.workspace = true
 # compiles SQLite into the binary, so the musl static single-file release
 # matrix needs no system library. rusqlite 0.37 caches prepared statements per
 # SQL text (Connection::prepare_cached) shared across transactions (FR-D R4).
-rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
 # [N/A-struct] `diff` package: the jsdiff-compatible Myers diff and unified
 # patch writer are hand-ported (edit-diff.ts consumes `createTwoFilesPatch` and
 # `diffLines`); see `tools/edit_diff.rs` for the FR-C R2 ruling.

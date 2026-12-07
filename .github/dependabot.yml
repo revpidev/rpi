@@ -1,0 +1,32 @@
+version: 2
+# Dependency update configuration (N-4 of the rc.4 overall review, 2026-12-06).
+#
+# Registry dependencies get version-update pull requests (at most three a
+# week); the release line still moves only through reviewed commits and the
+# human-initiated gates (ADR-0042). The upstream pins under external/ are
+# governed by ADR-0051 and are never bumped by a bot: the submodule
+# ecosystem is listed so the dependency graph covers it, with pull requests
+# disabled. Security alerts themselves are a repository setting.
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      cargo-patch:
+        update-types: ["patch", "minor"]
+
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2

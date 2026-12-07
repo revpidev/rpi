@@ -2,7 +2,8 @@
 # Unified fail-fast, diff-aware local quality gate runner for the rpi workspace.
 #
 # Key improvements over ad-hoc gate scripts:
-#   1. Fail-fast ordering: fast static checks (fmt, G15, verify-upstream, clippy)
+#   1. Fail-fast ordering: fast static checks (fmt, G15, verify-upstream,
+#      advisories, clippy)
 #      run BEFORE the test suite and installers, stopping immediately on error
 #      unless --no-fail-fast is passed.
 #   2. Parallel test execution: compiles once with unified `--workspace`
@@ -211,6 +212,32 @@ record_step g15-and-checks "$g15_fail" "$(( $(date +%s) - t0 ))"
 t0=$(date +%s)
 bash scripts/verify-upstream.sh > "$OUT_DIR/verify-upstream.log" 2>&1; rc=$?
 record_step verify-upstream "$rc" "$(( $(date +%s) - t0 ))"
+
+# 3b. Dependency advisories against Cargo.lock (N-4 of the rc.4 review): a
+# release-gate step when cargo-deny is installed (deny.toml holds the
+# unmaintained ignore list), reported as skipped otherwise so a machine
+# without the tool still runs every other gate. Same fallback location as
+# pwsh below.
+DENY_BIN=""
+if command -v cargo-deny >/dev/null 2>&1; then
+    DENY_BIN=$(command -v cargo-deny)
+elif [ -x "$PARENT_ROOT/.v19-cache/cargo-tools/bin/cargo-deny" ]; then
+    DENY_BIN="$PARENT_ROOT/.v19-cache/cargo-tools/bin/cargo-deny"
+fi
+if [ -n "$DENY_BIN" ]; then
+    t0=$(date +%s)
+    # The advisory database is cloned under CARGO_HOME; a shared read-only
+    # cargo home (multi-user machines) gets the per-user one for this step
+    # only, which also keeps the registry cache of the real CARGO_HOME.
+    DENY_ENV=()
+    if [ -n "${CARGO_HOME:-}" ] && [ ! -w "$CARGO_HOME" ]; then
+        DENY_ENV=(env "CARGO_HOME=$HOME/.cargo")
+    fi
+    ${DENY_ENV[@]+"${DENY_ENV[@]}"} "$DENY_BIN" check advisories > "$OUT_DIR/advisories.log" 2>&1; rc=$?
+    record_step advisories "$rc" "$(( $(date +%s) - t0 ))"
+else
+    echo "advisories skipped (cargo-deny not installed)" >> "$OUT_DIR/summary.txt"
+fi
 
 # 4. Clippy BEFORE tests (catches lints/compile errors without waiting for full test run).
 if [ "$RUN_RUST" -eq 1 ]; then

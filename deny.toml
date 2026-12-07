@@ -1,0 +1,29 @@
+# config for cargo-deny (N-4 of the rc.4 overall review, 2026-12-06).
+#
+# Only the `advisories` check is gated: `.github/workflows/audit.yml` runs
+# `cargo deny check advisories` (non-blocking) and the release checklist
+# runs it before tagging. The license, ban (duplicate-version) and source
+# checks are left to cargo-deny's defaults and are not gates: the lockfile
+# carries ~90 semver-split duplicate groups (wasmtime/cranelift, serde,
+# syntect's html5ever stack) that are compile-time cost, not a safety issue.
+
+
+[advisories]
+version = 2
+# A crate with a published yanked version in Cargo.lock is a warning; the
+# lockfile is only ever moved by an explicit `cargo update`.
+yanked = "warn"
+# Report unmaintained notices for every crate in the graph (the default only
+# covers workspace members), so the ignore list below is the complete one.
+unmaintained = "all"
+# Unmaintained crates: informational notices, no fixed version exists, and
+# none of them is a vulnerability. Every entry names the dependency path so
+# a removal upstream lets the entry go.
+ignore = [
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 - via the vendored syntect syntax dump (syntect, syntect-assets)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 - direct dependency (rpi, rpi-agent, rpi-ai timestamps); a replacement is a version-level decision" },
+    { id = "RUSTSEC-2025-0057", reason = "fxhash 0.2.1 - via rpi-ext-smart-fetch (scraper/selectors)" },
+    { id = "RUSTSEC-2024-0014", reason = "generational-arena 0.2.9 - via abi_stable (the native extension ABI)" },
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 - via abi_stable (the native extension ABI)" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11 - via serde_yaml (rpi, rpi-agent YAML settings front matter)" },
+]
