@@ -291,7 +291,13 @@ pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
                 // without owner metadata (that window would look dead).
                 let body = serde_json::to_vec(&owner).unwrap_or_default();
                 if let Err(error) = write_owner_file(&lock_path.join("owner.json"), &body) {
-                    let _ = std::fs::remove_dir_all(&lock_path);
+                    // Remove the directory only while it is still the
+                    // ownerless one we created: a peer can retire an
+                    // ownerless directory that is older than 5 s and place
+                    // its own lease at the path (rc.5 review round 2, N-A).
+                    if read_owner(&lock_path).is_none() {
+                        let _ = std::fs::remove_dir_all(&lock_path);
+                    }
                     return Err(LockError::Io(error));
                 }
                 let lock_file = match create_lease_lock_file(&lock_path) {
@@ -761,6 +767,32 @@ mod tests {
                 .expect("no I/O error"),
             "a free handle is locked"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release whose two renames both fail leaves the directory in place
+    /// instead of removing it by path (rc.5 review P2-2), and the next
+    /// writer reclaims it as a dead lease: the `lease.lock` handle is gone,
+    /// so the OS lock is free. Deterministic on unix by making the parent
+    /// directory read-only for the release.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_that_cannot_rename_leaves_a_reclaimable_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("release-refused");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        let lock = lock_path_of(&path);
+        let guard = acquire_lease(&path).expect("lease");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        drop(guard);
+        assert!(lock.is_dir(), "the lease directory was not removed by path");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The next writer reclaims it: the lock is free, the owner is this
+        // live process (same host), so the directory is retired as dead.
+        let again = acquire_lease(&path).expect("the leftover lease is reclaimed");
+        drop(again);
+        assert!(!lock.exists(), "released normally afterwards");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

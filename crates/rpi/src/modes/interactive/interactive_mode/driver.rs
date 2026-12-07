@@ -218,9 +218,12 @@ mod tests {
         let tmp = crate::modes::interactive::test_support::TempDir::new();
         let path = crash_log_path(tmp.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // A directory where the previous report would be renamed refuses
-        // the rename on every platform.
-        std::fs::create_dir_all(path.with_extension("log.1")).unwrap();
+        // A previous report exists, and a directory sits where it would be
+        // renamed: the rotation is refused on every platform (EISDIR on
+        // Unix, ERROR_ACCESS_DENIED on Windows), not merely skipped.
+        std::fs::write(&path, "previous report\n").unwrap();
+        let refused = path.with_extension("log.1");
+        std::fs::create_dir_all(&refused).unwrap();
         write_crash_log(
             tmp.path(),
             "0.1.10-rc.5",
@@ -231,10 +234,11 @@ mod tests {
             "bt",
         )
         .expect("written despite the refused rotation");
+        assert!(refused.is_dir(), "the refusing directory is untouched");
+        let latest = std::fs::read_to_string(&path).unwrap();
         assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("panic: kept")
+            latest.contains("panic: kept") && !latest.contains("previous report"),
+            "{latest}"
         );
     }
 
