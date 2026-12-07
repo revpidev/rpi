@@ -63,9 +63,11 @@ use fs2::FileExt;
 mod lease;
 mod owner;
 
+pub use lease::LeaseGuard;
+#[cfg(not(windows))]
+use lease::acquire_lease;
 #[cfg(windows)]
 use lease::try_acquire_lease_by;
-pub use lease::{LeaseGuard, acquire_lease};
 pub use owner::hostname;
 
 /// Attempts and spacing of lock A (`fs2` reports a held lock as `WouldBlock`
@@ -406,7 +408,9 @@ pub fn acquire_host_lock_new_with(
 /// of the previous B holder can land inside the attempt), retrying the
 /// whole take-over otherwise. Once both are held with a current handle no
 /// new writer can replace the file (it needs B) and no legacy writer can
-/// (it needs A).
+/// (it needs A). The bounded wait covers the whole take-over on Windows: a
+/// lease that is reclaimed right at the deadline is reported as
+/// [`LockError::LeaseTimeout`] rather than granted, and the caller retries.
 pub fn lock_a_then_b(target: &Path) -> Result<(std::fs::File, LeaseGuard), LockError> {
     lock_both(target, &|| acquire_host_lock(target))
 }
@@ -414,12 +418,21 @@ pub fn lock_a_then_b(target: &Path) -> Result<(std::fs::File, LeaseGuard), LockE
 /// [`lock_a_then_b`] for a first write: lock A is taken with `create_new`
 /// ([`acquire_host_lock_new_with`]), so a file another writer created first
 /// is [`LockError::Appeared`] and the caller reloads through the
-/// existing-file path.
+/// existing-file path. After the first round the file this call created
+/// exists, so the later rounds of the Windows wait lock it like any
+/// existing file instead of reporting their own file as "appeared".
 pub fn lock_new_a_then_b_with(
     target: &Path,
     before_lock: &dyn Fn(),
 ) -> Result<(std::fs::File, LeaseGuard), LockError> {
-    lock_both(target, &|| acquire_host_lock_new_with(target, before_lock))
+    let first = std::cell::Cell::new(true);
+    lock_both(target, &|| {
+        if first.replace(false) {
+            acquire_host_lock_new_with(target, before_lock)
+        } else {
+            acquire_host_lock_with(target, &|| {})
+        }
+    })
 }
 
 fn lock_both(
@@ -714,6 +727,34 @@ mod tests {
         let fresh = dir.join("fresh.json");
         atomic_replace(&fresh, "{}", None).unwrap();
         assert!(file_mode(&fresh).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The platform fact the Windows form of `lock_a_then_b` rests on: a
+    /// same-directory rename replaces a file whose byte range another
+    /// handle holds under `LockFileEx` (std opens with share-delete), so
+    /// the B holder's replace is not refused by a waiter's transient lock
+    /// A. If this ever fails, the Windows orchestration must revisit its
+    /// wait (rc.5 review round 3, N-5).
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_replaces_a_file_another_handle_locks() {
+        let dir = temp_dir("rename-over-lock");
+        let target = dir.join("settings.json");
+        std::fs::write(&target, "{}\n").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target)
+            .unwrap();
+        holder.lock_exclusive().unwrap();
+        atomic_replace(&target, "{\"other\": 1}\n", None).expect("replace over a locked file");
+        let _ = holder.unlock();
+        drop(holder);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"other\": 1}\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

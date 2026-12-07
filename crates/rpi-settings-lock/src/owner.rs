@@ -58,7 +58,7 @@ pub(crate) fn pid_alive(pid: u64) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
@@ -73,7 +73,10 @@ pub(crate) fn pid_alive(pid: u64) -> bool {
             return true;
         }
         // SAFETY: `GetLastError` reads the calling thread's last error.
-        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
+        // Only "no such pid" means dead; a live pid owned by someone else
+        // (ERROR_ACCESS_DENIED) or any other failure (quota, protected
+        // process) is "unknown, assume alive" — never a licence to evict.
+        unsafe { GetLastError() == ERROR_INVALID_PARAMETER }
     }
     #[cfg(not(any(unix, windows)))]
     {

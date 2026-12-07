@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 
 use crate::owner::{hostname, pid_alive, process_start};
-use crate::{LEASE_LOCK_FILE, LEASE_RETRY, LEASE_WAIT, LockError, is_lock_contended};
+use crate::{LEASE_LOCK_FILE, LEASE_RETRY, LockError, is_lock_contended};
 
 /// One lease owner, serialized as `owner.json` (upstream `Owner`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -272,12 +272,13 @@ fn new_token() -> String {
 
 /// Claim the lease beside the resolved `target` (`settings.json`), waiting
 /// at most [`LEASE_WAIT`] for another owner (`withFileLease`,
-/// file-lease.ts). The caller runs its critical section and drops the
-/// guard. Lock A must already be held (module notes: A → B) — through
-/// [`crate::lock_a_then_b`] on Windows, where A must not be held while
-/// waiting.
-pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
-    let deadline = Instant::now() + LEASE_WAIT;
+/// file-lease.ts), while the caller keeps lock A (unix only: there A
+/// covers the replace, so holding it across the wait is right; Windows
+/// waits through [`crate::lock_both`] without A). The caller runs its
+/// critical section and drops the guard.
+#[cfg(any(not(windows), test))]
+pub(crate) fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
+    let deadline = Instant::now() + crate::LEASE_WAIT;
     loop {
         if let Some(guard) = try_acquire_lease_by(target, deadline)? {
             return Ok(guard);
