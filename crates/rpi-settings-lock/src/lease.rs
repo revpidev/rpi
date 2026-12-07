@@ -273,11 +273,40 @@ fn new_token() -> String {
 /// Claim the lease beside the resolved `target` (`settings.json`), waiting
 /// at most [`LEASE_WAIT`] for another owner (`withFileLease`,
 /// file-lease.ts). The caller runs its critical section and drops the
-/// guard. Lock A must already be held (module notes: A → B).
+/// guard. Lock A must already be held (module notes: A → B) — through
+/// [`crate::lock_a_then_b`] on Windows, where A must not be held while
+/// waiting.
 pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
-    let lock_path = PathBuf::from(format!("{}.write-lock", target.display()));
     let deadline = Instant::now() + LEASE_WAIT;
     loop {
+        if let Some(guard) = try_acquire_lease_by(target, deadline)? {
+            return Ok(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LockError::LeaseTimeout {
+                target: target.to_path_buf(),
+            });
+        }
+        std::thread::sleep(remaining.min(LEASE_RETRY));
+    }
+}
+
+/// One lease attempt: create the lease, or reclaim a dead one and create
+/// it (the reclaim paths retry within the attempt, bounded by `deadline`).
+/// `Ok(None)` when a live owner holds the lease — the caller decides how to
+/// wait (holding A on unix, without A on Windows).
+pub(crate) fn try_acquire_lease_by(
+    target: &Path,
+    deadline: Instant,
+) -> Result<Option<LeaseGuard>, LockError> {
+    let lock_path = PathBuf::from(format!("{}.write-lock", target.display()));
+    loop {
+        if Instant::now() >= deadline {
+            return Err(LockError::LeaseTimeout {
+                target: target.to_path_buf(),
+            });
+        }
         let owner = LeaseOwner {
             token: new_token(),
             pid: std::process::id() as u64,
@@ -336,11 +365,11 @@ pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
                     std::thread::sleep(LEASE_RETRY);
                     continue;
                 }
-                return Ok(LeaseGuard {
+                return Ok(Some(LeaseGuard {
                     lock_path,
                     token: owner.token,
                     lock_file: Some(lock_file),
-                });
+                }));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Capture the owner before locking: a peer can retire and
@@ -435,13 +464,8 @@ pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
             }
             Err(error) => return Err(LockError::Io(error)),
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(LockError::LeaseTimeout {
-                target: target.to_path_buf(),
-            });
-        }
-        std::thread::sleep(remaining.min(LEASE_RETRY));
+        // A live (or unknown) owner holds the lease.
+        return Ok(None);
     }
 }
 

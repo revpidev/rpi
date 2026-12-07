@@ -40,11 +40,12 @@ pub fn hostname() -> String {
     }
 }
 
-/// Whether `pid` names a live process. `kill(pid, 0)` is an existence and
-/// permission probe on Unix (EPERM counts as alive); on other platforms the
-/// answer is "unknown, assume alive" — the OS lease lock is the
-/// authoritative liveness proof there, this only protects writers from
-/// legacy leases without one.
+/// Whether `pid` names a live process: `kill(pid, 0)` on Unix (EPERM counts
+/// as alive), `OpenProcess` on Windows (`ERROR_INVALID_PARAMETER` means the
+/// pid is gone, `ERROR_ACCESS_DENIED` means it exists but is not ours).
+/// The OS lease lock is the authoritative liveness proof for every lease
+/// that has one; this only protects writers from legacy leases without
+/// one, which would otherwise never be reclaimed after a crash.
 pub(crate) fn pid_alive(pid: u64) -> bool {
     if pid == 0 {
         return false;
@@ -55,7 +56,26 @@ pub(crate) fn pid_alive(pid: u64) -> bool {
         let result = unsafe { libc::kill(pid as i32, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if pid > u32::MAX as u64 {
+            return false;
+        }
+        // SAFETY: plain Win32 calls with documented semantics; the handle
+        // returned on success is closed again at once.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+        if !handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return true;
+        }
+        // SAFETY: `GetLastError` reads the calling thread's last error.
+        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }

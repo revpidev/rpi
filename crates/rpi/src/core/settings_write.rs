@@ -94,16 +94,18 @@ fn with_settings_write_lock_once<T>(
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(RpiError::Io)?;
         }
-        let host_lock = lock::acquire_host_lock_new_with(&target, &|| {}).map_err(map_error)?;
-        let lease = lock::acquire_lease(&target).map_err(map_error)?;
+        let (host_lock, lease) =
+            lock::lock_new_a_then_b_with(&target, &|| {}).map_err(map_error)?;
         let body = lock::preserve_trailing_newline(None, &next);
         replace_under_locks(&target, &body, None, host_lock)?;
         drop(lease);
         return Ok(value);
     }
 
-    let host_lock = lock::acquire_host_lock(&target).map_err(map_error)?;
-    let lease = lock::acquire_lease(&target).map_err(map_error)?;
+    // A → B through the shared orchestration (on Windows without holding A
+    // while waiting for B, and with the handle re-checked once both are
+    // held), so the read below sees the file this write will replace.
+    let (host_lock, lease) = lock::lock_a_then_b(&target).map_err(map_error)?;
     // Re-read through the A handle: Windows denies a second handle the
     // locked range (module notes of `rpi-settings-lock`, rule 1).
     let raw = match lock::read_locked(&host_lock) {

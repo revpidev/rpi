@@ -118,8 +118,9 @@ pub fn save_status_line(
             .map_err(|error| WriteError::io("creating the settings directory", error))?;
     }
     let existed = target.exists();
-    let host_lock = lock::acquire_host_lock(&target).map_err(WriteError::lock_error)?;
-    let lease = lock::acquire_lease(&target).map_err(WriteError::lock_error)?;
+    // A → B through the shared orchestration (see `rpi_settings_lock::
+    // lock_a_then_b`): the read below sees the file this save replaces.
+    let (host_lock, lease) = lock::lock_a_then_b(&target).map_err(WriteError::lock_error)?;
     let result = (|| {
         // Read through the A handle: Windows denies a second handle the
         // locked range (`ERROR_LOCK_VIOLATION`).

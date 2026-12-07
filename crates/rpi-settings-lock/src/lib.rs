@@ -63,6 +63,8 @@ use fs2::FileExt;
 mod lease;
 mod owner;
 
+#[cfg(windows)]
+use lease::try_acquire_lease_by;
 pub use lease::{LeaseGuard, acquire_lease};
 pub use owner::hostname;
 
@@ -385,6 +387,74 @@ pub fn acquire_host_lock_new_with(
         path: path.to_path_buf(),
         detail: io::Error::new(io::ErrorKind::WouldBlock, "lock held"),
     })
+}
+
+/// Take lock A and lock B in the protocol order on an existing settings
+/// file and hand both to the caller (A first: drop order matters on Windows,
+/// see below). The caller reads through the A handle, writes, then drops B.
+///
+/// On unix A is held while B is waited for: A covers the atomic replace
+/// (rename with the lock held), so a writer that holds A always reads the
+/// file it will replace. On Windows the replace needs A closed first, so A
+/// does not cover another writer's replace: a writer that held A while
+/// waiting for B could be granted B after that replace and read the
+/// retired file through its stale handle — the lost update of KI-24's
+/// shape, found by the Windows test run of rc.5 (47745165824). The Windows
+/// form therefore never holds A while waiting: each attempt takes A, tries
+/// B without waiting and releases A before sleeping; and a writer that
+/// gets both re-checks that its A handle still names the path (the replace
+/// of the previous B holder can land inside the attempt), retrying the
+/// whole take-over otherwise. Once both are held with a current handle no
+/// new writer can replace the file (it needs B) and no legacy writer can
+/// (it needs A).
+pub fn lock_a_then_b(target: &Path) -> Result<(std::fs::File, LeaseGuard), LockError> {
+    lock_both(target, &|| acquire_host_lock(target))
+}
+
+/// [`lock_a_then_b`] for a first write: lock A is taken with `create_new`
+/// ([`acquire_host_lock_new_with`]), so a file another writer created first
+/// is [`LockError::Appeared`] and the caller reloads through the
+/// existing-file path.
+pub fn lock_new_a_then_b_with(
+    target: &Path,
+    before_lock: &dyn Fn(),
+) -> Result<(std::fs::File, LeaseGuard), LockError> {
+    lock_both(target, &|| acquire_host_lock_new_with(target, before_lock))
+}
+
+fn lock_both(
+    target: &Path,
+    acquire_a: &dyn Fn() -> Result<std::fs::File, LockError>,
+) -> Result<(std::fs::File, LeaseGuard), LockError> {
+    #[cfg(not(windows))]
+    {
+        let host_lock = acquire_a()?;
+        let lease = acquire_lease(target)?;
+        Ok((host_lock, lease))
+    }
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + LEASE_WAIT;
+        loop {
+            let host_lock = acquire_a()?;
+            if let Some(lease) = try_acquire_lease_by(target, deadline)? {
+                if handle_names_path(&host_lock, target) {
+                    return Ok((host_lock, lease));
+                }
+                // The previous holder's replace landed inside this attempt:
+                // start over with a handle that names the current file.
+                drop(lease);
+            }
+            drop(host_lock);
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(LockError::LeaseTimeout {
+                    target: target.to_path_buf(),
+                });
+            }
+            std::thread::sleep(remaining.min(LEASE_RETRY));
+        }
+    }
 }
 
 /// Keep the document's trailing-newline state across a rewrite: a file that

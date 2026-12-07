@@ -42,11 +42,7 @@ pub(crate) fn with_settings_file_lease<T>(
     // V18-02 R3.1.3: fixed A(host fs2) → B(`.write-lock`) order. Old host
     // writers hold only A; old subagents hold only B. Holding both in the
     // fixed order is what lets all three generations interleave safely.
-    let mut host_lock = Some(lock::acquire_host_lock(&target).map_err(|error| error.to_string())?);
-    let result = lease_and_run(&target, &mut host_lock, action);
-    if let Some(host_lock) = host_lock.take() {
-        let _ = FileExt::unlock(&host_lock);
-    }
+    let result = lease_and_run(&target, action);
     // A failed first write must not leave the empty file `create(true)` made.
     let failed = !matches!(&result, Ok(Ok(_)));
     if failed && !existed && std::fs::metadata(&target).is_ok_and(|metadata| metadata.len() == 0) {
@@ -55,33 +51,28 @@ pub(crate) fn with_settings_file_lease<T>(
     result?
 }
 
-/// B → re-read through A → the action. The outer `Err` is a lease or read
-/// failure; the inner result is the action's. Windows cannot replace an open
-/// file while the legacy handle is held, so A is unlocked and closed
-/// (`host_lock` is taken) once the content was read and before the action
+/// A → B → re-read through A → the action. The outer `Err` is a lock or
+/// read failure; the inner result is the action's. The locks come from the
+/// shared orchestration (`lock_a_then_b`: on Windows A is not held while B
+/// is waited for, and the A handle is re-checked once both are held), so
+/// the content read here is that of the file this action replaces. Windows
+/// cannot replace an open file while the legacy handle is held, so A is
+/// unlocked and closed once the content was read and before the action
 /// writes; the authoritative B lease stays held (the host coordinator does
 /// the same). Every other platform keeps A across the action.
 fn lease_and_run<T>(
     target: &Path,
-    host_lock: &mut Option<std::fs::File>,
     action: impl FnOnce(&LeasedSettingsFile<'_>) -> Result<T, String>,
 ) -> Result<Result<T, String>, String> {
-    let guard = lock::acquire_lease(target).map_err(|error| error.to_string())?;
+    let (host_lock, guard) = lock::lock_a_then_b(target).map_err(|error| error.to_string())?;
     // Re-read through the A handle: Windows denies a second handle the
     // locked range (module notes, rule 1).
-    let content = lock::read_locked(
-        host_lock
-            .as_ref()
-            .expect("the host lock is held until it is released"),
-    )
-    .map_err(|error| format!("cannot read settings.json: {error}"))?;
+    let content = lock::read_locked(&host_lock)
+        .map_err(|error| format!("cannot read settings.json: {error}"))?;
     #[cfg(windows)]
     {
-        let released = host_lock
-            .take()
-            .expect("the host lock is held until it is released");
-        let _ = FileExt::unlock(&released);
-        drop(released);
+        let _ = FileExt::unlock(&host_lock);
+        drop(host_lock);
     }
     let leased = LeasedSettingsFile {
         target,
@@ -89,6 +80,10 @@ fn lease_and_run<T>(
     };
     let result = action(&leased);
     drop(guard);
+    #[cfg(not(windows))]
+    {
+        let _ = FileExt::unlock(&host_lock);
+    }
     Ok(result)
 }
 
