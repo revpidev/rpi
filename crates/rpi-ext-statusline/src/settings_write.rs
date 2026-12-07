@@ -712,9 +712,34 @@ fn owner_is_dead(owner: &LeaseOwner) -> bool {
     }
 }
 
+/// Local hostname, or `""` when unavailable.
+///
+/// KI-27 (N-3a of the rc.4 review): the kernel hostname is the stable
+/// identity every first-party settings writer shares — the host coordinator
+/// and the subagents writer resolve it with `gethostname(2)` first — so this
+/// writer does the same. An `/etc/hostname`-only reader disagrees with them
+/// wherever the kernel hostname differs from that file or the file is absent
+/// (macOS has none by default), and then each side classifies the other's
+/// lease as foreign and never reclaims it after a crash: every later write
+/// times out until the `.write-lock` directory is deleted by hand. An
+/// exported `$HOSTNAME` or `/etc/hostname` is only a fallback; on Windows
+/// every writer uses `COMPUTERNAME`.
 fn local_hostname() -> String {
     #[cfg(unix)]
     {
+        let mut buffer = [0u8; 256];
+        // Safety: `gethostname` writes at most `buffer.len()` bytes and does
+        // not retain the pointer (POSIX).
+        if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+            let end = buffer
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(buffer.len());
+            let name = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
         if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
             let name = name.trim();
             if !name.is_empty() {
@@ -1009,6 +1034,30 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KI-27 (N-3a): the lease owner's hostname is the kernel hostname —
+    /// the identity the host coordinator and the subagents writer record.
+    /// The pre-fix reader took `/etc/hostname` (or `$HOSTNAME`) only and so
+    /// classified their leases as foreign wherever the two disagree.
+    #[cfg(unix)]
+    #[test]
+    fn local_hostname_is_the_kernel_hostname() {
+        let mut buffer = [0u8; 256];
+        assert_eq!(
+            unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) },
+            0
+        );
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
+        let kernel = String::from_utf8_lossy(&buffer[..end]).trim().to_owned();
+        if kernel.is_empty() {
+            // A host without a kernel hostname falls through to the file.
+            return;
+        }
+        assert_eq!(local_hostname(), kernel);
     }
 
     #[test]
