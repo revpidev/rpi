@@ -27,6 +27,11 @@
 //!   continues unwinding (exit code 101 on `main`) after the hook returns.
 //!   Exiting from the hook would also kill the process on panics in
 //!   unrelated worker threads, which Rust semantics deliberately do not.
+//!   The one worker whose panic must end the process — the render loop, on
+//!   which the UI depends — gets its own boundary in the coding agent
+//!   (`interactive_mode/driver.rs`, KI-28): it catches the panic, reads
+//!   [`take_last_panic_report`] for the crash log and exits through the
+//!   session's shutdown path.
 //! - Rust addition: when the panicking thread holds the `TuiMainScreen` lock
 //!   (mid-render panic), [`restore_terminal`] falls back to a fixed restore
 //!   byte sequence written straight to stdout instead of deadlocking
@@ -35,10 +40,40 @@
 //!   the complete restore sequence and stops rendering over it.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 use crate::tui::TuiStopOptions;
 use crate::tui_handle::TuiHandle;
 use crate::tui_main_screen::TuiMainScreen;
+
+/// The report of the panic the installed hook saw last: the hook info
+/// (message and location) and a backtrace captured on the panicking thread
+/// before it unwinds. Process-global like the hook itself; a consumer
+/// takes it once ([`take_last_panic_report`]) so a later panic is not
+/// reported with an earlier one's stack.
+static LAST_PANIC_REPORT: Mutex<Option<String>> = Mutex::new(None);
+
+fn record_panic_report(panic_info: &std::panic::PanicHookInfo<'_>) {
+    let report = format!(
+        "{panic_info}\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
+    match LAST_PANIC_REPORT.lock() {
+        Ok(mut slot) => *slot = Some(report),
+        Err(poisoned) => *poisoned.into_inner() = Some(report),
+    }
+}
+
+/// The report of the last panic the installed hook saw (message, location,
+/// backtrace), taking it out of the slot; `None` when no hook is installed
+/// or nothing panicked since the last take. The driver boundary of the
+/// coding agent writes it to its crash log.
+pub fn take_last_panic_report() -> Option<String> {
+    match LAST_PANIC_REPORT.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
 
 /// Fixed best-effort restore sequence for the locked-TuiMainScreen fallback in
 /// [`restore_terminal`], mirroring the writes of `TuiMainScreen::stop_internal` +
@@ -119,6 +154,7 @@ pub fn install_panic_hook(tui: &TuiMainScreen) {
     let previous_hook = std::panic::take_hook();
     let tui = tui.clone();
     std::panic::set_hook(Box::new(move |panic_info| {
+        record_panic_report(panic_info);
         restore_terminal(&tui);
         previous_hook(panic_info);
     }));
@@ -133,6 +169,7 @@ pub fn install_panic_hook_for_handle(handle: &TuiHandle) {
     let previous_hook = std::panic::take_hook();
     let handle = handle.clone();
     std::panic::set_hook(Box::new(move |panic_info| {
+        record_panic_report(panic_info);
         restore_terminal_handle(&handle);
         previous_hook(panic_info);
     }));
@@ -347,6 +384,15 @@ mod tests {
             restore_seen.load(Ordering::SeqCst),
             "terminal restore bytes must precede the chained hook output"
         );
+
+        // KI-28: the hook also records the panic for the crash log of the
+        // coding agent's driver boundary; a take hands the report out once.
+        let report = take_last_panic_report().expect("the hook recorded the panic");
+        assert!(
+            report.contains("intentional T11 §8.5 recovery test panic"),
+            "{report}"
+        );
+        assert!(take_last_panic_report().is_none(), "taken once");
 
         // Byte-level assertions on the restore sequence written by
         // `TuiMainScreen::stop_internal` + `ProcessTerminal::stop`.

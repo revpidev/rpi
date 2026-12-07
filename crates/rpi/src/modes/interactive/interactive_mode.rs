@@ -134,11 +134,6 @@ use crate::tools::truncate::TruncationResult;
 /// config name is set, else the app name). Rpi uses `APP_NAME` (ADR-0001).
 const APP_TITLE: &str = "rpi";
 
-/// The TUI driver thread's maximum pump wait: bounds both render latency for
-/// session events and shutdown response time (upstream has no equivalent —
-/// the event loop is always awake; here the driver polls with this cap).
-const DRIVER_PUMP_CAP: Duration = Duration::from_millis(50);
-
 /// Per-frame budget for the UI command drain (rpi#78 A4/0.5). The driver
 /// thread renders and drains in one loop, so a single slow command delays
 /// input and rendering together; foldable/idempotent commands past this budget
@@ -193,6 +188,9 @@ pub(crate) mod answer_channel;
 #[allow(dead_code)]
 pub(crate) mod commands_selectors;
 pub(crate) mod component_registry;
+/// The `rpi-tui-driver` thread: pump/drain loop, the panic boundary that
+/// turns a render panic into a controlled exit (KI-28), the crash log.
+pub(crate) mod driver;
 pub(crate) mod tmux_check;
 pub(crate) mod ui_bridge;
 #[cfg(feature = "v19-benchmark")]
@@ -6732,6 +6730,9 @@ pub struct InteractiveMode {
     flush_rx: watch::Receiver<FlushSignal>,
     driver_stop: Arc<AtomicBool>,
     driver: Option<std::thread::JoinHandle<()>>,
+    /// Filled by the driver thread when it panics (KI-28); read by the run
+    /// loop after the shutdown watch fires, see `driver.rs`.
+    driver_crash: driver::DriverCrashCell,
     /// Theme watcher stop flag + handle (T12-S6; joined in `shutdown`).
     theme_watcher_stop: Arc<AtomicBool>,
     theme_watcher: Option<std::thread::JoinHandle<()>>,
@@ -7050,6 +7051,7 @@ impl InteractiveMode {
             flush_rx,
             driver_stop: Arc::new(AtomicBool::new(false)),
             driver: None,
+            driver_crash: Arc::new(Mutex::new(None)),
             theme_watcher_stop: Arc::new(AtomicBool::new(false)),
             theme_watcher: None,
             git_watcher_stop: Arc::new(AtomicBool::new(false)),
@@ -7520,23 +7522,12 @@ impl InteractiveMode {
         let driver_ui = self.ui.clone();
         let driver_shared = Arc::clone(&self.ui_state);
         let driver_stop = Arc::clone(&self.driver_stop);
-        self.driver = Some(
-            std::thread::Builder::new()
-                .name("rpi-tui-driver".to_string())
-                .spawn(move || {
-                    while !driver_stop.load(Ordering::Relaxed) {
-                        let timeout = match driver_ui.next_deadline() {
-                            Some(deadline) => deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(DRIVER_PUMP_CAP),
-                            None => DRIVER_PUMP_CAP,
-                        };
-                        driver_ui.pump(Some(timeout));
-                        driver_shared.drain_events();
-                    }
-                })
-                .expect("spawn TUI driver thread"),
-        );
+        self.driver = Some(driver::spawn_driver(
+            driver_ui,
+            driver_shared,
+            driver_stop,
+            Arc::clone(&self.driver_crash),
+        ));
         // V19-09 (ADR-0050, Windows): the main loop is up — a confirmation
         // point for the first boot of an applied update.
         #[cfg(windows)]
@@ -7656,6 +7647,17 @@ impl InteractiveMode {
         }
 
         self.shutdown().await;
+        if self.driver_crashed() {
+            // KI-28: a render panic is a crash even though the session was
+            // finalized — Rust's panic exit code, after the terminal restore
+            // and the resume hint, instead of a process that waits forever.
+            crate::process_exit::exit_fatal(101);
+        }
+    }
+
+    /// Whether the driver thread panicked (KI-28, `driver.rs`).
+    fn driver_crashed(&self) -> bool {
+        lock(&self.driver_crash).is_some()
     }
 
     /// Theme controller init (theme-controller.ts:37-45 and 107-135): bind
@@ -7734,6 +7736,13 @@ impl InteractiveMode {
     /// interactive-mode.ts:3510-3522 — the editor submit handler resolves
     /// it; here the TUI driver keeps rendering while this waits).
     async fn next_command(&mut self) -> Option<RunCommand> {
+        // A shutdown signalled while a prompt was in flight (an initial
+        // message in `prompt_or_shutdown`) was consumed there, and a driver
+        // crash ends the loop through the same watch (KI-28): both must end
+        // the loop on the next call, not on the next change of the watch.
+        if *self.shutdown_rx.borrow() || self.driver_crashed() {
+            return None;
+        }
         tokio::select! {
             biased;
             _ = self.shutdown_rx.changed() => None,
@@ -8534,11 +8543,19 @@ impl InteractiveMode {
             .with_terminal(|terminal| terminal.drain_input_blocking(Some(1000), Some(50)));
 
         // T32: stopInteractiveTui applies the fullscreen exit-output logic
-        // (interactive-mode.ts:6393-6396, 779-786 @ ac4ac9eaf).
-        let exit_output = self
-            .session
-            .settings_manager(|s| s.get_fullscreen_exit_output());
-        self.stop_interactive_tui(exit_output);
+        // (interactive-mode.ts:6393-6396, 779-786 @ ac4ac9eaf). A driver
+        // crash (KI-28) skips it: the panic hook already restored the
+        // terminal (the fixed sequence when the renderer lock was held), and
+        // the transcript exit would render the component that panicked again.
+        let driver_crash = lock(&self.driver_crash).clone();
+        if driver_crash.is_some() {
+            self.ui.stop(TuiStopOptions::default());
+        } else {
+            let exit_output = self
+                .session
+                .settings_manager(|s| s.get_fullscreen_exit_output());
+            self.stop_interactive_tui(exit_output);
+        }
 
         self.runtime.dispose().await;
         // `dispose()` only starts killing a running `!` command, which on
@@ -8546,6 +8563,28 @@ impl InteractiveMode {
         // catches a shell spawned after the abort (#11889).
         self.session.kill_tracked_shell_children();
         crate::core::console_signals::mark_console_shutdown_complete();
+
+        if let Some(crash) = driver_crash {
+            // The panic hook's stderr line is above; the report with its
+            // backtrace goes to the crash log, and one line points at it.
+            let report = rpi_tui::recovery::take_last_panic_report();
+            match driver::write_crash_log(
+                &crate::config::get_agent_dir(),
+                VERSION,
+                &crash,
+                report.as_deref().unwrap_or(&crash.message),
+            ) {
+                Ok(path) => eprintln!(
+                    "{APP_NAME}: the TUI render thread panicked ({}); the session was saved. Diagnostics: {}",
+                    crash.message,
+                    path.display()
+                ),
+                Err(error) => eprintln!(
+                    "{APP_NAME}: the TUI render thread panicked ({}); the crash log could not be written ({error}).",
+                    crash.message
+                ),
+            }
+        }
 
         if let Some(resume_command) = format_resume_command(&self.session) {
             // Own line so the command can be selected with a triple-click
@@ -14317,6 +14356,70 @@ mod tests {
 
         // Exit restore: the terminal stop is called (raw mode restored).
         assert!(!terminal.is_started(), "terminal restored on shutdown");
+    }
+
+    /// KI-28 (N-1 of the rc.4 review): a component that panics in `render`
+    /// must end the driver loop with a recorded crash instead of killing the
+    /// thread where it happened. Real path: `TuiHandle::pump` renders the
+    /// root container, the panicking child unwinds through it, the loop
+    /// catches the payload.
+    #[tokio::test]
+    async fn driver_loop_records_a_render_panic_and_stops() {
+        struct PanicOnRender;
+        impl Component for PanicOnRender {
+            fn render(&self, _width: usize) -> Vec<String> {
+                panic!("driver crash test: render panicked");
+            }
+        }
+        let (mode, _terminal, _session) = mode_harness().await;
+        mode.ui.start();
+        mode.ui
+            .add_child(shared_component_from_boxed(Box::new(PanicOnRender)));
+        mode.ui.request_render(true);
+        let crash: driver::DriverCrashCell = Arc::new(Mutex::new(None));
+        let stop = AtomicBool::new(false);
+        let crashed = driver::run_driver_loop(&mode.ui, &mode.ui_state, &stop, &crash);
+        assert!(crashed, "the loop reports the crash");
+        let recorded = lock(&crash).clone().expect("the crash is recorded");
+        assert_eq!(recorded.message, "driver crash test: render panicked");
+        assert!(
+            !stop.load(AtomicOrdering::Relaxed),
+            "the stop flag is not what ended the loop"
+        );
+        // The renderer lock recovered from the panic: the TUI stops cleanly.
+        mode.ui.stop(TuiStopOptions::default());
+    }
+
+    /// KI-28: once the crash is recorded the run loop ends on its next
+    /// command. The signal rides the shutdown watch (the driver sends on it
+    /// so an in-flight prompt aborts like on SIGTERM); a change consumed by
+    /// `prompt_or_shutdown` must not leave the loop running afterwards.
+    #[tokio::test]
+    async fn next_command_ends_the_loop_after_a_driver_crash_or_a_consumed_shutdown() {
+        let (mut mode, _terminal, _session) = mode_harness().await;
+        *lock(&mode.driver_crash) = Some(driver::DriverCrash {
+            message: "boom".into(),
+        });
+        let command = tokio::time::timeout(Duration::from_secs(1), mode.next_command()).await;
+        assert!(
+            command.is_ok_and(|command| command.is_none()),
+            "the loop ends on the recorded crash"
+        );
+
+        let (mut mode, _terminal, _session) = mode_harness().await;
+        mode.ui_state
+            .shutdown_tx
+            .send(true)
+            .expect("signal shutdown");
+        mode.shutdown_rx
+            .changed()
+            .await
+            .expect("consume the change");
+        let command = tokio::time::timeout(Duration::from_secs(1), mode.next_command()).await;
+        assert!(
+            command.is_ok_and(|command| command.is_none()),
+            "the loop ends on a shutdown whose change was already consumed"
+        );
     }
 
     // ---------------------------------------------------------------------
