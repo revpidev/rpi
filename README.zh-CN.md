@@ -9,13 +9,13 @@
 [![Platform: Linux · macOS · Windows](https://img.shields.io/badge/Platform-Linux%C2%B7macOS%C2%B7Windows-lightgrey)]()
 [![Build](https://img.shields.io/github/actions/workflow/status/revpidev/rpi/build.yml)](https://github.com/revpidev/rpi/actions/workflows/build.yml)
 
-Rpi 是一个用 Rust 编写的终端 AI 编程助手，源自 [Pi coding agent](https://github.com/earendil-works/pi)：继承了 Pi 的架构，行为持续与钉死的上游版本对拍验证——当前行为基线为 **Pi v1.7.0**（`fb0fe823`，见 [`UPSTREAM.md`](./UPSTREAM.md)）。rpi 是独立项目，随着两者演进可能出现偏差。编译产出为单个静态二进制，不依赖 Node、Python 或任何运行时。
+Rpi 是一个用 Rust 编写的终端 AI 编程助手，源自 [Pi coding agent](https://github.com/earendil-works/pi)：继承了 Pi 的架构，行为持续与钉死的上游版本对拍验证——当前行为基线为 **Pi v1.7.0**（`fb0fe823`，见 [`UPSTREAM.md`](./UPSTREAM.md)）。rpi 是独立项目，随着两者演进可能出现偏差。编译产出为单个自包含二进制，不依赖 Node、Python 或任何语言运行时。
 
 当前发布线为 **v0.1.9**，即最新稳定版（2026-11-28）。使用下方脚本安装，已有安装用 `rpi update` 更新（见[状态](#状态)）。
 
 ## 特性
 
-- ⚡ **Rust 单二进制** —— 静态链接、无运行时依赖；拷到机器上就能跑，启动毫秒级。
+- ⚡ **Rust 单二进制** —— 自包含、无 Node/Python 运行时依赖；拷到机器上就能跑，启动毫秒级（musl 产物的一小组动态运行时是唯一例外，见安装一节）。
 - 🖥️ **完整的终端体验** —— 多轮对话、流式输出、语法高亮、斜杠命令、Unicode 感知渲染、内联图片、LaTeX 与 Mermaid，以及 regular/fullscreen 两种 TUI 模式。
 - 🛠️ **真正能干活** —— 内置 `read` / `bash` / `edit` / `write` 工具（另有可选的 `grep` / `find` / `ls`），长对话自动压缩上下文，会话可导出 HTML 或生成分享链接。
 - 🧰 **内建 agent 能力** —— `codemode`（在沙箱中运行 JavaScript，组合工具与非 LLM 模型）、`tool_search`（BM25 工具发现）、内建 MCP 客户端（stdio 与 streamable HTTP，支持 OAuth）。

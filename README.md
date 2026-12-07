@@ -9,13 +9,13 @@
 [![Platform: Linux · macOS · Windows](https://img.shields.io/badge/Platform-Linux%C2%B7macOS%C2%B7Windows-lightgrey)]()
 [![Build](https://img.shields.io/github/actions/workflow/status/revpidev/rpi/build.yml)](https://github.com/revpidev/rpi/actions/workflows/build.yml)
 
-Rpi is a terminal AI coding agent written in Rust, derived from the [Pi coding agent](https://github.com/earendil-works/pi). It inherits Pi's architecture, and behavior is continuously verified against a pinned upstream release — the current behavioral baseline is **Pi v1.7.0** (`fb0fe823`, see [`UPSTREAM.md`](./UPSTREAM.md)). Rpi is an independent project and may diverge from Pi as both evolve. It compiles to a single static binary with no Node, Python, or other runtime dependency.
+Rpi is a terminal AI coding agent written in Rust, derived from the [Pi coding agent](https://github.com/earendil-works/pi). It inherits Pi's architecture, and behavior is continuously verified against a pinned upstream release — the current behavioral baseline is **Pi v1.7.0** (`fb0fe823`, see [`UPSTREAM.md`](./UPSTREAM.md)). Rpi is an independent project and may diverge from Pi as both evolve. It compiles to a single self-contained binary with no Node, Python, or other language runtime dependency.
 
 The current release line is **v0.1.9**, the latest stable release (2026-11-28). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
 
 ## Highlights
 
-- ⚡ **Single Rust binary** — statically linked, no runtime required; copy it to any machine and it starts in milliseconds.
+- ⚡ **Single Rust binary** — self-contained, no Node or Python runtime; copy it to any machine and it starts in milliseconds (the musl builds' small dynamic runtime is the one exception, see Install).
 - 🖥️ **A complete terminal experience** — multi-turn conversation, streaming output, syntax highlighting, slash commands, Unicode-aware rendering, inline images, LaTeX and Mermaid, and regular/fullscreen TUI modes.
 - 🛠️ **Gets real work done** — built-in `read` / `bash` / `edit` / `write` tools (plus optional `grep` / `find` / `ls`), long-conversation context compaction, HTML session export, and share links.
 - 🧰 **Built-in agent surfaces** — `codemode` (sandboxed JavaScript that composes tools and non-LLM models), `tool_search` (BM25 tool discovery), and a built-in MCP client for stdio and streamable-HTTP servers with OAuth.
