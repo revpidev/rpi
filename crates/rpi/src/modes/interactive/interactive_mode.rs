@@ -8567,12 +8567,11 @@ impl InteractiveMode {
         if let Some(crash) = driver_crash {
             // The panic hook's stderr line is above; the report with its
             // backtrace goes to the crash log, and one line points at it.
-            let report = rpi_tui::recovery::take_last_panic_report();
             match driver::write_crash_log(
                 &crate::config::get_agent_dir(),
                 VERSION,
                 &crash,
-                report.as_deref().unwrap_or(&crash.message),
+                crash.log_body(),
             ) {
                 Ok(path) => eprintln!(
                     "{APP_NAME}: the TUI render thread panicked ({}); the session was saved. Diagnostics: {}",

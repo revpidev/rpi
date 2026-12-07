@@ -76,11 +76,12 @@ impl Drop for LeaseGuard {
         if renamed {
             // The released path is ours alone; no new owner can appear there.
             let _ = std::fs::remove_dir_all(&released);
-        } else if read_owner(&self.lock_path).is_some_and(|owner| owner.token == self.token) {
-            // Rename failed (e.g. a Windows handle); only remove the original
-            // path while it still carries our token.
-            let _ = std::fs::remove_dir_all(&self.lock_path);
         }
+        // When both rename attempts fail the directory stays where it is.
+        // It is not removed by path: between reading our token and the
+        // removal a peer could have retired it and placed its own lease
+        // there (rc.5 review P2-2), and a directory whose `lease.lock` is
+        // free is reclaimed by the next writer as a dead lease anyway.
     }
 }
 
@@ -153,7 +154,8 @@ fn try_claim_lease_lock(lock_path: &Path) -> io::Result<LeaseLockState> {
     }
 }
 
-fn create_lease_lock(lock_path: &Path) -> io::Result<std::fs::File> {
+/// `lease.lock` itself: `create_new` (0o600 on unix), not yet locked.
+fn create_lease_lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -161,9 +163,24 @@ fn create_lease_lock(lock_path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(lock_path.join(LEASE_LOCK_FILE))?;
-    file.try_lock_exclusive()?;
-    Ok(file)
+    options.open(lock_path.join(LEASE_LOCK_FILE))
+}
+
+/// Take the exclusive lock on `file`, retrying while contended until
+/// `deadline`; `Ok(false)` when the deadline passed first.
+fn lock_exclusive_by(file: &std::fs::File, deadline: Instant) -> io::Result<bool> {
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(true),
+            Err(error) if is_lock_contended(&error) => {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(LEASE_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// `fs.mkdirSync(lockPath, {mode: 0o700})` — a private lock directory; the
@@ -277,26 +294,38 @@ pub fn acquire_lease(target: &Path) -> Result<LeaseGuard, LockError> {
                     let _ = std::fs::remove_dir_all(&lock_path);
                     return Err(LockError::Io(error));
                 }
-                let lock_file = match create_lease_lock(&lock_path) {
+                let lock_file = match create_lease_lock_file(&lock_path) {
                     Ok(file) => file,
                     Err(error) => {
-                        // A peer may have claimed the unlocked create window
-                        // and now owns this path; remove only our own dir and
-                        // otherwise wait/retry like a contention miss.
-                        if read_owner(&lock_path)
-                            .is_some_and(|current| current.token == owner.token)
-                        {
-                            let _ = std::fs::remove_dir_all(&lock_path);
-                            return Err(LockError::Io(error));
-                        }
-                        std::thread::sleep(LEASE_RETRY);
-                        continue;
+                        // A plain I/O failure inside the directory we just
+                        // created: no peer can have put a file there (a
+                        // directory without `lease.lock` is a live legacy
+                        // lease to every peer while this pid lives), so the
+                        // directory is ours to remove before reporting.
+                        let _ = std::fs::remove_dir_all(&lock_path);
+                        return Err(LockError::Io(error));
                     }
                 };
-                // Re-verify after locking: between `create_new` and
-                // `try_lock_exclusive` the file exists unlocked, so a peer
-                // can legitimately classify us as dead and retire the dir.
-                if !read_owner(&lock_path).is_some_and(|current| current.token == owner.token) {
+                // Lock it on the same handle. Between `create_new` and the
+                // lock the file exists unlocked, so a peer can open it,
+                // take the lock and legitimately classify this directory as
+                // dead and retire it; the lock is therefore retried here
+                // instead of touching the directory by path, and the
+                // re-verification below decides whether this lease is still
+                // ours (rc.5 review P2-2: a path-based cleanup could hit a
+                // peer's replacement lease).
+                let locked = match lock_exclusive_by(&lock_file, deadline) {
+                    Ok(locked) => locked,
+                    Err(error) => {
+                        // Not contention: report. The directory is left in
+                        // place; its `lease.lock` is unlocked, so the next
+                        // writer (this one included) reclaims it as dead.
+                        return Err(LockError::Io(error));
+                    }
+                };
+                if !locked
+                    || !read_owner(&lock_path).is_some_and(|current| current.token == owner.token)
+                {
                     drop(lock_file);
                     std::thread::sleep(LEASE_RETRY);
                     continue;
@@ -700,6 +729,38 @@ mod tests {
             0o600
         );
         drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lock retry on the fresh `lease.lock` handle (rc.5 review P2-2):
+    /// a handle another process holds makes the retry give up at the
+    /// deadline; a free one is locked.
+    #[test]
+    fn lock_exclusive_by_gives_up_at_the_deadline_and_locks_a_free_handle() {
+        let dir = temp_dir("lock-by");
+        let path = dir.join("lease.lock");
+        let ours = create_lease_lock_file(&dir).expect("create");
+        let theirs = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        theirs.lock_exclusive().unwrap();
+        let started = Instant::now();
+        let locked = lock_exclusive_by(&ours, Instant::now() + Duration::from_millis(60))
+            .expect("no I/O error");
+        assert!(!locked, "a held lock is not taken");
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "it waited for the deadline"
+        );
+        let _ = FileExt::unlock(&theirs);
+        drop(theirs);
+        assert!(
+            lock_exclusive_by(&ours, Instant::now() + Duration::from_secs(1))
+                .expect("no I/O error"),
+            "a free handle is locked"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

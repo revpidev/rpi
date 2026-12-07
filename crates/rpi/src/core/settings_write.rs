@@ -338,8 +338,9 @@ mod tests {
     /// Three writer generations touch one file and every top-level key
     /// survives: two new writers (A+B) at once, then an old-protocol writer
     /// that only holds A (it reads by path under its lock and replaces the
-    /// file), then a third new writer that re-reads the legacy writer's
-    /// result through its own handle. The order is fixed (KI-24): a legacy
+    /// file — a second handle cannot read the locked range on Windows, so
+    /// the legacy step is Unix only), then a third new writer that re-reads
+    /// the legacy writer's result through its own handle. The order is fixed (KI-24): a legacy
     /// writer that *opens* the file while a new writer holds the lock ends
     /// up with a lock on the retired file after that writer's replace, and
     /// is then not serialized against the next new writer — a window of the
@@ -350,6 +351,7 @@ mod tests {
     /// never reads through a handle that no longer names the file
     /// (`a_lock_on_a_retired_file_is_dropped_and_the_path_reopened` in
     /// `rpi-settings-lock`).
+    #[cfg(unix)]
     #[test]
     fn three_writer_generations_preserve_each_others_keys() {
         let dir = temp_dir();
@@ -498,6 +500,35 @@ mod tests {
             panic!("the appeared conflict is a Settings failure");
         };
         assert!(message.contains(SETTINGS_FILE_APPEARED), "{message}");
+    }
+
+    /// KI-27: a dead lease another first-party writer (the statusline
+    /// editor, the subagents lease) leaves behind names the kernel hostname
+    /// — the identity this coordinator records too — so it is same-host
+    /// here and the coordinated write reclaims it instead of timing out.
+    #[test]
+    fn a_dead_lease_of_another_first_party_writer_is_reclaimed_by_the_coordinator() {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}\n").unwrap();
+        let lock = PathBuf::from(format!("{}.write-lock", path.display()));
+        std::fs::create_dir_all(&lock).unwrap();
+        let owner = serde_json::json!({
+            "token": "crashed-editor",
+            "pid": std::process::id(),
+            "hostname": lock::hostname(),
+        });
+        std::fs::write(lock.join("owner.json"), owner.to_string()).unwrap();
+        std::fs::write(lock.join(lock::LEASE_LOCK_FILE), b"").unwrap();
+        with_settings_write_lock(&path, |_current| {
+            Ok((Some("{\n  \"defaultModel\": \"m\"\n}".to_owned()), ()))
+        })
+        .expect("a dead same-host lease is reclaimed");
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["defaultModel"], "m");
+        assert!(!lock.exists(), "released");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Releasing a live lease renames the directory aside on every platform

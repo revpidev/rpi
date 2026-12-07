@@ -5663,6 +5663,7 @@ async fn next_command_ends_the_loop_after_a_driver_crash_or_a_consumed_shutdown(
     let (mut mode, _terminal, _session) = mode_harness().await;
     *lock(&mode.driver_crash) = Some(driver::DriverCrash {
         message: "boom".into(),
+        report: None,
     });
     let command = tokio::time::timeout(Duration::from_secs(1), mode.next_command()).await;
     assert!(

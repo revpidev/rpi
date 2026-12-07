@@ -88,6 +88,7 @@ it is in scope.
 | `crates/rpi-durable` | Experimental durable storage/runtime stack; **not** on the default CLI path (no dependency from `crates/rpi`) |
 | `crates/rpi-ext-*` | Seven first-party L0 extension crates shipped as `.rpix` — **lockstep** with the workspace version (`version.workspace = true`) |
 | `crates/rpi-ext-host` / `rpi-ext-sdk` | Extension host ABI and SDK used by plugins (L1 Wasm + L0 native dynamic libraries) |
+| `crates/rpi-settings-lock` | Leaf crate for the cross-writer settings-file protocol (ADR-0040 A+B locks, lease, atomic replace); linked by `crates/rpi` and the two settings-writing plugins |
 | `crates/rpi-test-*` | Faux provider, test-environment helpers, and the native-plugin fixture |
 | `external/` | **Pinned, read-only upstream references** (git submodules): `pi` (gold standard), `pi-subagents`, `agent-smart-fetch`, `rpiv-mono`. Never commit changes inside `external/`. |
 | `vendor/syntect` | Patched fork of syntect (visibility patches for the build-time grammar rewrite, issue #47). Any new patch must be documented in `vendor/syntect/PATCHES.md`. |

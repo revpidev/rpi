@@ -44,11 +44,21 @@ pub(super) const DRIVER_PUMP_CAP: Duration = Duration::from_millis(50);
 /// The name of the crash log under `<agent dir>/logs/`.
 pub(super) const CRASH_LOG_FILE: &str = "rpi-crash.log";
 
-/// A driver panic as the run loop sees it: the message and nothing else
-/// (the location is in the panic hook's stderr output and in the log).
+/// A driver panic as the run loop sees it: the message, and the report the
+/// panic hook recorded on the panicking thread (message, location and a
+/// backtrace) when a hook is installed — taken right after the catch, so a
+/// later panic on another thread cannot be reported under this message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DriverCrash {
     pub(super) message: String,
+    pub(super) report: Option<String>,
+}
+
+impl DriverCrash {
+    /// The text for the crash log: the hook's report, else the message.
+    pub(super) fn log_body(&self) -> &str {
+        self.report.as_deref().unwrap_or(&self.message)
+    }
 }
 
 /// The cell the driver thread fills on its crash; the run loop reads it
@@ -106,6 +116,7 @@ pub(super) fn run_driver_loop(
         if let Err(payload) = pump_once(ui, shared, next_wait(ui)) {
             *lock(crash) = Some(DriverCrash {
                 message: panic_message(payload.as_ref()),
+                report: rpi_tui::recovery::take_last_panic_report(),
             });
             return true;
         }
@@ -134,14 +145,15 @@ pub(super) fn spawn_driver(
 }
 
 /// Where the crash log goes: `<agent dir>/logs/rpi-crash.log` (the
-/// `logs/` directory the Windows update log already uses), created on
+/// `logs/` directory `rpi.log` is written to, `core/logging.rs`), created on
 /// demand.
 pub(super) fn crash_log_path(agent_dir: &Path) -> PathBuf {
     agent_dir.join("logs").join(CRASH_LOG_FILE)
 }
 
-/// Write the crash report, keeping the previous one as `rpi-crash.log.1`.
-/// Every failure is returned to the caller, which only reports it.
+/// Write the crash report, keeping the previous one as `rpi-crash.log.1`
+/// when that rotation is possible. Every failure is returned to the caller,
+/// which only reports it.
 pub(super) fn write_crash_log(
     agent_dir: &Path,
     version: &str,
@@ -152,10 +164,16 @@ pub(super) fn write_crash_log(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Keep the previous report as `rpi-crash.log.1`. When that rotation is
+    // refused (Windows: the `.1` file is open without share-delete), the
+    // new report is still written — over the old one, which is better than
+    // losing the report of the crash that is being handled (rc.5 review
+    // P2-9).
     let previous = path.with_extension("log.1");
     match std::fs::rename(&path, &previous) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) if path.exists() => {}
         Err(error) => return Err(error),
     }
     let mut body = format!(
@@ -193,6 +211,33 @@ mod tests {
         assert_eq!(panic_message(other.as_ref()), "unknown panic payload");
     }
 
+    /// rc.5 review P2-9: when the rotation to `.log.1` is refused, the new
+    /// report is still written (over the old one) instead of being lost.
+    #[test]
+    fn crash_log_is_written_even_when_the_rotation_is_refused() {
+        let tmp = crate::modes::interactive::test_support::TempDir::new();
+        let path = crash_log_path(tmp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A directory where the previous report would be renamed refuses
+        // the rename on every platform.
+        std::fs::create_dir_all(path.with_extension("log.1")).unwrap();
+        write_crash_log(
+            tmp.path(),
+            "0.1.10-rc.5",
+            &DriverCrash {
+                message: "kept".into(),
+                report: None,
+            },
+            "bt",
+        )
+        .expect("written despite the refused rotation");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("panic: kept")
+        );
+    }
+
     #[test]
     fn crash_log_keeps_the_previous_report_and_names_the_agent_logs_dir() {
         let tmp = crate::modes::interactive::test_support::TempDir::new();
@@ -202,6 +247,7 @@ mod tests {
             "0.1.10-rc.5",
             &DriverCrash {
                 message: "one".into(),
+                report: None,
             },
             "bt-1",
         )
@@ -213,6 +259,7 @@ mod tests {
             "0.1.10-rc.5",
             &DriverCrash {
                 message: "two".into(),
+                report: None,
             },
             "bt-2",
         )
