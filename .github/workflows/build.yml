@@ -35,7 +35,7 @@ jobs:
       - name: Install MSRV toolchain
         uses: dtolnay/rust-toolchain@1.95.0
 
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: . -> target
           key: msrv-1.95
@@ -147,7 +147,7 @@ jobs:
             | tar -xz -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: . -> target
           key: ${{ matrix.target }}
