@@ -43,4 +43,4 @@ jobs:
         run: cargo install cargo-deny --locked
 
       - name: Check advisories against Cargo.lock
-        run: cargo deny check advisories
+        run: cargo deny check advisories --locked

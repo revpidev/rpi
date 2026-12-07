@@ -71,6 +71,14 @@ jobs:
         run: cargo check -p rpi-durable --lib --locked 2>&1 | Tee-Object -FilePath check-durable.log; exit $LASTEXITCODE
         shell: pwsh
 
+      # KI-29 (rc.5): rusqlite moved 0.37 -> 0.41 (libsqlite3-sys 0.39.1,
+      # bundled SQLite 3.54.1) with the `cache` feature keeping the
+      # prepared-statement cache; the SQLite-backed storage tests run on a
+      # real Windows toolchain.
+      - name: Test rpi-durable SQLite storage on Windows (KI-29)
+        run: cargo test -p rpi-durable --lib --locked -- sqlite 2>&1 | Tee-Object -FilePath tests-durable-sqlite.log; exit $LASTEXITCODE
+        shell: pwsh
+
       # The native-plugin fixture is the non-system DLL the loaded-library
       # probe renames under (a system DLL is a "known DLL" the loader may
       # map from its original path regardless of the path handed to it).
@@ -132,7 +140,19 @@ jobs:
           $rcUpdate = $LASTEXITCODE
           cargo test -p rpi --test extension_host_w7_test --locked 2>&1 | Tee-Object -FilePath tests-extension-host.log
           $rcExtensionHost = $LASTEXITCODE
-          if ($rcExtHost -ne 0 -or $rcUpdate -ne 0 -or $rcExtensionHost -ne 0) { exit 1 }
+          # KI-27 (rc.5): the shared settings-lock protocol and its two plugin
+          # entry points on a real Windows toolchain. The handle identity
+          # check, the rename-after-close release and the COMPUTERNAME owner
+          # identity are cfg(windows) code that the Linux gates only
+          # compile-check; these tests assert it (error 33 on the locked
+          # range, the retired-lease rename with the handle open).
+          cargo test -p rpi-settings-lock --locked 2>&1 | Tee-Object -FilePath tests-settings-lock.log
+          $rcSettingsLock = $LASTEXITCODE
+          cargo test -p rpi-ext-statusline --lib --locked -- settings_write 2>&1 | Tee-Object -FilePath tests-statusline-settings.log
+          $rcStatusline = $LASTEXITCODE
+          cargo test -p rpi-ext-subagents --lib --locked -- settings_lease 2>&1 | Tee-Object -FilePath tests-subagents-settings.log
+          $rcSubagents = $LASTEXITCODE
+          if ($rcExtHost -ne 0 -or $rcUpdate -ne 0 -or $rcExtensionHost -ne 0 -or $rcSettingsLock -ne 0 -or $rcStatusline -ne 0 -or $rcSubagents -ne 0) { exit 1 }
           exit 0
 
       # The installer suites exercise install.ps1 against a fake Release with
