@@ -1,5 +1,5 @@
 //! Local execution environment (port of `packages/durable/src/env/node.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The environment resolves paths against its `cwd`, runs commands through the
 //! system shell (or directly from an argv), streams decoded output to the

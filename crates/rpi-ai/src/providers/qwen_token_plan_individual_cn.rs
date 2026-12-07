@@ -1,5 +1,5 @@
 //! Port of `packages/ai/src/providers/qwen-token-plan-individual-cn.ts` @ pi
-//! v1.5.2 (`b4afdddf`).
+//! v1.7.0 (`fb0fe823`; first ported @ v1.5.2 `b4afdddf`).
 
 use std::sync::Arc;
 

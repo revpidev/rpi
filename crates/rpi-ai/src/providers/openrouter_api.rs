@@ -1,7 +1,7 @@
 //! OpenRouter `/models/user` response types and pricing conversion.
 //!
-//! Port of `packages/ai/src/providers/openrouter-api.ts` @ pi 1.5.2
-//! (b4afdddf, ee409a85f).
+//! Port of `packages/ai/src/providers/openrouter-api.ts` @ pi v1.7.0
+//! (fb0fe823; first ported @ pi 1.5.2, b4afdddf, ee409a85f).
 
 use serde::Deserialize;
 

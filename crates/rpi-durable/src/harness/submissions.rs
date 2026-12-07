@@ -1,5 +1,6 @@
 //! Durable submission admission, waits, and withdrawal (port of
-//! `packages/durable/src/harness/submissions.ts` @ `b4afdddf`).
+//! `packages/durable/src/harness/submissions.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! A submission is the durable hand-off between a host and a conversation: an
 //! *input* may start a run, a *write* appends a passive entry. Admission is one

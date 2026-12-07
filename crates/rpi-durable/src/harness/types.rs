@@ -1,5 +1,5 @@
 //! Harness type surface (port of `packages/durable/src/harness/types.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! This module mirrors the upstream harness type surface as Rust data types and
 //! seam traits. Upstream expresses most of it as TypeScript interfaces; the Rust

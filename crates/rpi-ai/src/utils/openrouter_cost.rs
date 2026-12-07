@@ -1,5 +1,5 @@
 //! Port of `packages/ai/src/utils/openrouter-cost.ts` @ pi v1.5.2
-//! (`b4afdddf`).
+//! (`fb0fe823`; first ported @ `b4afdddf`).
 
 use serde_json::Value;
 

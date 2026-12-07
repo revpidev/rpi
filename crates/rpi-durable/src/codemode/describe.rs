@@ -1,5 +1,6 @@
 //! What the model reads about code mode (port of
-//! `packages/durable/src/codemode/describe.ts` @ `b4afdddf`).
+//! `packages/durable/src/codemode/describe.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The module carries the fixed tool description, the deterministic
 //! TypeScript-style declaration rendering used by the `codemode` prompt

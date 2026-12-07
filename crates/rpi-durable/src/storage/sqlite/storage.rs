@@ -1,5 +1,6 @@
 //! Portable SQLite implementation of the storage contract
-//! (port of `src/storage/sqlite/storage.ts` @ `b4afdddf`).
+//! (port of `src/storage/sqlite/storage.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};

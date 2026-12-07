@@ -1,5 +1,5 @@
 //! Built-in live conversation state (port of `packages/durable/src/harness/live.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The `pi.live` document carries run control (`run`), the current generation's
 //! presentation, the current tool round, and live compaction statuses. Its

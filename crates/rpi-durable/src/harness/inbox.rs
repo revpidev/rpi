@@ -1,5 +1,6 @@
 //! Submission inbox and boundary placement (port of
-//! `packages/durable/src/harness/inbox.ts` @ `b4afdddf`).
+//! `packages/durable/src/harness/inbox.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The `pi.inbox` document is one conversation's ordered queue of submissions
 //! waiting for a boundary. A *boundary* is prepared (table reads) at the start

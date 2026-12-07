@@ -1,5 +1,5 @@
 //! Transaction staging (port of `packages/durable/src/session/transaction.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! A [`Transaction`] stages table writes and document incarnations while the
 //! session mutation line is held. The callback settles once; `settle_success`

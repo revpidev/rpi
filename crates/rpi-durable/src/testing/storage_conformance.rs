@@ -1,5 +1,6 @@
 //! Shared storage conformance suite, ported from
-//! `src/testing/storage-conformance.ts` @ `b4afdddf` (runner-independent
+//! `src/testing/storage-conformance.ts` @ `fb0fe823`
+//! (v1.7.0; first ported @ `b4afdddf`, v1.5.2) (runner-independent
 //! cases).
 //!
 //! The upstream `describe`/`expect`/`it` runner injection maps to a Rust case

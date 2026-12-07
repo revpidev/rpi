@@ -1,5 +1,6 @@
 //! Built-in generation task (port of
-//! `packages/durable/src/harness/generation.ts` @ `b4afdddf`).
+//! `packages/durable/src/harness/generation.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The generation task prepares the positional system prompt and tool loadout,
 //! requests or classifies the model response, retries retryable failures, and

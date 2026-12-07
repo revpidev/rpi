@@ -1,5 +1,6 @@
 //! MCP tool adaptation (port of
-//! `packages/coding-agent/src/extensions/mcp/tools.ts` @ b4afdddf).
+//! `packages/coding-agent/src/extensions/mcp/tools.ts` @ fb0fe823,
+//! v1.7.0; first ported @ b4afdddf, v1.5.2).
 //!
 //! Results map onto the model-facing content (text and images). Text over
 //! 20 KB keeps its start and end with the middle cut out, and the full text

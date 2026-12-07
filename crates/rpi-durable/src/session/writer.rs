@@ -1,5 +1,6 @@
 //! Group-commit Writer (port of `packages/durable/src/session/writer.ts`
-//! @ `b4afdddf`). Storage runs off the mutation line; adoption and publication
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
+//! Storage runs off the mutation line; adoption and publication
 //! run here in admission order without reacquiring that line.
 
 use std::collections::{HashMap, VecDeque};

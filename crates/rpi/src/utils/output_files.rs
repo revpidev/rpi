@@ -1,7 +1,8 @@
 //! Output files: files rpi writes so the model can use output it was not
 //! shown in full, such as the full text of truncated tool output, binary MCP
 //! resources, and images shown by codemode scripts (port of
-//! `packages/coding-agent/src/utils/output-files.ts` @ b4afdddf).
+//! `packages/coding-agent/src/utils/output-files.ts` @ fb0fe823,
+//! v1.7.0; first ported @ b4afdddf, v1.5.2).
 //!
 //! Every output file is created here, so where they are stored can change in
 //! one place. Today they go to the OS temp directory.

@@ -1,5 +1,6 @@
 //! Task scheduler of one Harness (port of
-//! `packages/durable/src/harness/scheduler.ts` @ `b4afdddf`).
+//! `packages/durable/src/harness/scheduler.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! [`TaskScheduler`] mirrors every committed non-terminal task (`pending`,
 //! `running`, `waiting`, `completing`) in memory; the synchronous commit

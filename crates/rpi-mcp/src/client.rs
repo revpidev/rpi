@@ -1,6 +1,7 @@
 //! The MCP client session (port of `packages/mcp/src/client.ts` @
-//! b4afdddf): initialize handshake, request/notification dispatching,
-//! paginated listings, tool calls, progress and cancellation handling.
+//! `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2): initialize
+//! handshake, request/notification dispatching, paginated listings, tool
+//! calls, progress and cancellation handling.
 //!
 //! The client is always used through an `Arc` (like the upstream runtime
 //! holds one client per server): detached timeout/abort/cancellation tasks

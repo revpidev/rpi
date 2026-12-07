@@ -1,6 +1,7 @@
 //! Durable code mode: a tool that runs a host-provided deterministic sandbox
 //! whose nested tool calls survive a restart (port of
-//! `packages/durable/src/codemode/codemode.ts` @ `b4afdddf`).
+//! `packages/durable/src/codemode/codemode.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The sandbox is the host's: rpi supplies the durable half. A run stores its
 //! start data in `pi.codemode.run` before the sandbox starts, the host's start

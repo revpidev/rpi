@@ -1,5 +1,6 @@
 //! streamable HTTP transport (port of
-//! `packages/mcp/src/transports/streamable-http.ts` @ b4afdddf).
+//! `packages/mcp/src/transports/streamable-http.ts` @ fb0fe823,
+//! v1.7.0; first ported @ b4afdddf, v1.5.2).
 //!
 //! POST carries requests/notifications; responses arrive as JSON or as an
 //! SSE stream on the POST response, and the server may additionally expose a

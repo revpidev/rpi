@@ -1,5 +1,6 @@
 //! Per-conversation agent document and resolution
-//! (port of `packages/durable/src/harness/agent.ts` @ `b4afdddf`).
+//! (port of `packages/durable/src/harness/agent.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The `pi.agent` document stores a conversation's *choices*: model, thinking
 //! level, extension selection, tool filter, instructions, and working directory.

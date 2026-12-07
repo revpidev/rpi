@@ -1,5 +1,6 @@
 //! Runs one codemode script (port of
-//! `packages/coding-agent/src/extensions/codemode/execute.ts` @ b4afdddf).
+//! `packages/coding-agent/src/extensions/codemode/execute.ts` @ fb0fe823,
+//! v1.7.0; first ported @ b4afdddf, v1.5.2).
 //! Split from `tool.rs` so the sandbox runtime only loads when a script runs.
 
 use std::collections::HashMap;

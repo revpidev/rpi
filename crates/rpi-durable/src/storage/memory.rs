@@ -1,5 +1,5 @@
 //! Detached in-memory reference implementation of [`Storage`]
-//! (port of `src/storage/memory.ts` @ `b4afdddf`).
+//! (port of `src/storage/memory.ts` @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! Backends decode records into owned values; the Session cache shares hot
 //! records as immutable `Arc` values. This is backend conformance, not validation.

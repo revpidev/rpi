@@ -1,5 +1,6 @@
 //! Shared classifier HTTP plumbing (port of
-//! `packages/ai/src/api/classifier-shared.ts` @ `b4afdddf`, `ce8972a0e`).
+//! `packages/ai/src/api/classifier-shared.ts` @ `fb0fe823`
+//! (v1.7.0; first ported @ `b4afdddf`, v1.5.2), `ce8972a0e`).
 //!
 //! Owns the request shape, headers, per-attempt timeout, retry/cancel
 //! semantics, usage parsing, and response parsing helpers shared by the

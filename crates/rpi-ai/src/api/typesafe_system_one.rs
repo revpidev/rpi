@@ -1,5 +1,6 @@
 //! TypeSafe's native System One protocol (port of
-//! `packages/ai/src/api/typesafe-system-one.ts` @ b4afdddf). OpenRouter
+//! `packages/ai/src/api/typesafe-system-one.ts` @ fb0fe823,
+//! v1.7.0; first ported @ b4afdddf, v1.5.2). OpenRouter
 //! serves the same protocol, so both providers use this API with different
 //! base URLs.
 

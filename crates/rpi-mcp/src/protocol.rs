@@ -1,5 +1,5 @@
 //! JSON-RPC 2.0 message model and errors (port of
-//! `packages/mcp/src/protocol/jsonrpc.ts` @ b4afdddf).
+//! `packages/mcp/src/protocol/jsonrpc.ts` @ fb0fe823, v1.7.0; first ported @ b4afdddf, v1.5.2).
 
 use std::fmt;
 

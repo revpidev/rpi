@@ -1,4 +1,4 @@
-//! Port of `packages/ai/src/types.ts` @ pi 1.5.2 (b4afdddf).
+//! Port of `packages/ai/src/types.ts` @ pi v1.7.0 (fb0fe823; first ported @ pi 1.5.2, b4afdddf).
 //!
 //! Core wire types: messages, content blocks, usage, tools, models (with
 //! compat matrices), stream options and the assistant stream event protocol.

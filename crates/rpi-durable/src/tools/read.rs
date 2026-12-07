@@ -1,4 +1,5 @@
-//! Read tool (port of `packages/durable/src/tools/read.ts` @ `b4afdddf`).
+//! Read tool (port of `packages/durable/src/tools/read.ts` @ `fb0fe823`,
+//! v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 
 use std::sync::Arc;
 

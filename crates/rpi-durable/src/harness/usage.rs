@@ -1,5 +1,5 @@
 //! Per-conversation usage ledger (port of `packages/durable/src/harness/usage.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The `pi.usage` document records a conversation's own spend: assistant entries
 //! and summarization attempts under `models`, keyed `provider/modelId`, and tool

@@ -1,5 +1,5 @@
 //! Live task graph mount (port of `packages/durable/src/harness/task-graph.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! The task graph is a Chord replicated state over every live (non-terminal)
 //! task: its durable status without checkpoint/outcome payloads, its owner edge,

@@ -1,6 +1,6 @@
 //! Harness composition: conversations, the open/close lifecycle, and the
 //! conversation handles (port of `packages/durable/src/harness/harness.ts`
-//! @ `b4afdddf`).
+//! @ `fb0fe823`, v1.7.0; first ported @ `b4afdddf`, v1.5.2).
 //!
 //! [`HarnessImpl`] owns a Session kernel and composes the registry, submissions,
 //! task graph, and (injected) scheduler. Upstream `Harness extends Session`; the

@@ -1,5 +1,6 @@
 //! Shared System One classification transport (port of
-//! `packages/ai/src/api/system-one-shared.ts` @ b4afdddf, 7f225f25d).
+//! `packages/ai/src/api/system-one-shared.ts` @ fb0fe823
+//! (v1.7.0; first ported @ b4afdddf, v1.5.2), 7f225f25d).
 //!
 //! TypeSafe's System One protocol is served by several providers and by
 //! Cloudflare Workers AI behind its REST envelope. This module owns request
