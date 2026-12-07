@@ -233,7 +233,7 @@ if [ -n "$DENY_BIN" ]; then
     if [ -n "${CARGO_HOME:-}" ] && [ ! -w "$CARGO_HOME" ]; then
         DENY_ENV=(env "CARGO_HOME=$HOME/.cargo")
     fi
-    ${DENY_ENV[@]+"${DENY_ENV[@]}"} "$DENY_BIN" check advisories --locked > "$OUT_DIR/advisories.log" 2>&1; rc=$?
+    ${DENY_ENV[@]+"${DENY_ENV[@]}"} "$DENY_BIN" --locked check advisories > "$OUT_DIR/advisories.log" 2>&1; rc=$?
     record_step advisories "$rc" "$(( $(date +%s) - t0 ))"
 else
     echo "advisories skipped (cargo-deny not installed)" >> "$OUT_DIR/summary.txt"
