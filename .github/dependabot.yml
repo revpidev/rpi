@@ -30,3 +30,7 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 2
+    ignore:
+      # The MSRV job compiles with the declared rust-version on purpose;
+      # a bump here would move that job off 1.95 (PR #80, closed as noise).
+      - dependency-name: "dtolnay/rust-toolchain"
