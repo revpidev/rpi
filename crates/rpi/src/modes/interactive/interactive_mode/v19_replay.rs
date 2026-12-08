@@ -830,9 +830,15 @@ async fn replay(args: &ReplayArgs, bytes: &[u8]) -> Result<Value, String> {
         }
     }
     let terminal_bytes = terminal.get_writes();
-    let terminal_sha256 = format!("{:x}", Sha256::digest(terminal_bytes.as_bytes()));
+    let terminal_sha256: String = Sha256::digest(terminal_bytes.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let final_screen = terminal.get_viewport();
-    let final_screen_sha256 = format!("{:x}", Sha256::digest(final_screen.join("\n").as_bytes()));
+    let final_screen_sha256: String = Sha256::digest(final_screen.join("\n").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     std::fs::write(&args.terminal_output, terminal_bytes.as_bytes())
         .map_err(|error| format!("write terminal output: {error}"))?;
     let shutdown_result = result.clone();
@@ -899,7 +905,10 @@ pub async fn run_from_env() -> Result<(), String> {
     let args = parse_args()?;
     let bytes = std::fs::read(&args.bundle)
         .map_err(|error| format!("read bundle {}: {error}", args.bundle.display()))?;
-    let actual_hash = format!("{:x}", Sha256::digest(&bytes));
+    let actual_hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     if actual_hash != args.input_sha256 {
         return Err(format!(
             "input hash mismatch: expected {}, got {actual_hash}",

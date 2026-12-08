@@ -423,7 +423,10 @@ pub fn should_notify(config: &ResolvedControlConfig, event: &ControlEvent) -> bo
 pub fn notification_key(event: &ControlEvent) -> String {
     use sha2::{Digest, Sha256};
     let nudge = format_control_nudge(event);
-    let context_hash = format!("{:x}", Sha256::digest(nudge.as_bytes()));
+    let context_hash: String = Sha256::digest(nudge.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let call_key = if event.reason.as_deref() == Some("tool_open_threshold") {
         event
             .tool_call_id

@@ -39,7 +39,11 @@ pub const MAX_STACK_SIZE: i32 = 524_288;
 pub fn embedded_wasm_sha256() -> String {
     let mut hasher = Sha256::new();
     hasher.update(QUICKJS_WASM);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Whether the embedded module matches the pinned upstream artifact.

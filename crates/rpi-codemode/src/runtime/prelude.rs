@@ -512,6 +512,7 @@ mod tests {
     fn prelude_source_matches_the_pinned_sha256() {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(PRELUDE_SOURCE.as_bytes());
-        assert_eq!(format!("{digest:x}"), PRELUDE_SOURCE_SHA256);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, PRELUDE_SOURCE_SHA256);
     }
 }

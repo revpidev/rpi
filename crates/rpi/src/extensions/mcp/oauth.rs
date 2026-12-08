@@ -455,7 +455,8 @@ impl McpOAuthServerStore {
             .map_err(|error| RefreshLockFailure::Unavailable(error.to_string()))?;
         use sha2::Digest;
         let digest = sha2::Sha256::digest(self.key.as_bytes());
-        let name = format!("mcp-auth-refresh-{}", &format!("{digest:x}")[..16]);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let name = format!("mcp-auth-refresh-{}", &hex[..16]);
         let lock_path = lock_dir.join(name);
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -1651,7 +1652,8 @@ mod tests {
         // time advances the retry sleeps to the 25s budget instantly.
         use sha2::Digest;
         let digest = sha2::Sha256::digest(server.key.as_bytes());
-        let name = format!("mcp-auth-refresh-{}", &format!("{digest:x}")[..16]);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let name = format!("mcp-auth-refresh-{}", &hex[..16]);
         let held = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

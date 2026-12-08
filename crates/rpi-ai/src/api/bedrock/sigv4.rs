@@ -25,7 +25,7 @@
 //! presigned URLs, no event-stream message signing, no SigV4a, no signing-key
 //! cache); the signing instant is injected for deterministic tests.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 /// `ALGORITHM_IDENTIFIER`.
@@ -108,8 +108,11 @@ fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
+/// One HMAC-SHA256 over `data` (the SigV4 key chain step). Key
+/// initialization is `KeyInit::new_from_slice` since hmac 0.13 / digest
+/// 0.11 (it used to live on `Mac`); `Mac` keeps `update` / `finalize`.
 fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
         .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any size"));
     mac.update(data.as_bytes());
     mac.finalize().into_bytes().to_vec()

@@ -378,7 +378,12 @@ pub fn agent_definition_digest(agent: &AgentConfig) -> String {
     let file_content_digest = std::fs::read(&agent.file_path).ok().map(|bytes| {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        digest
     });
     let canonical = json!({
         "name": agent.name,
@@ -426,7 +431,11 @@ pub fn agent_definition_digest(agent: &AgentConfig) -> String {
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The launcher an agent launch must run under, or the reason it cannot.

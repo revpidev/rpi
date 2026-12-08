@@ -538,10 +538,9 @@ fn hash_thread_prefix(model: &Model, params: &Value, messages: &[Value]) -> Stri
         params["fallbacks"],
     ]);
     let conversation = normalize_thread_message_value(&Value::Array(messages.to_vec()));
-    format!(
-        "{:x}",
-        sha2::Sha256::digest(serde_json::to_vec(&(settings, conversation)).unwrap_or_default())
-    )
+    let digest =
+        sha2::Sha256::digest(serde_json::to_vec(&(settings, conversation)).unwrap_or_default());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn prepare_thread_request(

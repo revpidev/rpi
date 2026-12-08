@@ -392,19 +392,19 @@ async fn test_sigv4_signature_deterministic_over_the_wire() {
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         hex(&Sha256::digest(canonical_request.as_bytes()))
     );
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(format!("AWS4{TEST_SECRET_KEY}").as_bytes())
+        <Hmac<Sha256> as KeyInit>::new_from_slice(format!("AWS4{TEST_SECRET_KEY}").as_bytes())
             .expect("hmac key");
     mac.update(&amz_date.as_bytes()[..8]);
     let key = mac.finalize().into_bytes();
     let mut key = key.to_vec();
     for part in ["us-east-1", "bedrock", "aws4_request"] {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("hmac key");
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).expect("hmac key");
         mac.update(part.as_bytes());
         key = mac.finalize().into_bytes().to_vec();
     }
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("hmac key");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).expect("hmac key");
     mac.update(string_to_sign.as_bytes());
     let expected_signature = hex(&mac.finalize().into_bytes());
     assert!(

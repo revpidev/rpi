@@ -17,7 +17,7 @@ pub fn create_mcp_tool_name(server: &str, tool: &str, is_taken: impl Fn(&str) ->
         return name;
     }
     let digest = sha2::Sha256::digest(format!("{server}\0{tool}").as_bytes());
-    let hash = format!("{digest:x}");
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let hash = &hash[..8];
     let keep = (MAX_TOOL_NAME_LENGTH - hash.len() - 1).min(name.len());
     format!("{}_{hash}", &name[..keep])

@@ -226,7 +226,8 @@ fn fingerprint_path(cwd: &Path, relative_path: &str) -> Option<String> {
         ],
     )
     .ok()?;
-    Some(format!("{:x}", Sha256::digest(diff)))
+    let digest = Sha256::digest(diff);
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// `snapshotTrackedMutations` (mutation-evidence.ts:104-114).

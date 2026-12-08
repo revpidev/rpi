@@ -134,7 +134,12 @@ fn generation(parts: &[&[u8]]) -> Result<CredentialGeneration, ModelsError> {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    Ok(CredentialGeneration(format!("{:x}", hash.finalize())))
+    Ok(CredentialGeneration(
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    ))
 }
 
 fn account_id(credential: &super::OAuthCredential) -> Result<Option<String>, ModelsError> {

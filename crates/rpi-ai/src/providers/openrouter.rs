@@ -77,7 +77,13 @@ pub fn credential_fingerprint(credential: Option<&Credential>) -> Option<String>
     hasher.update(kind.as_bytes());
     hasher.update(b"\0");
     hasher.update(secret.as_bytes());
-    Some(format!("{:x}", hasher.finalize()))
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 fn credential_key(credential: Option<&Credential>) -> Option<&str> {

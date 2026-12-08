@@ -673,7 +673,7 @@ impl Worker {
         }
         let content = tokio::fs::read(path).await.ok()?;
         let digest = Sha256::digest(&content);
-        Some(format!("{digest:x}"))
+        Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     /// Watch every existing ancestor of each target, each target directory,
