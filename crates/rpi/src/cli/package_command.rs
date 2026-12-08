@@ -3417,14 +3417,23 @@ mod update_cli_tests {
 
     #[test]
     fn empty_plan_output_is_never_silent() {
+        let agent = Path::new("/x/agent");
         assert_eq!(
-            empty_plan_output(true, Path::new("/x/agent")),
+            empty_plan_output(true, agent),
             "No extensions updated (offline mode).\n"
         );
+        // The online line names the scanned directory through
+        // `Path::join(..).display()`, so its separator is the platform's
+        // (`/x/agent/extensions` on Unix, `\x\agent\extensions` on
+        // Windows — the windows-tests run on the 0.1.10 release commit
+        // caught the hard-coded slash).
+        let extensions = agent.join("extensions").display().to_string();
         assert_eq!(
-            empty_plan_output(false, Path::new("/x/agent")),
-            "No extensions to update: the settings list no packages and no registry or GitHub \
-             extension is installed under /x/agent/extensions.\n"
+            empty_plan_output(false, agent),
+            format!(
+                "No extensions to update: the settings list no packages and no registry or GitHub \
+                 extension is installed under {extensions}.\n"
+            )
         );
     }
 
