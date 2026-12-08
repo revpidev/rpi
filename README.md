@@ -11,7 +11,7 @@
 
 Rpi is a terminal AI coding agent written in Rust, derived from the [Pi coding agent](https://github.com/earendil-works/pi). It inherits Pi's architecture, and behavior is continuously verified against a pinned upstream release — the current behavioral baseline is **Pi v1.7.0** (`fb0fe823`, see [`UPSTREAM.md`](./UPSTREAM.md)). Rpi is an independent project and may diverge from Pi as both evolve. It compiles to a single self-contained binary with no Node, Python, or other language runtime dependency.
 
-The current release line is **v0.1.9**, the latest stable release (2026-11-28). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
+The current release line is **v0.1.10**, the latest stable release (2026-12-08). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
 
 ## Highlights
 
@@ -304,8 +304,9 @@ The workspace uses edition 2024 and MSRV 1.95. CI builds release artifacts; the 
 | v0.1.7 | 2026-10 | Pi v1.1.0 parity; issues #57–#71; `rpi-mcp-adapter` removal; experimental `rpi-durable` stack; `rpi-subagents` v0.76.1 |
 | v0.1.8 | 2026-11 | Pi v1.4.0 parity; durable runtime/storage increments; install profiles; seven-plugin lockstep; streaming and statusline hardening |
 | v0.1.9 | 2026-11 | Pi v1.5.2 parity; streaming performance and Linux memory main line; statusline `estimate` mode; Windows startup self-update; `rpi-subagents` v0.88.1 / `rpi-smart-fetch` v0.3.23 rebase |
+| v0.1.10 | 2026-12 | Pi v1.7.0 parity; streaming CPU main line (incremental highlighting, line cache, transcript dirty marks); subagent stop/interrupt fix; one settings-lock protocol for the three settings writers; render-panic crash boundary; `rpi-subagents` v0.90.0 / `rpiv-mono` v2.16.0 rebase |
 
-**Current line: v0.1.9.** The latest published stable release is v0.1.9. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
+**Current line: v0.1.10.** The latest published stable release is v0.1.10. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## License
 

@@ -11,7 +11,7 @@
 
 Rpi 是一个用 Rust 编写的终端 AI 编程助手，源自 [Pi coding agent](https://github.com/earendil-works/pi)：继承了 Pi 的架构，行为持续与钉死的上游版本对拍验证——当前行为基线为 **Pi v1.7.0**（`fb0fe823`，见 [`UPSTREAM.md`](./UPSTREAM.md)）。rpi 是独立项目，随着两者演进可能出现偏差。编译产出为单个自包含二进制，不依赖 Node、Python 或任何语言运行时。
 
-当前发布线为 **v0.1.9**，即最新稳定版（2026-11-28）。使用下方脚本安装，已有安装用 `rpi update` 更新（见[状态](#状态)）。
+当前发布线为 **v0.1.10**，即最新稳定版（2026-12-08）。使用下方脚本安装，已有安装用 `rpi update` 更新（见[状态](#状态)）。
 
 ## 特性
 
@@ -304,8 +304,9 @@ workspace 使用 edition 2024、MSRV 1.95。CI 负责构建发布资产；强制
 | v0.1.7 | 2026-10 | Pi v1.1.0 对齐；issue #57–#71；移除 `rpi-mcp-adapter`；实验性 `rpi-durable` 栈；`rpi-subagents` v0.76.1 |
 | v0.1.8 | 2026-11 | Pi v1.4.0 对齐；durable 运行时/存储增量；安装 profile；七插件锁步；流式与 statusline 加固 |
 | v0.1.9 | 2026-11 | Pi v1.5.2 对齐；流式性能与 Linux 内存专项；statusline `estimate` 模式；Windows 启动时自更新；`rpi-subagents` v0.88.1 / `rpi-smart-fetch` v0.3.23 重定基 |
+| v0.1.10 | 2026-12 | Pi v1.7.0 对齐；流式 CPU 专项（增量高亮、行缓存、transcript 脏标记）；子代理 stop/interrupt 修复；三个设置写入方共用一套锁协议；渲染 panic 崩溃边界；`rpi-subagents` v0.90.0 / `rpiv-mono` v2.16.0 重定基 |
 
-**当前发布线：v0.1.9。** 最新已发布稳定版为 v0.1.9。使用 `rpi update`（或 `rpi update --all` 同时更新七款锁步插件）；`rpi update --rc` 选择预发布通道。各版本发布说明见 [`changes/`](./changes) 与 [`CHANGELOG.md`](./CHANGELOG.md)。
+**当前发布线：v0.1.10。** 最新已发布稳定版为 v0.1.10。使用 `rpi update`（或 `rpi update --all` 同时更新七款锁步插件）；`rpi update --rc` 选择预发布通道。各版本发布说明见 [`changes/`](./changes) 与 [`CHANGELOG.md`](./CHANGELOG.md)。
 
 ## 许可证
 
