@@ -46,7 +46,7 @@ rpi-test-env.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # Independent sha256/base64url cross-check for PKCE unit tests (challenge == base64url(sha256(verifier))).
 sha2 = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 # Codex contract tests: mock WS server and zstd request-body decoding.
 tokio-tungstenite = "0.26"
 zstd = "0.13"
