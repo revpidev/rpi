@@ -93,7 +93,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.fireworks.ai/inference",
         "Fireworks API key",
         "FIREWORKS_API_KEY",
-        42, // 2026-11-28 snapshot: expanded Fireworks public catalog
+        44, // 2026-12-08 snapshot: +glm-5p3-flash-us router and kimi-k3-spot
     ),
     spec(
         groq_provider,
@@ -111,7 +111,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://router.huggingface.co/v1",
         "Hugging Face token",
         "HF_TOKEN",
-        92, // 2026-11-29 v1.7.0 snapshot: current Hugging Face tool-capable catalog
+        95, // 2026-12-08 snapshot: current Hugging Face tool-capable catalog
     ),
     spec(
         nvidia_provider,
@@ -120,7 +120,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://integrate.api.nvidia.com/v1",
         "NVIDIA API key",
         "NVIDIA_API_KEY",
-        13, // 2026-11-29 v1.7.0 snapshot: current NVIDIA NIM ids after filtering
+        12, // 2026-12-08 snapshot: current NVIDIA NIM ids after filtering
     ),
     spec(
         together_provider,
@@ -129,7 +129,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.together.ai/v1",
         "Together API key",
         "TOGETHER_API_KEY",
-        24, // 2026-11-28 snapshot: 24 non-deprecated tool-capable models
+        23, // 2026-12-08 snapshot: 23 non-deprecated tool-capable models
     ),
     spec(
         xai_provider,

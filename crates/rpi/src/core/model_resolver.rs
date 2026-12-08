@@ -21,7 +21,10 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// "first available". The 2026-11-28 catalog refresh retired three pinned
 /// ids, so those rows follow the upstream v1.7.0 table instead:
 /// mistral `devstral-medium-latest` → `mistral-medium-latest` and both
-/// Cloudflare providers `kimi-k2.7-code` → `glm-5.3`.
+/// Cloudflare providers `kimi-k2.7-code` → `glm-5.3`. The 2026-12-08
+/// refresh retired `kimi-k2.7-code` on opencode as well (the upstream table
+/// still names it); opencode takes `kimi-k3.1-pro`, the Kimi line's
+/// successor there and the id upstream pins for opencode-go.
 pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
     ("ant-ling", "Ling-3.1-flash"),
@@ -54,7 +57,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
     ("fireworks", "accounts/fireworks/models/kimi-k3"),
     ("together", "moonshotai/Kimi-K3"),
     ("baseten", "zai-org/GLM-5.3"),
-    ("opencode", "kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),

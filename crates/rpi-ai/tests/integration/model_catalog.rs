@@ -112,6 +112,14 @@ fn normalize_numbers(value: &serde_json::Value) -> serde_json::Value {
 /// (D-032, `radius_config.rs` header). Stripped here so the field-by-field
 /// comparison stays exact for every declared field.
 const RADIUS_PASSTHROUGH_KEYS: [&str; 4] = ["enabled", "free", "lab", "providers"];
+/// The nested sibling of the passthrough keys: Radius image models carry
+/// `cost.perImage` (`{default, bySize}` per-image pricing by output size,
+/// first seen on the FLUX 3 family in the 2026-12-08 snapshot). Upstream's
+/// `ModelCostSchema` (model-schema.ts) does not declare it — the Radius
+/// image entries are a `structuredClone` of the gateway config — so nothing
+/// consumes it and `ModelCost` does not carry it; stripped like the keys
+/// above.
+const RADIUS_PASSTHROUGH_COST_KEYS: [&str; 1] = ["perImage"];
 
 /// Runtime shape: every model in every vendored provider JSON survives the
 /// typed parse (`builtin_catalog`) and re-serialization field-for-field.
@@ -174,6 +182,14 @@ fn test_catalog_field_by_field_roundtrip() {
                 for key in RADIUS_PASSTHROUGH_KEYS {
                     map.remove(key);
                 }
+                if let Some(cost) = map
+                    .get_mut("cost")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for key in RADIUS_PASSTHROUGH_COST_KEYS {
+                        cost.remove(key);
+                    }
+                }
                 // `pi-messages` reads back as `rpi-messages` (the de-pi
                 // brand rename, `normalize_api_kind`; radius is the only
                 // catalog provider on that API).
@@ -203,9 +219,9 @@ fn test_catalog_field_by_field_roundtrip() {
             total += 1;
         }
     }
-    // v1.7.0 generator @ fb0fe823, snapshot 2026-11-29T11:17:37.016Z:
-    // 1673 chat + 77 image + 90 classifier entries.
-    assert_eq!(total, 1840);
+    // v1.7.0 generator @ fb0fe823, snapshot 2026-12-08T03:20:39.924Z:
+    // 1683 chat + 78 image + 93 classifier entries.
+    assert_eq!(total, 1854);
 }
 
 /// FR-E R2 (V14-09): every `compat` key present in the vendored JSON must
@@ -259,10 +275,10 @@ fn test_catalog_accessors_and_generated_at() {
         }
     }
     // Pinned to the vendored .manifest.json generatedAt
-    // (2026-11-29T11:17:37.016Z); update on catalog refresh.
+    // (2026-12-08T03:20:39.924Z); update on catalog refresh.
     assert_eq!(
         get_builtin_model_data_generated_at(),
-        Some(1_795_951_057_016)
+        Some(1_796_700_039_924)
     );
 }
 
@@ -352,10 +368,12 @@ fn test_v19_required_catalog_walk() {
 
     assert!(get_builtin_model("openai", "gpt-4o-realtime-preview").is_none());
     assert!(get_builtin_model("openrouter", "openai/gpt-image-1").is_none());
+    // The 2026-12-08 snapshot retired the `gpt-image-1` / `gpt-image-1-mini`
+    // image ids; the FLUX 3.1 image entry joined the same month.
     assert!(
         rpi_ai::generated::get_builtin_image_models("openrouter")
             .iter()
-            .any(|model| model.id == "openai/gpt-image-1")
+            .any(|model| model.id == "black-forest-labs/flux-3-1-image")
     );
 }
 
@@ -510,11 +528,12 @@ fn test_baseten_env_key_resolution() {
 #[test]
 fn test_baseten_deprecated_models_filtered() {
     let models = get_builtin_models("baseten");
-    // 12 models remain after deprecated filtering in the 2026-11-29 snapshot.
+    // 14 models remain after deprecated filtering in the 2026-12-08
+    // snapshot (openai/gpt-oss-120b and zai-org/GLM-5.4 joined).
     assert_eq!(
         models.len(),
-        12,
-        "Baseten should have 12 non-deprecated models"
+        14,
+        "Baseten should have 14 non-deprecated models"
     );
     // No model name or id contains "deprecated".
     for model in models.iter() {

@@ -214,9 +214,10 @@ fn zai_tool_stream_compat_is_baked_into_the_catalog() {
             zai::zai_provider as fn() -> Arc<dyn Provider>,
             &["glm-4.7", "glm-5-turbo", "glm-5.2", "glm-5.2-highspeed"],
         ),
+        // 2026-12-08 snapshot: glm-5.3-highspeed retired, glm-5.4 joined.
         (
             zai_coding_cn::zai_coding_cn_provider,
-            &["glm-5.3", "glm-5.3-flash", "glm-5.3-highspeed"],
+            &["glm-5.3", "glm-5.3-flash", "glm-5.4"],
         ),
     ];
     for (factory, ids) in cases {
@@ -328,19 +329,19 @@ fn kimi_coding_oauth_slot_wired() {
 /// models and omit the image-generation models.
 #[test]
 fn qwen_token_plan_exposes_text_models_only() {
-    // v1.7.0 snapshot: `qwen4-max` replaces the retired `qwen4-max-preview`.
-    const TEXT_MODELS: [&str; 20] = [
-        "MiniMax-M2.5",
+    // v1.7.0 snapshot: `qwen4-max` replaces the retired `qwen4-max-preview`;
+    // 2026-12-08 snapshot: MiniMax-M2.5, glm-5 and kimi-k2.5 retired, glm-5.4
+    // joined (18 models).
+    const TEXT_MODELS: [&str; 18] = [
         "deepseek-v4-flash-0731",
         "deepseek-v4-pro",
         "deepseek-v4-pro-0813",
         "deepseek-v4.1-flash",
         "deepseek-v4.1-flash-1017",
-        "glm-5",
         "glm-5.1",
         "glm-5.2",
         "glm-5.3",
-        "kimi-k2.5",
+        "glm-5.4",
         "kimi-k2.6",
         "kimi-k2.7-code",
         "qwen3.6-flash",
