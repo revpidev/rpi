@@ -94,7 +94,9 @@ pub struct ParsedUpdate {
     pub invalid_argument: Option<String>,
     pub missing_option_value: Option<String>,
     pub conflicting_options: Option<String>,
-    /// V18-12 FR-G/FR-H: exact version pin (`--version <ver>`).
+    /// V18-12 FR-G/FR-H: exact version pin (`--version <ver>`) — rpi, one
+    /// extension source, or every registry/`github:` row of an
+    /// `--extensions` batch.
     pub version: Option<String>,
     pub invalid_version: Option<String>,
     pub target: Option<UpdateTarget>,
@@ -226,6 +228,10 @@ pub fn parse_update_args(args: &[String]) -> ParsedUpdate {
     }
 
     // V18-12: `--version` conflicts are resolved before any network call.
+    // `--extensions --version <ver>` is allowed: it pins every registry and
+    // `github:` source of the batch to that version (the lockstep set after
+    // `rpi update --version <ver>`); npm and git rows are skipped with their
+    // own pinning syntax in the note, local rows stay unmanaged as before.
     parsed.version = version_flag;
     if parsed.version.is_some() {
         if parsed.rc {
@@ -236,13 +242,7 @@ pub fn parse_update_args(args: &[String]) -> ParsedUpdate {
         }
         if all_flag {
             parsed.conflicting_options.get_or_insert_with(|| {
-                "--version cannot be combined with --all; pin rpi or one extension at a time"
-                    .to_owned()
-            });
-        }
-        if extensions_flag {
-            parsed.conflicting_options.get_or_insert_with(|| {
-                "--version cannot be combined with --extensions; name one extension source"
+                "--version cannot be combined with --all; pin rpi or the extensions at a time"
                     .to_owned()
             });
         }
@@ -340,9 +340,11 @@ Options:
   --models                Refresh model catalogs only
   --all                   Update rpi and installed packages
   --extension <source>    Update one package only
-  --version <ver>         Install an exact rpi or single-extension version
-                          (stable or RC; allows downgrade/reinstall; conflicts
-                          with --rc/--all/--extensions/--models)
+  --version <ver>         Install an exact version: rpi itself, one extension
+                          (update <source> --version <ver>) or every registry/github:
+                          extension of --extensions; stable or RC, allows
+                          downgrade/reinstall; npm/git/local rows are skipped;
+                          conflicts with --rc/--all/--models
   --rc                    Update to the latest pre-release (RC) version;
                           applies to --self/--extensions/--all, no effect on
                           --models
@@ -368,6 +370,10 @@ Short forms:
                                    Install one extension at an exact version
                                    (npm/git/local sources use their own
                                    @version/@ref syntax instead)
+  {APP_NAME} update --extensions --version 0.1.8-rc.3
+                                   Pin every registry/github: extension to that
+                                   version (the lockstep set after
+                                   `update --version`)
 "#
     )
 }
@@ -1061,6 +1067,25 @@ pub(crate) fn update_summary_output(summary: &UpdateApplySummary, staged: bool) 
     line
 }
 
+/// The line `update --extensions` prints when there is nothing to plan
+/// (offline mode, or neither a `packages` entry in the settings nor an
+/// installed registry/GitHub extension). The exit is never silent: an empty
+/// agent directory used to return to the prompt without a byte, which reads
+/// as a crash. The online branch names the extensions root that was scanned,
+/// so a `HOME` / `RPI_CODING_AGENT_DIR` / `--agent-dir` mismatch is visible
+/// at once.
+pub(crate) fn empty_plan_output(offline: bool, agent_dir: &Path) -> String {
+    if offline {
+        "No extensions updated (offline mode).\n".to_owned()
+    } else {
+        format!(
+            "No extensions to update: the settings list no packages and no registry or GitHub \
+             extension is installed under {}.\n",
+            agent_dir.join("extensions").display()
+        )
+    }
+}
+
 fn print_update_summary(summary: &UpdateApplySummary, staged: bool) {
     print!("{}", update_summary_output(summary, staged));
 }
@@ -1275,9 +1300,13 @@ pub async fn run_update_in(
             }
         };
         if plan.is_empty() {
-            if crate::core::package_manager::is_offline_mode_enabled() {
-                println!("No extensions updated (offline mode).");
-            }
+            print!(
+                "{}",
+                empty_plan_output(
+                    crate::core::package_manager::is_offline_mode_enabled(),
+                    agent_dir,
+                )
+            );
             return 0;
         }
         print_update_plan(&plan, update_channel);
@@ -2318,11 +2347,7 @@ mod tests {
             ),
             (
                 vec!["update", "--all", "--version", "0.1.8"],
-                "--version cannot be combined with --all; pin rpi or one extension at a time",
-            ),
-            (
-                vec!["update", "--extensions", "--version", "0.1.8"],
-                "--version cannot be combined with --extensions; name one extension source",
+                "--version cannot be combined with --all; pin rpi or the extensions at a time",
             ),
             (
                 vec!["update", "--models", "--version", "0.1.8"],
@@ -2339,12 +2364,32 @@ mod tests {
     }
 
     #[test]
+    fn update_extensions_batch_takes_an_exact_version() {
+        // The lockstep set after `rpi update --version <ver>`: the batch pin
+        // is a parse-level combination (no conflict, no network), while
+        // `--rc` and `--all` stay refused beside `--version`.
+        let parsed = parse(&["update", "--extensions", "--version", "0.1.8-rc.3", "--yes"]);
+        assert_eq!(
+            parsed.target,
+            Some(UpdateTarget::Extensions { source: None })
+        );
+        assert_eq!(parsed.version.as_deref(), Some("0.1.8-rc.3"));
+        assert!(parsed.yes);
+        assert!(parsed.conflicting_options.is_none(), "{parsed:?}");
+        assert!(parsed.invalid_option.is_none());
+    }
+
+    #[test]
     fn update_help_documents_exact_versions() {
         let help = update_help();
         assert!(help.contains("--version <ver>"), "{help}");
         assert!(help.contains("rpi update --version 0.1.8-rc.3"), "{help}");
         assert!(
             help.contains("rpi update subagents --version 0.1.8-rc.3"),
+            "{help}"
+        );
+        assert!(
+            help.contains("rpi update --extensions --version 0.1.8-rc.3"),
             "{help}"
         );
         assert!(UPDATE_USAGE.contains("--version <ver>"));
@@ -3368,6 +3413,52 @@ mod update_cli_tests {
         );
         // The self target never ran: no release probe.
         assert_eq!(transport.call_count(), 0);
+    }
+
+    #[test]
+    fn empty_plan_output_is_never_silent() {
+        assert_eq!(
+            empty_plan_output(true, Path::new("/x/agent")),
+            "No extensions updated (offline mode).\n"
+        );
+        assert_eq!(
+            empty_plan_output(false, Path::new("/x/agent")),
+            "No extensions to update: the settings list no packages and no registry or GitHub \
+             extension is installed under /x/agent/extensions.\n"
+        );
+    }
+
+    #[tokio::test]
+    // Holding the std env lock across `.await` is intentional: the pin
+    // must span the whole async body; every #[tokio::test] owns its
+    // current-thread runtime/thread and the lock is never acquired
+    // while already held (no nesting) — blocking only serializes
+    // env-sensitive tests.
+    #[allow(clippy::await_holding_lock)]
+    async fn update_extensions_with_nothing_to_plan_exits_0_without_a_request() {
+        let dirs = TestDirs::new();
+        // Not offline (RPI_OFFLINE pinned absent): the empty plan is the
+        // "nothing configured, nothing installed" case, and the branch
+        // must neither resolve nor run anything.
+        let (_env_lock, _env_guard) = crate::core::environment::test_env::EnvGuard::set(&[(
+            crate::core::environment::ENV_OFFLINE,
+            None,
+        )]);
+        let runner = FakeRunner::npm_view_latest();
+        let transport = StubTransport::newer_version();
+        let code = run_update_in(
+            &args(&["update", "--extensions", "--rc", "--yes"]),
+            &dirs.cwd,
+            &dirs.agent_dir,
+            Some(runner.clone()),
+            Some(transport.clone()),
+            None,
+            test_preflight(),
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(runner.calls().is_empty(), "nothing was installed");
+        assert_eq!(transport.call_count(), 0, "no self-update probe");
     }
 
     #[tokio::test]

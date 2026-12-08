@@ -3609,6 +3609,19 @@ impl DefaultPackageManager {
         Ok(update_sources)
     }
 
+    /// The plan note of a source a batch `--version` pin skips: npm and git
+    /// sources carry their own version syntax, and the note names it (the
+    /// single-source form of the same rule refuses the command; local
+    /// sources are never part of a pin — they stay `Local`, unmanaged).
+    fn skipped_by_exact_version_note(source: &str) -> String {
+        format!(
+            "skipped by --version: {}",
+            Self::exact_version_source_error(source).unwrap_or_else(|| {
+                "only registry and github: sources take an exact version".to_owned()
+            })
+        )
+    }
+
     /// V18-12 FR-D: resolve every source into a plan row before any
     /// download or confirmation. Per-source resolution failures become
     /// `Error` rows so the remaining sources still run.
@@ -3670,6 +3683,29 @@ impl DefaultPackageManager {
                         "pinned npm version ({}) is not changed by update",
                         parsed.version.as_deref().unwrap_or(&parsed.spec)
                     ));
+                }
+                // `--version <ver>` pins registry and `github:` sources
+                // only; the other kinds carry their own version syntax, so a
+                // batch pin skips them with the reason instead of moving
+                // them to `@latest` or refusing the whole batch.
+                ParsedSource::Npm(parsed) if exact_version.is_some() => {
+                    row.kind = "npm";
+                    row.action = UpdatePlanAction::Skipped;
+                    row.note = Some(Self::skipped_by_exact_version_note(&entry.source));
+                    row.current = self
+                        .get_managed_npm_install_path(&parsed, entry.scope)
+                        .ok()
+                        .as_deref()
+                        .and_then(|path| self.get_installed_npm_version(path));
+                }
+                ParsedSource::Git(parsed) if exact_version.is_some() => {
+                    row.kind = "git";
+                    row.action = UpdatePlanAction::Skipped;
+                    row.note = Some(Self::skipped_by_exact_version_note(&entry.source));
+                    row.current = self
+                        .get_git_install_path(&parsed, entry.scope)
+                        .ok()
+                        .and_then(|path| extension_registry::installed_extension_version(&path));
                 }
                 ParsedSource::Npm(parsed) => {
                     row.kind = "npm";

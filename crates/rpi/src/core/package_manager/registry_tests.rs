@@ -964,6 +964,110 @@ fn test_update_exact_version_overrides_range_and_allows_downgrade() {
     assert_eq!(installed().as_deref(), Some(stable));
 }
 
+/// `rpi update --extensions --version <ver>` (the batch pin behind the
+/// lockstep set after `rpi update --version <ver>`): every registry row of
+/// the batch resolves to that exact version — a downgrade included — while
+/// an npm row is skipped with its own pinning syntax instead of moving to
+/// `@latest` or refusing the batch.
+#[test]
+fn test_plan_updates_exact_version_pins_the_batch_and_skips_other_kinds() {
+    let dirs = TestDirs::new();
+    let transport = MapTransport::new();
+    let target = config::build_target().unwrap();
+    let name = "ext-batch";
+    let stable = "0.1.9";
+    let rc = "0.2.0-rc.1";
+    let stable_archive = build_rpix(name, stable, true, &[]);
+    let rc_archive = build_rpix(name, rc, true, &[]);
+    let artifact = |version: &str, archive: &[u8]| {
+        serde_json::json!({
+            "version": version,
+            "rpiAbi": 1,
+            "capabilities": ["tools"],
+            "artifacts": [{
+                "target": target,
+                "file": format!("{name}-{version}-{target}.rpix"),
+                "sha256": sha256_hex(archive),
+                "release": format!("v{version}"),
+            }]
+        })
+    };
+    let index = serde_json::json!({
+        "schemaVersion": 1,
+        "name": name,
+        "repository": format!("acme/{name}"),
+        "author": "acme",
+        "kind": "native",
+        "versions": [artifact(stable, &stable_archive), artifact(rc, &rc_archive)]
+    })
+    .to_string();
+    transport.insert(
+        &extension_registry::registry_index_url(REGISTRY_BASE, name),
+        index.into_bytes(),
+    );
+    for (version, archive) in [(stable, stable_archive), (rc, rc_archive)] {
+        let file = format!("{name}-{version}-{target}.rpix");
+        let url =
+            extension_registry::github_download_url("acme", name, &format!("v{version}"), &file);
+        transport.insert(&url, archive);
+    }
+
+    let mut manager = manager_ok(&dirs, transport.clone());
+    manager.install_and_persist(name, false).unwrap();
+    let npm_source = "npm:foo".to_string();
+    manager.settings_manager.set_packages(vec![
+        crate::core::settings_manager::PackageSource::Source(name.to_string()),
+        crate::core::settings_manager::PackageSource::Source(npm_source.clone()),
+    ]);
+    let installed = || {
+        extension_registry::installed_extension_version(
+            &dirs.agent_dir.join(format!("extensions/{name}")),
+        )
+    };
+    assert_eq!(installed().as_deref(), Some(stable));
+
+    // Stable channel, but the pin moves the registry row to the RC.
+    let plan = manager
+        .plan_updates(None, UpdateChannel::Stable, Some(rc))
+        .unwrap();
+    assert_eq!(row_in(&plan, name).action, UpdatePlanAction::Update);
+    assert!(row_in(&plan, name).pinned);
+    assert_eq!(row_in(&plan, name).current.as_deref(), Some(stable));
+    assert_eq!(row_in(&plan, name).target.as_deref(), Some(rc));
+    assert!(
+        row_in(&plan, name)
+            .plan_line()
+            .contains("(registry, pinned)")
+    );
+    assert_eq!(row_in(&plan, &npm_source).action, UpdatePlanAction::Skipped);
+    let note = row_in(&plan, &npm_source).note.as_deref().unwrap();
+    assert!(note.starts_with("skipped by --version: "), "{note}");
+    assert!(note.contains("rpi update npm:foo@<version>"), "{note}");
+    assert_eq!(plan.counts(), (1, 0, 1));
+
+    let (summary, error) = manager.apply_update_plan(&plan);
+    assert_eq!(error, None);
+    assert_eq!(summary.updated, 1);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(installed().as_deref(), Some(rc));
+
+    // And the batch pin downgrades the same way.
+    let plan = manager
+        .plan_updates(None, UpdateChannel::Stable, Some(stable))
+        .unwrap();
+    assert_eq!(row_in(&plan, name).action, UpdatePlanAction::Update);
+    let (summary, _) = manager.apply_update_plan(&plan);
+    assert_eq!(summary.updated, 1);
+    assert_eq!(installed().as_deref(), Some(stable));
+}
+
+fn row_in<'a>(plan: &'a UpdatePlan, source: &str) -> &'a UpdatePlanEntry {
+    plan.entries
+        .iter()
+        .find(|entry| entry.source == source)
+        .unwrap_or_else(|| panic!("no plan row for {source}"))
+}
+
 #[test]
 fn test_plan_line_covers_every_action_variant() {
     let entry = |action, note: Option<&str>| UpdatePlanEntry {
