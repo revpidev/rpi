@@ -146,8 +146,10 @@ it is in scope.
 4. **Changelog discipline.** User-visible changes update
    `changes/v<version>.md` (single source of truth) **and** the two compiled
    surfaces in the same change set: `CHANGELOG.md` (embedded into the binary
-   via `include_str!`, drives `/changelog`) and the rpi-pages
-   `changelog.html` section. Keep paragraphs single-line; the release
+   via `include_str!`, drives `/changelog`) and the rpi-pages changelog
+   section (`scripts/changelog-sections/v<version>.html`, rendered into `/changelog`,
+   `/versions/` and `/versions/v<version>` by `scripts/generate-changelog.py`).
+   Keep paragraphs single-line; the release
    pipeline reflows legacy hard-wrapped text via
    `scripts/unwrap-release-notes.py`. RC entries fold into the stable file
    at stable-release time.
