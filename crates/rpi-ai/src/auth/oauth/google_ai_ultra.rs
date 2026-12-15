@@ -293,6 +293,7 @@ pub fn create_google_ai_ultra_oauth(client: GoogleAiUltraClient) -> Arc<dyn OAut
 }
 
 /// Google AI Ultra OAuth (`OAuthAuth`) implementation.
+#[derive(Clone)]
 pub struct GoogleAiUltraOAuth {
     client: GoogleAiUltraClient,
     http: reqwest::Client,
@@ -426,17 +427,23 @@ impl GoogleAiUltraOAuth {
         &self,
         code: &str,
         session: &SignInSession,
-        interaction: &dyn AuthInteraction,
+        interaction: Option<&dyn AuthInteraction>,
+        signal: Option<&CancellationToken>,
     ) -> Result<OAuthCredential, ModelsError> {
-        interaction.notify(AuthEvent::Progress {
-            message: "Finishing sign-in...".to_owned(),
-        });
+        if let Some(interaction) = interaction {
+            interaction.notify(AuthEvent::Progress {
+                message: "Finishing sign-in...".to_owned(),
+            });
+        }
         // The code-exchange proof uses the code's hash as jti; a random jti
         // fails and burns the single-use code.
         let mut hasher = Sha256::new();
         hasher.update(code.as_bytes());
         let jti = base64url(&hasher.finalize());
         let proof = create_dpop_proof(&session.dpop_key, &jti, None, None)?;
+        let signal = interaction
+            .and_then(|interaction| interaction.signal())
+            .or_else(|| signal.cloned());
         // The exchange also returns a `DPoP-Nonce`, but refreshes use a
         // separate nonce, so it is not kept.
         let result = self
@@ -448,7 +455,7 @@ impl GoogleAiUltraOAuth {
                     ("redirect_uri", &session.redirect_uri),
                 ],
                 &proof,
-                interaction.signal().as_ref(),
+                signal.as_ref(),
             )
             .await?;
         let body = result.body;
@@ -499,9 +506,39 @@ impl GoogleAiUltraOAuth {
         let nonce = random_token(32)?;
         let dpop_key = create_dpop_key()?;
 
+        // Finishing inside the callback lets the browser page show a failed
+        // exchange or check instead of "Signed in".
+        let redirect_uri_slot = Arc::new(std::sync::OnceLock::<String>::new());
+        let slot = redirect_uri_slot.clone();
+        let oauth_for_complete = self.clone();
+        let signal_for_complete = interaction.signal();
+        let verifier_for_complete = pkce.verifier.clone();
+        let nonce_for_complete = nonce.clone();
+        let dpop_key_for_complete = dpop_key.clone();
+        let complete: CompleteFn<OAuthCredential> = Arc::new(move |code| {
+            let oauth = oauth_for_complete.clone();
+            let slot = slot.clone();
+            let verifier = verifier_for_complete.clone();
+            let nonce = nonce_for_complete.clone();
+            let dpop_key = dpop_key_for_complete.clone();
+            let signal = signal_for_complete.clone();
+            Box::pin(async move {
+                let redirect_uri = slot.get().cloned().unwrap_or_default();
+                let session = SignInSession {
+                    verifier,
+                    nonce,
+                    dpop_key,
+                    redirect_uri,
+                };
+                let _ = &signal;
+                oauth
+                    .finish_sign_in(&code, &session, None, signal.as_ref())
+                    .await
+            })
+        });
+
         // Loopback only, on a free port: Desktop app clients accept any port,
         // and 0.0.0.0 is not allowed.
-        let complete: CompleteFn<String> = Arc::new(|code| Box::pin(async move { Ok(code) }));
         let callback = OAuthCallbackServer::start(OAuthCallbackServerOptions {
             provider_name: "Google AI Ultra plan".to_owned(),
             host: "127.0.0.1".to_owned(),
@@ -515,6 +552,7 @@ impl GoogleAiUltraOAuth {
         })
         .await?;
         let redirect_uri = callback.redirect_uri();
+        let _ = redirect_uri_slot.set(redirect_uri.clone());
 
         let result = async {
             let query = url::form_urlencoded::Serializer::new(String::new())
@@ -554,7 +592,9 @@ impl GoogleAiUltraOAuth {
             )
             .await?;
             let code = match outcome {
-                CallbackOrManual::Callback(code) => code,
+                // The callback server already exchanged the code inside the
+                // browser request (`complete`).
+                CallbackOrManual::Callback(credential) => return Ok(credential),
                 CallbackOrManual::Manual(input) => {
                     // The URL the browser was sent to after consent (Google's
                     // remote-host "Option B"); a matching `state` proves it
@@ -600,7 +640,7 @@ impl GoogleAiUltraOAuth {
                 dpop_key,
                 redirect_uri,
             };
-            self.finish_sign_in(&code, &session, interaction).await
+            self.finish_sign_in(&code, &session, Some(interaction), None).await
         }
         .await;
 
