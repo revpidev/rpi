@@ -2513,7 +2513,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::types::{Context, FetchError, FetchFn, FetchRequest, FetchResponse, StreamEvent};
+    use crate::types::{Context, FetchError, FetchFn, FetchRequest, StreamEvent};
     use crate::utils::transcript::normalize_context;
 
     /// R2-A11 (#12746): a custom `fetch` is rejected before any request is

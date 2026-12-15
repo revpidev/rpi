@@ -391,14 +391,13 @@ impl<T: Clone + Send + Sync + 'static> OAuthCallbackServer<T> {
             "OAuth callback server closed",
         )));
         self.shutdown.cancel();
-        if let Some(mut serve) = self.serve.take() {
-            if tokio::time::timeout(Duration::from_secs(1), &mut serve)
+        if let Some(mut serve) = self.serve.take()
+            && tokio::time::timeout(Duration::from_secs(1), &mut serve)
                 .await
                 .is_err()
-            {
-                serve.abort();
-                let _ = serve.await;
-            }
+        {
+            serve.abort();
+            let _ = serve.await;
         }
     }
 }

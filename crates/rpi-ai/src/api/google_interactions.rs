@@ -220,7 +220,7 @@ fn convert_messages(model: &Model, context: &TranscriptContext) -> Vec<Value> {
                         .iter()
                         .map(|block| match block {
                             UserContentBlock::Text(text) => {
-                                convert_content_text(&sanitize_surrogates(&text.text))
+                                convert_content_text(sanitize_surrogates(&text.text))
                             }
                             UserContentBlock::Image(image) => {
                                 convert_content_image(&image.mime_type, &image.data)
@@ -264,7 +264,7 @@ fn convert_messages(model: &Model, context: &TranscriptContext) -> Vec<Value> {
                             if text.text.is_empty() {
                                 continue;
                             }
-                            let text_block = convert_content_text(&sanitize_surrogates(&text.text));
+                            let text_block = convert_content_text(sanitize_surrogates(&text.text));
                             if let Some(previous) = steps.last_mut()
                                 && previous.get("type").and_then(Value::as_str)
                                     == Some("model_output")
@@ -330,7 +330,7 @@ fn convert_messages(model: &Model, context: &TranscriptContext) -> Vec<Value> {
                 } else {
                     let mut content = Vec::new();
                     if !text.is_empty() {
-                        content.push(convert_content_text(&sanitize_surrogates(&text)));
+                        content.push(convert_content_text(sanitize_surrogates(&text)));
                     }
                     for image in images {
                         content.push(convert_content_image(&image.mime_type, &image.data));
@@ -1100,27 +1100,6 @@ mod tests {
         })
     }
 
-    fn response_fetch(status: u16, headers: Vec<(&str, &str)>, body: String) -> FetchFn {
-        let headers: Vec<(String, String)> = headers
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
-        let body = body.into_bytes();
-        Arc::new(move |_request: FetchRequest| {
-            let headers = headers.clone();
-            let body = body.clone();
-            Box::pin(async move {
-                Ok(FetchResponse {
-                    status,
-                    headers,
-                    body: Box::pin(futures::stream::once(async move {
-                        Ok::<Vec<u8>, FetchError>(body)
-                    })),
-                })
-            })
-        })
-    }
-
     fn stream_options(fetch: FetchFn) -> GoogleInteractionsOptions {
         GoogleInteractionsOptions {
             stream: StreamOptions {
@@ -1580,10 +1559,11 @@ mod tests {
         );
     }
 
-    fn scripted_fetch(
-        responses: Vec<(u16, Vec<(&str, &str)>, String)>,
-    ) -> (FetchFn, Arc<AtomicUsize>) {
-        let responses: Vec<(u16, Vec<(String, String)>, String)> = responses
+    type RawScriptedResponse<'a> = (u16, Vec<(&'a str, &'a str)>, String);
+    type ScriptedResponse = (u16, Vec<(String, String)>, String);
+
+    fn scripted_fetch(responses: Vec<RawScriptedResponse<'_>>) -> (FetchFn, Arc<AtomicUsize>) {
+        let responses: Vec<ScriptedResponse> = responses
             .into_iter()
             .map(|(status, headers, body)| {
                 (
@@ -1675,7 +1655,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_a_per_minute_429_and_then_streams_the_answer() {
-        let events = vec![
+        let events = [
             json!({"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}),
             json!({"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "hello"}}),
             json!({"event_type": "step.stop", "index": 0}),
