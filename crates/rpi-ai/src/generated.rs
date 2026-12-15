@@ -6,7 +6,7 @@
 //! (4a080252f).
 //!
 //! `build.rs` embeds the vendored `src/providers/data/*.json` (upstream
-//! `providers/data/`, corrections of `generate-models.ts` already baked in —
+//! `providers/data/`, corrections of `catalog/generate.ts` already baked in —
 //! the upstream `*.models.ts` are pure `flattenModelCatalog` re-exports) via
 //! `include_str!`; this module parses them lazily on first access. Startup
 //! treats the data as read-only (coding-standards §3.2); the refresh path is
