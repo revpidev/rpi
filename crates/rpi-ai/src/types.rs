@@ -909,7 +909,11 @@ impl Usage {
 pub struct ImagesApiKind(pub String);
 
 impl ImagesApiKind {
+    /// Dedicated `POST <baseUrl>/images` image endpoint (v1.10.0).
     pub const OPENROUTER_IMAGES: &'static str = "openrouter-images";
+    /// The original chat-completions image protocol (renamed from
+    /// `openrouter-images` in v1.10.0, #12407).
+    pub const OPENROUTER_CHAT_IMAGES: &'static str = "openrouter-chat-images";
     pub const PI_IMAGE: &'static str = "pi-image";
 
     pub fn as_str(&self) -> &str {

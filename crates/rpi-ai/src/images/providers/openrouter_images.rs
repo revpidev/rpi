@@ -1,14 +1,13 @@
-//! Port of `packages/ai/src/providers/openrouter-images.ts` @ pi 0.82.1
-//! (2efa728).
+//! Legacy `openrouter` image-generation provider factory (rpi-only legacy
+//! subsystem, deviation D-037; upstream removed this factory in v1.10.0).
 //!
-//! The `openrouter` image-generation provider factory. Upstream's
-//! `openrouterImagesApi()` (from `api/openrouter-images.lazy.ts`) loads the
-//! adapter module lazily; Rust links statically, so it hands out the static
-//! adapter directly (same pattern as every other adapter's `.lazy.ts`).
+//! The legacy image catalog (`images/generated.rs`) holds the old
+//! chat-completions image models, so the factory dispatches through the
+//! renamed `openrouter-chat-images` adapter.
 
 use std::sync::Arc;
 
-use crate::api::openrouter_images::openrouter_images_api;
+use crate::api::openrouter_chat_images::openrouter_chat_images_api;
 use crate::auth::oauth::openrouter_oauth;
 use crate::auth::{ProviderAuth, env_api_key_auth};
 use crate::images::image_models::get_image_models;
@@ -30,6 +29,6 @@ pub fn openrouter_images_provider() -> Arc<dyn ImagesProvider> {
         },
         models: get_image_models("openrouter"),
         refresh_models: None,
-        api: openrouter_images_api(),
+        api: openrouter_chat_images_api(),
     })
 }

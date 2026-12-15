@@ -13,6 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::api::openrouter_chat_images::openrouter_chat_images_api;
 use crate::api::openrouter_images::openrouter_images_api;
 use crate::api::pi_image::pi_image_api;
 use crate::images::images_api_registry::{
@@ -23,6 +24,10 @@ use crate::types::{AssistantImages, ImagesApiKind, ImagesContext, ImagesModel, I
 /// `registerBuiltInImagesApiProviders()`.
 pub fn register_builtin_images_api_providers() {
     for (api_kind, api) in [
+        (
+            ImagesApiKind::OPENROUTER_CHAT_IMAGES,
+            openrouter_chat_images_api(),
+        ),
         (ImagesApiKind::OPENROUTER_IMAGES, openrouter_images_api()),
         // v1.7.0: the pi-image protocol used by the Radius gateway.
         (ImagesApiKind::PI_IMAGE, pi_image_api()),

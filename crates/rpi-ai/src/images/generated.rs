@@ -27,7 +27,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "black-forest-labs/flux.2-flex".to_owned(),
                     name: "Black Forest Labs: FLUX.2 Flex".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -48,7 +48,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "black-forest-labs/flux.2-klein-4b".to_owned(),
                     name: "Black Forest Labs: FLUX.2 Klein 4B".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -69,7 +69,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "black-forest-labs/flux.2-max".to_owned(),
                     name: "Black Forest Labs: FLUX.2 Max".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -90,7 +90,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "black-forest-labs/flux.2-pro".to_owned(),
                     name: "Black Forest Labs: FLUX.2 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -111,7 +111,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "bytedance-seed/seedream-4.5".to_owned(),
                     name: "ByteDance Seed: Seedream 4.5".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -132,7 +132,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "bytedance-seed/seedream-5-0-lite".to_owned(),
                     name: "ByteDance Seed: Seedream 5.0 Lite".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -153,7 +153,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "bytedance-seed/seedream-5-0-pro".to_owned(),
                     name: "ByteDance Seed: Seedream 5.0 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -174,7 +174,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-2.5-flash-image".to_owned(),
                     name: "Google: Nano Banana (Gemini 2.5 Flash Image)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -195,7 +195,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-3-pro-image".to_owned(),
                     name: "Google: Nano Banana Pro (Gemini 3 Pro Image)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -216,7 +216,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-3-pro-image-preview".to_owned(),
                     name: "Google: Nano Banana Pro (Gemini 3 Pro Image Preview)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -237,7 +237,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-3.1-flash-image".to_owned(),
                     name: "Google: Nano Banana 2 (Gemini 3.1 Flash Image)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -258,7 +258,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-3.1-flash-image-preview".to_owned(),
                     name: "Google: Nano Banana 2 (Gemini 3.1 Flash Image Preview)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -279,7 +279,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "google/gemini-3.1-flash-lite-image".to_owned(),
                     name: "Google: Nano Banana 2 Lite (Gemini 3.1 Flash Lite Image)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -300,7 +300,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "krea/krea-2-large".to_owned(),
                     name: "Krea: Krea 2 Large".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -321,7 +321,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "krea/krea-2-medium".to_owned(),
                     name: "Krea: Krea 2 Medium".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -342,7 +342,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "krea/krea-2-medium-turbo".to_owned(),
                     name: "Krea: Krea 2 Medium Turbo".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -363,7 +363,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "meta/muse-image".to_owned(),
                     name: "Meta: Muse Image".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -384,7 +384,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "microsoft/mai-image-2.5".to_owned(),
                     name: "Microsoft AI: MAI-Image-2.5".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -405,7 +405,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "microsoft/mai-image-2.5-pro".to_owned(),
                     name: "Microsoft AI: MAI-Image-2.5 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -426,7 +426,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "microsoft/mai-image-2.6".to_owned(),
                     name: "Microsoft AI: MAI-Image-2.6".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -447,7 +447,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "microsoft/mai-image-2.6-flash".to_owned(),
                     name: "Microsoft AI: MAI-Image-2.6 Flash".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -468,7 +468,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-5-image".to_owned(),
                     name: "OpenAI: GPT-5 Image".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -489,7 +489,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-5-image-mini".to_owned(),
                     name: "OpenAI: GPT-5 Image Mini".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -510,7 +510,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-5.4-image-2".to_owned(),
                     name: "OpenAI: GPT-5.4 Image 2".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Image, InputModality::Text],
@@ -531,7 +531,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-image-1".to_owned(),
                     name: "OpenAI: GPT Image 1".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -552,7 +552,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-image-1-mini".to_owned(),
                     name: "OpenAI: GPT Image 1 Mini".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -573,7 +573,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-image-2".to_owned(),
                     name: "OpenAI: GPT Image 2".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -594,7 +594,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-image-2.5-flare".to_owned(),
                     name: "OpenAI: GPT Image 2.5 Flare".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -615,7 +615,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openai/gpt-image-2.5-sunburst".to_owned(),
                     name: "OpenAI: GPT Image 2.5 Sunburst".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -636,7 +636,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openrouter/auto".to_owned(),
                     name: "Auto Router".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -657,7 +657,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "openrouter/auto-beta".to_owned(),
                     name: "Auto Router (Beta)".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -678,7 +678,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "qwen/qwen-image-3".to_owned(),
                     name: "Qwen: Qwen Image 3".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -699,7 +699,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "qwen/qwen-image-3-pro".to_owned(),
                     name: "Qwen: Qwen Image 3 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -720,7 +720,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v3".to_owned(),
                     name: "Recraft: Recraft V3".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -741,7 +741,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4".to_owned(),
                     name: "Recraft: Recraft V4".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -762,7 +762,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-pro".to_owned(),
                     name: "Recraft: Recraft V4 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -783,7 +783,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-pro-vector".to_owned(),
                     name: "Recraft: Recraft V4 Pro Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -804,7 +804,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-styles".to_owned(),
                     name: "Recraft: Recraft V4 Styles".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -825,7 +825,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-styles-pro".to_owned(),
                     name: "Recraft: Recraft V4 Styles Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -846,7 +846,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-styles-pro-vector".to_owned(),
                     name: "Recraft: Recraft V4 Styles Pro Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -867,7 +867,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-styles-vector".to_owned(),
                     name: "Recraft: Recraft V4 Styles Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -888,7 +888,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4-vector".to_owned(),
                     name: "Recraft: Recraft V4 Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -909,7 +909,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1".to_owned(),
                     name: "Recraft: Recraft V4.1".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -930,7 +930,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1-pro".to_owned(),
                     name: "Recraft: Recraft V4.1 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -951,7 +951,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1-pro-vector".to_owned(),
                     name: "Recraft: Recraft V4.1 Pro Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -972,7 +972,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1-utility".to_owned(),
                     name: "Recraft: Recraft V4.1 Utility".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -993,7 +993,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1-utility-pro".to_owned(),
                     name: "Recraft: Recraft V4.1 Utility Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1014,7 +1014,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "recraft/recraft-v4.1-vector".to_owned(),
                     name: "Recraft: Recraft V4.1 Vector".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1035,7 +1035,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "sourceful/riverflow-v2-fast".to_owned(),
                     name: "Sourceful: Riverflow V2 Fast".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1056,7 +1056,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "sourceful/riverflow-v2-pro".to_owned(),
                     name: "Sourceful: Riverflow V2 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1077,7 +1077,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "sourceful/riverflow-v2.5-fast".to_owned(),
                     name: "Sourceful: Riverflow V2.5 Fast".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1098,7 +1098,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "sourceful/riverflow-v2.5-pro".to_owned(),
                     name: "Sourceful: Riverflow V2.5 Pro".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1119,7 +1119,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "x-ai/grok-imagine-image-2.0".to_owned(),
                     name: "xAI: Grok Imagine Image 2.0".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],
@@ -1140,7 +1140,7 @@ pub fn image_models() -> &'static [(&'static str, Vec<ImagesModel>)] {
                 ImagesModel {
                     id: "x-ai/grok-imagine-image-quality".to_owned(),
                     name: "SpaceXAI: Grok Imagine Image Quality".to_owned(),
-                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+                    api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
                     provider: "openrouter".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                     input: vec![InputModality::Text, InputModality::Image],

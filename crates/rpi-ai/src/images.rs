@@ -42,7 +42,9 @@ pub use providers::{builtin_images_models, builtin_images_providers, openrouter_
 fn ensure_builtin_registered() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| {
-        if get_images_api_provider(crate::types::ImagesApiKind::OPENROUTER_IMAGES).is_none() {
+        if get_images_api_provider(crate::types::ImagesApiKind::OPENROUTER_CHAT_IMAGES).is_none()
+            || get_images_api_provider(crate::types::ImagesApiKind::OPENROUTER_IMAGES).is_none()
+        {
             providers::register_builtins::register_builtin_images_api_providers();
         }
     });

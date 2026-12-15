@@ -1,8 +1,8 @@
-//! Image-generation provider factories — the images-side counterpart of
-//! `crates/rpi-ai/src/providers.rs`. Ports `packages/ai/src/providers/
-//! openrouter-images.ts`, `packages/ai/src/providers/images/register-builtins.ts`
-//! and the image halves of `packages/ai/src/providers/all.ts`
-//! (`builtinImagesProviders` / `builtinImagesModels`).
+//! Image-generation provider factories — the legacy images-side counterpart of
+//! `crates/rpi-ai/src/providers.rs` (deviation D-037; upstream removed the
+//! provider factory in v1.10.0). Ports the legacy
+//! `packages/ai/src/providers/openrouter-images.ts` and
+//! `packages/ai/src/providers/images/register-builtins.ts`.
 
 pub mod openrouter_images;
 pub mod register_builtins;

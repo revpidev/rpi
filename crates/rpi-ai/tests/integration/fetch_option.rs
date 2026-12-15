@@ -346,7 +346,7 @@ async fn uses_fetch_for_image_generation() {
     let model = ImagesModel {
         id: "test-image-model".to_owned(),
         name: "Test".to_owned(),
-        api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+        api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
         provider: "openrouter".to_owned(),
         base_url: UNROUTABLE.to_owned(),
         input: vec![InputModality::Text],
@@ -372,7 +372,7 @@ async fn uses_fetch_for_image_generation() {
     };
 
     // `generateImages` never rejects; the error lands on the output.
-    let output = rpi_ai::api::openrouter_images::generate_images(
+    let output = rpi_ai::api::openrouter_chat_images::generate_images(
         &model,
         &context,
         Some(&ImagesOptions {

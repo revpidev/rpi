@@ -1,5 +1,5 @@
 //! Contract tests for the image-generation subsystem, porting the intent of
-//! `packages/ai/test/openrouter-images.test.ts` and the collection/catalog
+//! `packages/ai/test/openrouter-chat-images.test.ts` and the collection/catalog
 //! halves of `packages/ai/test/images-models.test.ts` @ pi 0.82.1 (2efa728):
 //! drive `generateImages` over a scripted loopback HTTP server and assert
 //! both sides of the contract — the request shape (method / path / headers /
@@ -182,7 +182,7 @@ fn test_model(base_url: &str, output: Vec<ImagesOutputModality>) -> ImagesModel 
     ImagesModel {
         id: "google/gemini-3.1-flash-image-preview".to_owned(),
         name: "Gemini 3.1 Flash Image Preview".to_owned(),
-        api: ImagesApiKind(ImagesApiKind::OPENROUTER_IMAGES.to_owned()),
+        api: ImagesApiKind(ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned()),
         provider: "openrouter".to_owned(),
         base_url: base_url.to_owned(),
         input: vec![InputModality::Text, InputModality::Image],
@@ -601,7 +601,10 @@ async fn builtin_images_models_registers_openrouter_with_catalog() {
 
     let list = models.get_models(Some("openrouter"));
     assert!(!list.is_empty());
-    assert!(list.iter().all(|m| m.api.as_str() == "openrouter-images"));
+    assert!(
+        list.iter()
+            .all(|m| m.api.as_str() == "openrouter-chat-images")
+    );
 
     let first = list.first().expect("first");
     let auth = models.get_auth(first, None).await.expect("auth");
@@ -619,7 +622,7 @@ fn catalog_lookup_returns_models() {
     let model = get_image_model("openrouter", "google/gemini-2.5-flash-image").expect("model");
     assert_eq!(model.name, "Google: Nano Banana (Gemini 2.5 Flash Image)");
     assert_eq!(model.base_url, "https://openrouter.ai/api/v1");
-    assert_eq!(model.api.as_str(), "openrouter-images");
+    assert_eq!(model.api.as_str(), "openrouter-chat-images");
     assert!(model.input.contains(&InputModality::Image));
     assert!(model.output.contains(&ImagesOutputModality::Text));
     assert!(get_image_model("openrouter", "no/such-model").is_none());
@@ -657,4 +660,217 @@ async fn images_models_generate_images_applies_auth_and_dispatches() {
     );
     let request = requests.recv().await.expect("request");
     assert_eq!(request.header("authorization"), Some("Bearer or-key"));
+}
+
+// ---------------------------------------------------------------------------
+// v1.10.0 OpenRouter API split: chat-images default retries + POST /images
+// ---------------------------------------------------------------------------
+
+fn image_model_for_api(base_url: &str, api: &str) -> ImagesModel {
+    let mut model = test_model(base_url, vec![ImagesOutputModality::Image]);
+    model.api = ImagesApiKind::from(api);
+    model
+}
+
+/// `openrouter-chat-images` defaults `maxRetries` to 0: a 500 is attempted once.
+#[tokio::test]
+async fn chat_images_does_not_retry_by_default() {
+    let (base_url, mut requests) = serve(vec![ScriptResponse::raw(500, "boom")]).await;
+    let model = image_model_for_api(&base_url, ImagesApiKind::OPENROUTER_CHAT_IMAGES);
+
+    let output = generate_images(
+        &model,
+        &text_context("Generate a dog"),
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+
+    assert_eq!(output.stop_reason, ImagesStopReason::Error);
+    let request = requests.recv().await.expect("request");
+    assert_eq!(request.path, "/chat/completions");
+    assert!(
+        requests.try_recv().is_err(),
+        "default max_retries=0 must not retry a 500"
+    );
+}
+
+/// `POST <baseUrl>/images`: prompt/response_format/options/input_references,
+/// inline b64_json + direct `usage.cost` without `is_byok`.
+#[tokio::test]
+async fn openrouter_images_posts_prompt_and_parses_inline_images_and_usage() {
+    let response = json!({
+        "created": 1790885807,
+        "data": [{ "b64_json": "ZmFrZS1wbmc=", "media_type": "image/png" }],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 4175,
+            "total_tokens": 4187,
+            "cost": 0.041
+        }
+    });
+    let (base_url, mut requests) = serve(vec![ScriptResponse::json(200, response)]).await;
+    let model = image_model_for_api(&base_url, ImagesApiKind::OPENROUTER_IMAGES);
+    let context = ImagesContext {
+        input: vec![
+            ImagesInputContent::Text(TextContent {
+                text: "Generate a dog".to_owned(),
+                text_signature: None,
+            }),
+            ImagesInputContent::Image(rpi_ai::types::ImageContent {
+                mime_type: "image/jpeg".to_owned(),
+                data: "/9j/4AAQ".to_owned(),
+            }),
+        ],
+    };
+    let on_payload: rpi_ai::types::ImagesOnPayloadCallback = Arc::new(
+        |payload: Value,
+         _model: &ImagesModel|
+         -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<Value>> + Send + 'static>,
+        > {
+            let mut payload = payload;
+            payload["provider"] = json!({"data_collection": "deny"});
+            Box::pin(async move { Some(payload) })
+        },
+    );
+
+    let output = generate_images(
+        &model,
+        &context,
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            aspect_ratio: Some("16:9".to_owned()),
+            size: Some("2K".to_owned()),
+            on_payload: Some(on_payload),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+
+    assert_eq!(output.stop_reason, ImagesStopReason::Stop);
+    assert_image_content(&output.output[0], "image/png", "ZmFrZS1wbmc=");
+    let usage = output.usage.as_ref().expect("usage");
+    assert_eq!(usage.input, 12);
+    assert_eq!(usage.output, 4175);
+    assert_eq!(usage.total_tokens, 4187);
+    assert_eq!(usage.cost.total, 0.041);
+    assert_eq!(usage.cost.total_from_provider, Some(true));
+    assert_eq!(usage.image_output, None);
+
+    let request = requests.recv().await.expect("request");
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/images");
+    assert_eq!(request.header("authorization"), Some("Bearer test"));
+    assert_eq!(
+        request.body_json(),
+        json!({
+            "model": "google/gemini-3.1-flash-image-preview",
+            "prompt": "Generate a dog",
+            "response_format": "b64_json",
+            "aspect_ratio": "16:9",
+            "resolution": "2K",
+            "input_references": [{
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}
+            }],
+            "provider": {"data_collection": "deny"}
+        })
+    );
+}
+
+/// `POST /images` defaults `maxRetries` to 0 and reports missing media types.
+#[tokio::test]
+async fn openrouter_images_does_not_retry_by_default_and_requires_media_type() {
+    let (base_url, mut requests) = serve(vec![ScriptResponse::raw(500, "boom")]).await;
+    let model = image_model_for_api(&base_url, ImagesApiKind::OPENROUTER_IMAGES);
+
+    let output = generate_images(
+        &model,
+        &text_context("A compass"),
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(output.stop_reason, ImagesStopReason::Error);
+    let request = requests.recv().await.expect("request");
+    assert_eq!(request.path, "/images");
+    assert!(
+        requests.try_recv().is_err(),
+        "default max_retries=0 must not retry a 500"
+    );
+
+    let missing_media_type = json!({
+        "created": 1,
+        "data": [
+            { "b64_json": "ZmFrZS1wbmc=", "media_type": "image/png" },
+            { "b64_json": "ZmFrZS1wbmc=" }
+        ]
+    });
+    let (base_url, _requests) = serve(vec![ScriptResponse::json(200, missing_media_type)]).await;
+    let model = image_model_for_api(&base_url, ImagesApiKind::OPENROUTER_IMAGES);
+    let output = generate_images(
+        &model,
+        &text_context("A compass"),
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(output.stop_reason, ImagesStopReason::Error);
+    assert_eq!(
+        output.error_message.as_deref(),
+        Some("Provider returned an image without a media type")
+    );
+    assert!(output.output.is_empty());
+}
+
+/// Empty prompts fail before any HTTP request is made.
+#[tokio::test]
+async fn openrouter_images_requires_a_text_prompt() {
+    let (base_url, _requests) = serve(vec![ScriptResponse::json(200, json!({"data": []}))]).await;
+    let model = image_model_for_api(&base_url, ImagesApiKind::OPENROUTER_IMAGES);
+    let output = generate_images(
+        &model,
+        &text_context("   "),
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(output.stop_reason, ImagesStopReason::Error);
+    assert_eq!(
+        output.error_message.as_deref(),
+        Some("Image generation request requires a text prompt")
+    );
+}
+
+/// Both image APIs are registered by the lazy builtin registration path.
+#[tokio::test]
+async fn builtin_image_registry_registers_both_openrouter_apis() {
+    let model = image_model_for_api("http://127.0.0.1:1", ImagesApiKind::OPENROUTER_CHAT_IMAGES);
+    let _ = generate_images(
+        &model,
+        &text_context("x"),
+        Some(&ImagesOptions {
+            api_key: Some("test".to_owned()),
+            max_retries: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("dispatch");
+    assert!(rpi_ai::images::get_images_api_provider("openrouter-chat-images").is_some());
+    assert!(rpi_ai::images::get_images_api_provider("openrouter-images").is_some());
 }

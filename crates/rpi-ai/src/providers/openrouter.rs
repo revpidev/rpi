@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::anthropic_messages::AnthropicMessages;
 use crate::api::openai_completions::OpenAiCompletions;
+use crate::api::openrouter_chat_images::openrouter_chat_images_v6_api;
 use crate::api::openrouter_images::openrouter_images_v6_api;
 use crate::api::typesafe_system_one::{TYPESAFE_SYSTEM_ONE_API, typesafe_system_one_api};
 use crate::auth::oauth::openrouter_oauth;
@@ -43,7 +44,16 @@ pub fn openrouter_provider() -> Arc<dyn Provider> {
             TYPESAFE_SYSTEM_ONE_API.to_owned(),
             typesafe_system_one_api(),
         )]),
-        images: HashMap::from([("openrouter-images".to_owned(), openrouter_images_v6_api())]),
+        images: HashMap::from([
+            (
+                crate::types::ImagesApiKind::OPENROUTER_CHAT_IMAGES.to_owned(),
+                openrouter_chat_images_v6_api(),
+            ),
+            (
+                crate::types::ImagesApiKind::OPENROUTER_IMAGES.to_owned(),
+                openrouter_images_v6_api(),
+            ),
+        ]),
         api: ProviderApi::Map(api_map()),
         ..Default::default()
     })

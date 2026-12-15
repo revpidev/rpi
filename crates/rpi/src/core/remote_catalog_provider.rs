@@ -27,7 +27,8 @@ use rpi_ai::models::{
 };
 use rpi_ai::models_store::ModelsStoreEntry;
 use rpi_ai::types::{
-    AnyModel, Model, ProviderHeaders, SimpleStreamOptions, StreamOptions, TranscriptContext,
+    AnyModel, ApiKind, ImagesApiKind, Model, ProviderHeaders, SimpleStreamOptions, StreamOptions,
+    TranscriptContext,
 };
 use rpi_ai::utils::event_stream::AssistantMessageEventStream;
 use tokio_util::sync::CancellationToken;
@@ -133,6 +134,34 @@ fn parse_catalog(provider_id: &str, value: &serde_json::Value) -> Result<Vec<Any
         // them through an unchecked cast (see module docs / D-036).
     }
     Ok(models)
+}
+
+/// `migrateOpenRouterChatImageApi` (remote-catalog-provider.ts @ a523974e3):
+/// rewrite a saved/remote OpenRouter list from pi 1.7.0 or older, where
+/// `openrouter-images` meant the chat-completions image API, to
+/// `openrouter-chat-images`. `openrouter-images` now means `POST /images`, so
+/// a stale list would send chat-only image models there until the next
+/// network refresh (which print mode never runs). A list saved after the
+/// rename always holds `openrouter-chat-images` models, so a list with
+/// `openrouter-images` models but none of those is old.
+pub fn migrate_openrouter_chat_image_api(models: &mut [AnyModel]) {
+    if !models
+        .iter()
+        .any(|model| model.api().as_str() == ImagesApiKind::OPENROUTER_IMAGES)
+    {
+        return;
+    }
+    if models
+        .iter()
+        .any(|model| model.api().as_str() == ImagesApiKind::OPENROUTER_CHAT_IMAGES)
+    {
+        return;
+    }
+    for model in models.iter_mut() {
+        if model.api().as_str() == ImagesApiKind::OPENROUTER_IMAGES {
+            *model.api_mut() = ApiKind::from(ImagesApiKind::OPENROUTER_CHAT_IMAGES);
+        }
+    }
 }
 
 /// `encodeURIComponent` — every byte except unreserved characters.
@@ -670,7 +699,7 @@ impl Provider for OpenRouterCatalogProvider {
                     let fingerprint = rpi_ai::providers::openrouter::credential_fingerprint(
                         context.credential.as_ref(),
                     );
-                    let restored = context
+                    let mut restored = context
                         .stored
                         .as_ref()
                         .filter(|stored| {
@@ -685,6 +714,7 @@ impl Provider for OpenRouterCatalogProvider {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    migrate_openrouter_chat_image_api(&mut restored);
                     let restored_source = if restored.is_empty() {
                         OpenRouterCatalogSource::BuiltIn
                     } else {
@@ -761,6 +791,7 @@ impl Provider for OpenRouterCatalogProvider {
                             remote = catalog;
                         }
                     }
+                    migrate_openrouter_chat_image_api(&mut remote);
                     let merged = merge_any_models(&inner.get_all_models_shared(), &remote);
                     let personalized =
                         rpi_ai::providers::openrouter::personalize_openrouter_catalog(
@@ -1941,6 +1972,158 @@ mod tests {
     #[test]
     fn refresh_interval_constant_is_four_hours() {
         assert_eq!(REMOTE_CATALOG_REFRESH_INTERVAL_MS, 4 * 60 * 60 * 1000);
+    }
+
+    fn openrouter_image_model(id: &str, api: &str) -> AnyModel {
+        serde_json::from_value(serde_json::json!({
+            "type": "image",
+            "id": id,
+            "name": id,
+            "api": api,
+            "provider": "openrouter",
+            "baseUrl": "https://openrouter.ai/api/v1",
+            "input": ["text"],
+            "output": ["image"],
+            "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0}
+        }))
+        .expect("image model")
+    }
+
+    #[test]
+    fn migrate_openrouter_chat_image_api_rewrites_old_lists_once() {
+        // Old list (only openrouter-images): rewritten.
+        let mut old = vec![
+            openrouter_image_model("old-image", "openrouter-images"),
+            AnyModel::Chat({
+                let mut model = model("chat");
+                model.provider = "openrouter".to_owned();
+                model
+            }),
+        ];
+        migrate_openrouter_chat_image_api(&mut old);
+        assert_eq!(old[0].api().as_str(), "openrouter-chat-images");
+        assert_eq!(old[1].api().as_str(), "openai-completions");
+
+        // Already-migrated list (holds openrouter-chat-images): idempotent.
+        let mut migrated = vec![
+            openrouter_image_model("new-image", "openrouter-chat-images"),
+            openrouter_image_model("other-image", "openrouter-images"),
+        ];
+        migrate_openrouter_chat_image_api(&mut migrated);
+        assert_eq!(migrated[0].api().as_str(), "openrouter-chat-images");
+        assert_eq!(migrated[1].api().as_str(), "openrouter-images");
+
+        // No openrouter-images entry: untouched.
+        let mut plain = vec![AnyModel::Chat(model("chat"))];
+        migrate_openrouter_chat_image_api(&mut plain);
+        assert_eq!(plain[0].api().as_str(), "openai-completions");
+    }
+
+    #[tokio::test]
+    async fn openrouter_offline_restore_migrates_saved_chat_image_api() {
+        let store: Arc<dyn ModelsStore> = Arc::new(InMemoryModelsStore::new());
+        let credential = rpi_ai::auth::Credential::ApiKey(rpi_ai::auth::ApiKeyCredential {
+            key: Some("sk-key-a".to_owned()),
+            env: None,
+        });
+        let fingerprint = rpi_ai::providers::openrouter::credential_fingerprint(Some(&credential));
+        store
+            .write(
+                "openrouter",
+                ModelsStoreEntry {
+                    models: vec![openrouter_image_model("old-image", "openrouter-images")],
+                    credential_fingerprint: fingerprint,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("write");
+        let provider = with_openrouter_catalog(
+            rpi_ai::providers::openrouter::openrouter_provider(),
+            Some("http://catalog.invalid".to_owned()),
+            None,
+        );
+        provider
+            .refresh_models(
+                make_openrouter_context(store.clone(), Some(credential.clone()), false, None).await,
+            )
+            .expect("refresh")
+            .await
+            .expect("offline restore");
+        let models = provider.get_all_models();
+        let restored = models
+            .iter()
+            .find(|model| model.id() == "old-image")
+            .expect("restored image model");
+        assert_eq!(restored.api().as_str(), "openrouter-chat-images");
+        assert!(
+            models
+                .iter()
+                .all(|model| model.api().as_str() != "openrouter-images")
+        );
+
+        // Second offline restore over the migrated store is idempotent.
+        provider
+            .refresh_models(make_openrouter_context(store, Some(credential), false, None).await)
+            .expect("refresh")
+            .await
+            .expect("idempotent restore");
+        let models = provider.get_all_models();
+        assert_eq!(
+            models
+                .iter()
+                .find(|model| model.id() == "old-image")
+                .map(|model| model.api().as_str().to_owned()),
+            Some("openrouter-chat-images".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_remote_catalog_migrates_old_chat_image_api() {
+        let server = MockCatalogServer::start(vec![
+            ScriptedResponse::json(
+                200,
+                serde_json::json!({"models": [{
+                    "type": "image",
+                    "id": "remote-old-image",
+                    "name": "Remote Old Image",
+                    "api": "openrouter-images",
+                    "provider": "openrouter",
+                    "baseUrl": "https://openrouter.ai/api/v1",
+                    "input": ["text"],
+                    "output": ["image"],
+                    "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0}
+                }]}),
+            ),
+            // personalizeOpenRouterCatalog GET /models/user: 401 keeps the catalog.
+            ScriptedResponse::json(401, serde_json::json!({})),
+        ])
+        .await;
+        let store: Arc<dyn ModelsStore> = Arc::new(InMemoryModelsStore::new());
+        let credential = rpi_ai::auth::Credential::ApiKey(rpi_ai::auth::ApiKeyCredential {
+            key: Some("sk-key-a".to_owned()),
+            env: None,
+        });
+        let provider = with_openrouter_catalog(
+            rpi_ai::providers::openrouter::openrouter_provider(),
+            Some(server.url.clone()),
+            None,
+        );
+        provider
+            .refresh_models(
+                make_openrouter_context(store, Some(credential), true, Some(server.url.clone()))
+                    .await,
+            )
+            .expect("refresh")
+            .await
+            .expect("network refresh");
+        let models = provider.get_all_models();
+        let remote = models
+            .iter()
+            .find(|model| model.id() == "remote-old-image")
+            .expect("remote image model");
+        assert_eq!(remote.api().as_str(), "openrouter-chat-images");
     }
 
     // ---- T14-W6a: catalog endpoint resolution (ADR-0002 §8) ----

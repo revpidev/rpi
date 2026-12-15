@@ -8,7 +8,7 @@ export const IMAGE_MODELS = {
 		"black-forest-labs/flux.2-flex": {
 			id: "black-forest-labs/flux.2-flex",
 			name: "Black Forest Labs: FLUX.2 Flex",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -19,11 +19,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"black-forest-labs/flux.2-klein-4b": {
 			id: "black-forest-labs/flux.2-klein-4b",
 			name: "Black Forest Labs: FLUX.2 Klein 4B",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -34,11 +34,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"black-forest-labs/flux.2-max": {
 			id: "black-forest-labs/flux.2-max",
 			name: "Black Forest Labs: FLUX.2 Max",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -49,11 +49,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"black-forest-labs/flux.2-pro": {
 			id: "black-forest-labs/flux.2-pro",
 			name: "Black Forest Labs: FLUX.2 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -64,11 +64,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"bytedance-seed/seedream-4.5": {
 			id: "bytedance-seed/seedream-4.5",
 			name: "ByteDance Seed: Seedream 4.5",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -79,11 +79,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"bytedance-seed/seedream-5-0-lite": {
 			id: "bytedance-seed/seedream-5-0-lite",
 			name: "ByteDance Seed: Seedream 5.0 Lite",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -94,11 +94,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"bytedance-seed/seedream-5-0-pro": {
 			id: "bytedance-seed/seedream-5-0-pro",
 			name: "ByteDance Seed: Seedream 5.0 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -109,11 +109,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-2.5-flash-image": {
 			id: "google/gemini-2.5-flash-image",
 			name: "Google: Nano Banana (Gemini 2.5 Flash Image)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -124,11 +124,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0.03,
 	  "cacheWrite": 0.0833333333333333
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-3-pro-image": {
 			id: "google/gemini-3-pro-image",
 			name: "Google: Nano Banana Pro (Gemini 3 Pro Image)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -139,11 +139,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0.19999999999999998,
 	  "cacheWrite": 0.375
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-3-pro-image-preview": {
 			id: "google/gemini-3-pro-image-preview",
 			name: "Google: Nano Banana Pro (Gemini 3 Pro Image Preview)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -154,11 +154,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0.19999999999999998,
 	  "cacheWrite": 0.375
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-3.1-flash-image": {
 			id: "google/gemini-3.1-flash-image",
 			name: "Google: Nano Banana 2 (Gemini 3.1 Flash Image)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -169,11 +169,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-3.1-flash-image-preview": {
 			id: "google/gemini-3.1-flash-image-preview",
 			name: "Google: Nano Banana 2 (Gemini 3.1 Flash Image Preview)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -184,11 +184,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"google/gemini-3.1-flash-lite-image": {
 			id: "google/gemini-3.1-flash-lite-image",
 			name: "Google: Nano Banana 2 Lite (Gemini 3.1 Flash Lite Image)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -199,11 +199,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"krea/krea-2-large": {
 			id: "krea/krea-2-large",
 			name: "Krea: Krea 2 Large",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -214,11 +214,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"krea/krea-2-medium": {
 			id: "krea/krea-2-medium",
 			name: "Krea: Krea 2 Medium",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -229,11 +229,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"krea/krea-2-medium-turbo": {
 			id: "krea/krea-2-medium-turbo",
 			name: "Krea: Krea 2 Medium Turbo",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -244,11 +244,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"meta/muse-image": {
 			id: "meta/muse-image",
 			name: "Meta: Muse Image",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -259,11 +259,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"microsoft/mai-image-2.5": {
 			id: "microsoft/mai-image-2.5",
 			name: "Microsoft AI: MAI-Image-2.5",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -274,11 +274,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"microsoft/mai-image-2.5-pro": {
 			id: "microsoft/mai-image-2.5-pro",
 			name: "Microsoft AI: MAI-Image-2.5 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -289,11 +289,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"microsoft/mai-image-2.6": {
 			id: "microsoft/mai-image-2.6",
 			name: "Microsoft AI: MAI-Image-2.6",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -304,11 +304,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"microsoft/mai-image-2.6-flash": {
 			id: "microsoft/mai-image-2.6-flash",
 			name: "Microsoft AI: MAI-Image-2.6 Flash",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -319,11 +319,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-5-image": {
 			id: "openai/gpt-5-image",
 			name: "OpenAI: GPT-5 Image",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -334,11 +334,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 1.25,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-5-image-mini": {
 			id: "openai/gpt-5-image-mini",
 			name: "OpenAI: GPT-5 Image Mini",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -349,11 +349,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0.25,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-5.4-image-2": {
 			id: "openai/gpt-5.4-image-2",
 			name: "OpenAI: GPT-5.4 Image 2",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["image","text"],
@@ -364,11 +364,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 2,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-image-1": {
 			id: "openai/gpt-image-1",
 			name: "OpenAI: GPT Image 1",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -379,11 +379,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 1.25,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-image-1-mini": {
 			id: "openai/gpt-image-1-mini",
 			name: "OpenAI: GPT Image 1 Mini",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -394,11 +394,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0.25,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-image-2": {
 			id: "openai/gpt-image-2",
 			name: "OpenAI: GPT Image 2",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -409,11 +409,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 2,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-image-2.5-flare": {
 			id: "openai/gpt-image-2.5-flare",
 			name: "OpenAI: GPT Image 2.5 Flare",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -424,11 +424,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 2,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openai/gpt-image-2.5-sunburst": {
 			id: "openai/gpt-image-2.5-sunburst",
 			name: "OpenAI: GPT Image 2.5 Sunburst",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -439,11 +439,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 2,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openrouter/auto": {
 			id: "openrouter/auto",
 			name: "Auto Router",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -454,11 +454,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"openrouter/auto-beta": {
 			id: "openrouter/auto-beta",
 			name: "Auto Router (Beta)",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -469,11 +469,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"qwen/qwen-image-3": {
 			id: "qwen/qwen-image-3",
 			name: "Qwen: Qwen Image 3",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -484,11 +484,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"qwen/qwen-image-3-pro": {
 			id: "qwen/qwen-image-3-pro",
 			name: "Qwen: Qwen Image 3 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -499,11 +499,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v3": {
 			id: "recraft/recraft-v3",
 			name: "Recraft: Recraft V3",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -514,11 +514,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4": {
 			id: "recraft/recraft-v4",
 			name: "Recraft: Recraft V4",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -529,11 +529,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-pro": {
 			id: "recraft/recraft-v4-pro",
 			name: "Recraft: Recraft V4 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -544,11 +544,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-pro-vector": {
 			id: "recraft/recraft-v4-pro-vector",
 			name: "Recraft: Recraft V4 Pro Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -559,11 +559,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-styles": {
 			id: "recraft/recraft-v4-styles",
 			name: "Recraft: Recraft V4 Styles",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -574,11 +574,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-styles-pro": {
 			id: "recraft/recraft-v4-styles-pro",
 			name: "Recraft: Recraft V4 Styles Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -589,11 +589,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-styles-pro-vector": {
 			id: "recraft/recraft-v4-styles-pro-vector",
 			name: "Recraft: Recraft V4 Styles Pro Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -604,11 +604,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-styles-vector": {
 			id: "recraft/recraft-v4-styles-vector",
 			name: "Recraft: Recraft V4 Styles Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -619,11 +619,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4-vector": {
 			id: "recraft/recraft-v4-vector",
 			name: "Recraft: Recraft V4 Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -634,11 +634,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1": {
 			id: "recraft/recraft-v4.1",
 			name: "Recraft: Recraft V4.1",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -649,11 +649,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1-pro": {
 			id: "recraft/recraft-v4.1-pro",
 			name: "Recraft: Recraft V4.1 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -664,11 +664,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1-pro-vector": {
 			id: "recraft/recraft-v4.1-pro-vector",
 			name: "Recraft: Recraft V4.1 Pro Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -679,11 +679,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1-utility": {
 			id: "recraft/recraft-v4.1-utility",
 			name: "Recraft: Recraft V4.1 Utility",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -694,11 +694,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1-utility-pro": {
 			id: "recraft/recraft-v4.1-utility-pro",
 			name: "Recraft: Recraft V4.1 Utility Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -709,11 +709,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"recraft/recraft-v4.1-vector": {
 			id: "recraft/recraft-v4.1-vector",
 			name: "Recraft: Recraft V4.1 Vector",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -724,11 +724,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"sourceful/riverflow-v2-fast": {
 			id: "sourceful/riverflow-v2-fast",
 			name: "Sourceful: Riverflow V2 Fast",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -739,11 +739,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"sourceful/riverflow-v2-pro": {
 			id: "sourceful/riverflow-v2-pro",
 			name: "Sourceful: Riverflow V2 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -754,11 +754,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"sourceful/riverflow-v2.5-fast": {
 			id: "sourceful/riverflow-v2.5-fast",
 			name: "Sourceful: Riverflow V2.5 Fast",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -769,11 +769,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"sourceful/riverflow-v2.5-pro": {
 			id: "sourceful/riverflow-v2.5-pro",
 			name: "Sourceful: Riverflow V2.5 Pro",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -784,11 +784,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"x-ai/grok-imagine-image-2.0": {
 			id: "x-ai/grok-imagine-image-2.0",
 			name: "xAI: Grok Imagine Image 2.0",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -799,11 +799,11 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 		"x-ai/grok-imagine-image-quality": {
 			id: "x-ai/grok-imagine-image-quality",
 			name: "SpaceXAI: Grok Imagine Image Quality",
-			api: "openrouter-images",
+			api: "openrouter-chat-images",
 			provider: "openrouter",
 			baseUrl: "https://openrouter.ai/api/v1",
 			input: ["text","image"],
@@ -814,6 +814,6 @@ export const IMAGE_MODELS = {
 	  "cacheRead": 0,
 	  "cacheWrite": 0
 	}
-		} satisfies ImagesModel<"openrouter-images">,
+		} satisfies ImagesModel<"openrouter-chat-images">,
 	},
 } as const satisfies Record<string, Record<string, ImagesModel<ImagesApi>>>;
