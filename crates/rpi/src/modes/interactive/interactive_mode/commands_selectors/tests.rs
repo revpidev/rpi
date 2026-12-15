@@ -219,12 +219,12 @@ async fn make_model_available(session: &AgentSession) {
 // 9767ba275)
 // ---------------------------------------------------------------------
 
-/// FR-C: `balanced` resolves from the static public catalog alone — the
-/// post-login default selection needs no gateway request on the
+/// FR-C: the Radius default model resolves from the static public catalog
+/// alone — the post-login default selection needs no gateway request on the
 /// selection path (`finish_authentication` performs no refresh; the
 /// radius provider's baseline comes from the vendored catalog).
 #[tokio::test]
-async fn login_completion_selects_radius_balanced_from_static_catalog() {
+async fn login_completion_selects_radius_default_from_static_catalog() {
     let (mut mode, _terminal, session, _tmp) = mode_harness().await;
     mode.init().await;
     // Configure radius with an in-memory API key (no gateway round-trip;
@@ -247,12 +247,12 @@ async fn login_completion_selects_radius_balanced_from_static_catalog() {
     mode.ui_state.ui.tick(Instant::now());
     let chat = rendered_chat(&mode.ui_state);
     assert!(
-        chat.contains("Logged in to Radius. Selected balanced"),
+        chat.contains("Logged in to Radius. Selected deepseek-v4.1-flash"),
         "chat: {chat}"
     );
     assert_eq!(
         mode.ui_state.session().model().map(|model| model.id),
-        Some("balanced".to_string())
+        Some("deepseek-v4.1-flash".to_string())
     );
     // The selection is a static-catalog model, not a gateway entry.
     let selected = mode.ui_state.session().model().expect("model");
@@ -261,8 +261,8 @@ async fn login_completion_selects_radius_balanced_from_static_catalog() {
 
 /// `deferSelection` (interactive-mode.ts:5681-5685 @ 9767ba275): waits
 /// for catalog discovery only when the default model is missing from
-/// the snapshot — with the static Radius catalog `balanced` is present
-/// from the start, so selection stays immediate.
+/// the snapshot — with the static Radius catalog `deepseek-v4.1-flash` is
+/// present from the start, so selection stays immediate.
 #[test]
 fn post_login_selection_defer_predicate_matches_upstream() {
     let radius_model = |id: &str| Model {
@@ -289,11 +289,11 @@ fn post_login_selection_defer_predicate_matches_upstream() {
     // Unknown placeholder + empty snapshot → defer (the account-catalog
     // case: "Refreshing model catalog…" until discovery completes).
     assert!(post_login_selection_should_defer(None, "radius", &[]));
-    // Static catalog already lists `balanced` → immediate.
+    // Static catalog already lists `deepseek-v4.1-flash` → immediate.
     assert!(!post_login_selection_should_defer(
         None,
         "radius",
-        &[radius_model("balanced")]
+        &[radius_model("deepseek-v4.1-flash")]
     ));
     // A different id does not satisfy the default → defer.
     assert!(post_login_selection_should_defer(

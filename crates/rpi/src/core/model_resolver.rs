@@ -32,10 +32,11 @@ pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    // `balanced` since 9767ba275 (select Radius models after catalog
-    // discovery); post-login selection falls back to catalog order when the
-    // account catalog lacks it (complete_provider_authentication).
-    ("radius", "balanced"),
+    // `deepseek-v4.1-flash` since the Pi v1.10.0 catalog refresh retired
+    // `balanced` (upstream v1.10.0 default model); post-login selection falls
+    // back to catalog order when the account catalog lacks it
+    // (complete_provider_authentication).
+    ("radius", "deepseek-v4.1-flash"),
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
