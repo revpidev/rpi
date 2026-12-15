@@ -64,6 +64,7 @@ impl ApiKind {
     pub const BEDROCK_CONVERSE_STREAM: &'static str = "bedrock-converse-stream";
     pub const GOOGLE_GENERATIVE_AI: &'static str = "google-generative-ai";
     pub const GOOGLE_VERTEX: &'static str = "google-vertex";
+    pub const GOOGLE_INTERACTIONS: &'static str = "google-interactions";
     /// `"rpi-messages"` (de-pi brand rename; upstream value was
     /// `"pi-messages"`, still accepted on input as a legacy alias —
     /// [`normalize_api_kind`]).
@@ -3782,6 +3783,7 @@ mod tests {
             ApiKind::BEDROCK_CONVERSE_STREAM,
             ApiKind::GOOGLE_GENERATIVE_AI,
             ApiKind::GOOGLE_VERTEX,
+            ApiKind::GOOGLE_INTERACTIONS,
             ApiKind::RPI_MESSAGES,
         ];
         assert_eq!(
@@ -3796,6 +3798,7 @@ mod tests {
                 "bedrock-converse-stream",
                 "google-generative-ai",
                 "google-vertex",
+                "google-interactions",
                 "rpi-messages",
             ]
         );

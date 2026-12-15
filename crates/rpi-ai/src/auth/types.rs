@@ -386,6 +386,20 @@ pub trait OAuthAuth: Send + Sync {
         false
     }
 
+    /// Selector label for the OAuth login option, e.g. "Sign in with Google
+    /// (AI Ultra)". Default: no custom label (the `/login` surface falls back
+    /// to its generic copy).
+    fn login_label(&self) -> Option<&str> {
+        None
+    }
+
+    /// Text shown after a successful sign-in, e.g. "Google AI Ultra plan
+    /// connected". Default: no custom label (consumers fall back to
+    /// `Logged in to <provider>`).
+    fn signed_in_label(&self) -> Option<&str> {
+        None
+    }
+
     /// `login` — interactive OAuth flow (PKCE / device code / localhost
     /// callback). `options` carries app-supplied context such as the stable
     /// installation ID. Required upstream; the default here errors so partial
@@ -487,5 +501,35 @@ mod tests {
         // api_key entries are redacted the same way.
         let credential = Credential::ApiKey(api_key);
         assert!(!format!("{credential:?}").contains("sk-secret-key"));
+    }
+
+    /// R2-A04: `login_label`/`signed_in_label` default to `None`; providers
+    /// that need custom copy override them.
+    #[test]
+    fn oauth_label_defaults_are_none() {
+        struct DefaultOAuth;
+        #[async_trait::async_trait]
+        impl OAuthAuth for DefaultOAuth {
+            fn name(&self) -> &str {
+                "Default OAuth"
+            }
+            async fn refresh(
+                &self,
+                credential: &OAuthCredential,
+                _signal: Option<&CancellationToken>,
+            ) -> Result<OAuthCredential, ModelsError> {
+                Ok(credential.clone())
+            }
+            async fn to_auth(
+                &self,
+                _credential: &OAuthCredential,
+            ) -> Result<ModelAuth, ModelsError> {
+                Ok(ModelAuth::default())
+            }
+        }
+        let auth = DefaultOAuth;
+        assert_eq!(auth.login_label(), None);
+        assert_eq!(auth.signed_in_label(), None);
+        assert!(!auth.is_subscription());
     }
 }

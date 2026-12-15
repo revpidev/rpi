@@ -470,6 +470,10 @@ impl OAuthAuth for MetaOAuth {
         "Meta (Muse subscription)"
     }
 
+    fn login_label(&self) -> Option<&str> {
+        Some("Sign in with Meta")
+    }
+
     /// `isSubscription: true` (providers/meta.ts @ b73412a37).
     fn is_subscription(&self) -> bool {
         true

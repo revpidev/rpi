@@ -772,6 +772,10 @@ impl OAuthAuth for OpenAiChatGptOAuth {
         "OpenAI (ChatGPT subscription)"
     }
 
+    fn login_label(&self) -> Option<&str> {
+        Some("Sign in with ChatGPT")
+    }
+
     /// `isSubscription: true` (providers/openai.ts:15 @ b4afdddf).
     fn is_subscription(&self) -> bool {
         true

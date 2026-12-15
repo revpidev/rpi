@@ -418,6 +418,10 @@ impl OAuthAuth for XaiOAuth {
         "xAI (Grok/X subscription)"
     }
 
+    fn login_label(&self) -> Option<&str> {
+        Some("Sign in with SuperGrok or X Premium")
+    }
+
     /// `isSubscription: true` (providers/xai.ts:17 @ 4181f66).
     fn is_subscription(&self) -> bool {
         true

@@ -11,6 +11,8 @@ pub mod constrained_sampling;
 pub mod copilot_headers;
 pub mod google_adc;
 pub mod google_generative_ai;
+pub mod google_interactions;
+pub mod google_interactions_errors;
 pub mod google_shared;
 pub mod google_vertex;
 pub mod http_client;

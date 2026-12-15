@@ -503,6 +503,10 @@ impl OAuthAuth for KimiCodingOAuth {
         "Kimi Code (subscription)"
     }
 
+    fn login_label(&self) -> Option<&str> {
+        Some("Sign in with Kimi Code")
+    }
+
     /// `isSubscription: true` (providers/kimi-coding.ts:16 @ 4181f66).
     fn is_subscription(&self) -> bool {
         true

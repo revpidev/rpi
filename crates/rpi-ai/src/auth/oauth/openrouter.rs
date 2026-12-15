@@ -344,6 +344,10 @@ impl OAuthAuth for OpenRouterOAuth {
         "OpenRouter OAuth"
     }
 
+    fn login_label(&self) -> Option<&str> {
+        Some("Sign in with OpenRouter")
+    }
+
     async fn login(
         &self,
         interaction: &dyn AuthInteraction,

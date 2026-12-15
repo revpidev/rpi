@@ -29,6 +29,7 @@ pub mod deepseek;
 pub mod fireworks;
 pub mod github_copilot;
 pub mod google;
+pub mod google_ai_ultra;
 pub mod google_vertex;
 pub mod groq;
 pub mod huggingface;
@@ -62,6 +63,8 @@ pub mod xiaomi_token_plan_cn;
 pub mod xiaomi_token_plan_sgp;
 pub mod zai;
 pub mod zai_coding_cn;
+
+pub use google_ai_ultra::{GoogleAiUltraClient, google_ai_ultra_provider};
 
 /// Upstream `xxxProvider()` factory: builds a fresh provider instance.
 pub type ProviderFactory = fn() -> Arc<dyn Provider>;
