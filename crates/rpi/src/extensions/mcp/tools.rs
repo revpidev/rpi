@@ -108,11 +108,11 @@ fn content_block_schema() -> Value {
 }
 
 /// Keywords whose values are data, so a `$ref` key in them is not a
-/// reference (result-schema.ts:70-75 at Pi v1.7.0; `tools.ts:119-124`
+/// reference (result-schema.ts:47 at Pi v1.10.0; `tools.ts:119-124`
 /// before upstream moved the schema helpers into `packages/mcp`).
 const SCHEMA_DATA_KEYWORDS: [&str; 4] = ["const", "enum", "default", "examples"];
 /// Keywords whose values map names to schemas, so their keys are names, not
-/// keywords (result-schema.ts:47-55 at Pi v1.7.0).
+/// keywords (result-schema.ts:50-57 at Pi v1.10.0).
 const SCHEMA_MAP_KEYWORDS: [&str; 6] = [
     "properties",
     "patternProperties",
@@ -122,7 +122,7 @@ const SCHEMA_MAP_KEYWORDS: [&str; 6] = [
     "definitions",
 ];
 
-/// `relocateSchema` (result-schema.ts:62-81 at Pi v1.7.0, upstream `1acc72acd`
+/// `relocateSchema` (result-schema.ts:64-83 at Pi v1.10.0, upstream `1acc72acd`
 /// moved it from `extensions/mcp/tools.ts`): rewrite local references so they
 /// resolve below `pointer` of the enclosing schema.
 fn relocate_schema(schema: &Value, pointer: &str) -> Value {
@@ -169,7 +169,7 @@ fn relocate_schema(schema: &Value, pointer: &str) -> Value {
     }
 }
 
-/// `createMcpResultSchema` (result-schema.ts:26-42 at Pi v1.7.0): the `CallToolResult` scripts
+/// `createMcpResultSchema` (result-schema.ts:28-44 at Pi v1.10.0): the `CallToolResult` scripts
 /// receive (without `_meta`, which `convert_mcp_result` drops), with the
 /// tool's own output schema as `structuredContent`.
 pub fn create_mcp_result_schema(structured_content_schema: Option<&Value>) -> Value {

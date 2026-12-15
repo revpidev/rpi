@@ -30,9 +30,9 @@ use crate::extensions::tool_search::{
 
 const ARGS_PREVIEW_CHARS: usize = 200;
 const ERROR_PREVIEW_CHARS: usize = 500;
-/// `models.*` calls one script may have in flight (execute.ts:50-51).
+/// `models.*` calls one script may have in flight (execute.ts:59 at Pi v1.10.0).
 const MAX_CONCURRENT_MODEL_CALLS: usize = 4;
-/// Heap limit for the QuickJS VM (execute.ts:52-57).
+/// Heap limit for the QuickJS VM (execute.ts:65 at Pi v1.10.0).
 const CODEMODE_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 const CHARS_PER_TOKEN: usize = 4;
@@ -49,7 +49,7 @@ pub struct CodemodeToolOptions {
     pub get_inline_budget: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
-/// `CodemodeNestedCall` (tool.ts:88-101): the renderer-facing call row.
+/// `CodemodeNestedCall` (tool.ts:106-118 at Pi v1.10.0): the renderer-facing call row.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NestedCall {
@@ -126,7 +126,7 @@ fn to_provider(value: Option<&Value>) -> Result<Option<String>, String> {
 }
 
 /// Catalog entry for scripts; `headers` is dropped because models.json
-/// headers can carry credentials (execute.ts:146-152).
+/// headers can carry credentials (execute.ts:155-159 at Pi v1.10.0).
 fn to_model_info(model: &rpi_ai::types::AnyModel) -> Value {
     let mut info = serde_json::to_value(model).unwrap_or(Value::Null);
     if let Some(object) = info.as_object_mut() {
@@ -226,7 +226,7 @@ fn check_images_options(value: Option<&Value>) -> Result<CodemodeImagesOptions, 
 
 const CLASSIFIER_CONTEXT_SHAPE: &str = "{ state: { ... }, images?: [{ type: \"image\", data: <base64>, mimeType }], questions: { <id>: { type: \"choice\", instructions, criteria: { <label>: <meaning> } } | { type: \"score\", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: \"bool\", instructions, criteria: { true: <meaning>, false: <meaning> } } } }";
 
-/// Check a script's classifier context (execute.ts:176-237).
+/// Check a script's classifier context (execute.ts:185-244 at Pi v1.10.0).
 fn check_classifier_context(
     value: Option<&Value>,
 ) -> Result<rpi_ai::types::ClassifierContext, String> {
@@ -396,7 +396,7 @@ fn check_classifier_context(
     })
 }
 
-/// Check a script's image context (execute.ts:238-258).
+/// Check a script's image context (execute.ts:247-265 at Pi v1.10.0).
 fn check_images_context(value: Option<&Value>) -> Result<rpi_ai::types::ImagesContext, String> {
     let docs = crate::extensions::codemode::description::codemode_docs_path();
     let fail = |problem: &str| {
@@ -522,7 +522,7 @@ fn spill_output(text: &str) -> Result<std::path::PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `truncateOutput` (execute.ts:483-506 at Pi v1.7.0).
+/// `truncateOutput` (execute.ts:491-514 at Pi v1.10.0).
 fn truncate_output(
     items: Vec<ToolResultContent>,
     max_tokens: usize,
@@ -685,7 +685,7 @@ fn format_output(output: Vec<CodemodeOutputItem>) -> Vec<ToolResultContent> {
 }
 
 /// Join adjacent text items into one, each part starting on its own line
-/// (`joinAdjacentText`, execute.ts:382-406 at Pi v1.7.0). The separator check looks at the
+/// (`joinAdjacentText`, execute.ts:390-414 at Pi v1.10.0). The separator check looks at the
 /// last non-empty part, not the joined text: reading the end of a growing
 /// concatenation copies it on every item, which is quadratic (#10678).
 fn join_adjacent_text(items: Vec<ToolResultContent>) -> Vec<ToolResultContent> {
@@ -748,7 +748,7 @@ fn save_images(items: Vec<ToolResultContent>) -> Vec<ToolResultContent> {
 }
 
 /// Values of `load()`: the `codemode-store` entries on the branch, applied
-/// from the root (execute.ts:327-337 at Pi v1.7.0).
+/// from the root (execute.ts:335-345 at Pi v1.10.0).
 fn read_codemode_store(entries: &[SessionEntryInfo]) -> Value {
     let mut store: serde_json::Map<String, Value> = serde_json::Map::new();
     for entry in entries {
@@ -772,7 +772,8 @@ fn read_codemode_store(entries: &[SessionEntryInfo]) -> Value {
     Value::Object(store)
 }
 
-/// `isNamespaceName` (execute.ts:692-697 at Pi v1.7.0).
+/// `isNamespaceName` (execute.ts:692-697 at Pi v1.7.0) was removed in v1.10.0;
+/// `pendingNamespaceOf` (names.ts) supersedes it (V111-03).
 fn namespace_suffix(name: &str) -> Option<&str> {
     name.rfind("__")
         .map(|index| &name[index + 2..])
@@ -805,7 +806,7 @@ fn sample_map(tools: &[ToolInfo]) -> HashMap<String, String> {
 }
 
 /// `searchTools()`, `describeTool()`, and `describeNamespace()`
-/// (execute.ts:669-741).
+/// (execute.ts:841-876 at Pi v1.10.0).
 fn create_discovery_globals(
     tools: &[ToolInfo],
     samples: &HashMap<String, String>,
@@ -1408,7 +1409,7 @@ pub async fn execute_codemode(
     };
 
     // Show the script as running before its first nested call, so the row's
-    // timer starts (execute.ts:549-551 at Pi v1.7.0).
+    // timer starts (execute.ts:559 at Pi v1.10.0).
     publish();
 
     let callable = callable_tools(&options.api);

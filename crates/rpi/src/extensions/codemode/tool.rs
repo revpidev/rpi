@@ -29,7 +29,7 @@ pub const CODEMODE_STORE_ENTRY_TYPE: &str = "codemode-store";
 /// Default for `inlineBudget`, in estimated tokens.
 pub const DEFAULT_CODEMODE_INLINE_BUDGET: usize = 3000;
 
-/// `codemode.mode` / `codemode.inlineBudget` types (settings-schema.ts:505 at Pi v1.7.0).
+/// `codemode.mode` / `codemode.inlineBudget` types (settings-schema.ts:508 at Pi v1.10.0).
 /// The key registration/validation lives in the settings manager (V16-13
 /// FR-D R1/R2); these re-exports keep the codemode consumer surface stable.
 pub use crate::core::settings_manager::{CodemodeMode, CodemodeSettings};
@@ -39,7 +39,7 @@ pub use crate::core::settings_manager::{CodemodeMode, CodemodeSettings};
 pub type CodemodeSettingsFn = Arc<dyn Fn() -> CodemodeSettings + Send + Sync>;
 
 /// Reader for `codemode.mode` / `codemode.inlineBudget`
-/// (`readMode`/`readInlineBudget`, codemode/index.ts:20-30); the settings
+/// (`readMode`/`readInlineBudget`, codemode/index.ts:26-28 at Pi v1.10.0); the settings
 /// manager applies the validation and the project-over-global merge
 /// (V16-13 FR-D).
 pub fn settings_from_manager(
@@ -48,7 +48,7 @@ pub fn settings_from_manager(
     manager.get_codemode_settings()
 }
 
-/// `ToolInfo` view of one registered tool (`agent-session.ts:1579-1592`).
+/// `ToolInfo` view of one registered tool (`agent-session.ts:1625-1638 at Pi v1.10.0`).
 #[derive(Debug, Clone)]
 pub struct ToolInfo {
     pub name: String,
@@ -142,7 +142,7 @@ pub fn to_codemode_declaration(
 }
 
 /// Tools a script may call: every given tool except the codemode tool
-/// itself (tool.ts:164-166).
+/// itself (tool.ts:162-164 at Pi v1.10.0).
 pub fn get_codemode_callable_tools(tools: &[ToolInfo]) -> Vec<ToolInfo> {
     tools
         .iter()
@@ -184,7 +184,7 @@ fn loadout_tool_info(entry: &rpi_ext_host::types::ToolLoadoutEntry) -> ToolInfo 
 }
 
 /// How the codemode tool presents tools that are both declared and callable
-/// from scripts (`prepareCodemodeLoadout`, tool.ts:370-413).
+/// from scripts (`prepareCodemodeLoadout`, tool.ts:222-242 at Pi v1.10.0).
 fn prepare_codemode_loadout(
     loadout: &ToolLoadout,
     options: &CodemodeToolOptions,
@@ -275,7 +275,7 @@ fn prepare_codemode_loadout(
     }
 }
 
-/// `codemodeSchema` (tool.ts:78-83).
+/// `codemodeSchema` (tool.ts:96-100 at Pi v1.10.0).
 pub fn codemode_schema() -> Value {
     json!({
         "type": "object",
@@ -304,8 +304,9 @@ fn contains_identifier_word(code: &str, needle: &str) -> bool {
     false
 }
 
-/// `createCodemodeToolDefinition` (tool.ts:421-443).
-/// `getScriptReach` (codemode/tool.ts:416-419 @ b4afdddf): a script that
+/// `createCodemodeToolDefinition` (tool.ts:244-267 at Pi v1.10.0).
+/// `getScriptReach` (codemode/tool.ts:416-419 @ b4afdddf; removed in v1.10.0 —
+/// reachesTools returns [] and V111-03 takes over): a script that
 /// uses a discovery global reaches every tool; otherwise its identifier
 /// words may name tools/namespaces (the MCP wait matches a namespace
 /// contained in a word).
@@ -378,10 +379,10 @@ pub fn create_codemode_tool_definition(
         ]),
         parameters: codemode_schema(),
         // Capable models write the script as raw text instead of a JSON-escaped
-        // string (tool.ts:437).
+        // string (tool.ts:261 at Pi v1.10.0).
         constrained_sampling: Some(codemode_constrained_sampling()),
         output_schema: None,
-        // Scripts must not start other scripts (tool.ts:433).
+        // Scripts must not start other scripts (tool.ts:255 at Pi v1.10.0).
         exposure: ToolExposure::ModelOnly,
         namespace: None,
         annotations: None,
@@ -402,7 +403,7 @@ pub fn create_codemode_tool_definition(
     }
 }
 
-/// `constrainedSampling` (tool.ts:395): the Lark grammar that fixes the
+/// `constrainedSampling` (tool.ts:261 at Pi v1.10.0): the Lark grammar that fixes the
 /// optional `// @options:` line; the OpenAI adapters consume the grammar
 /// variants when the model supports grammar tools.
 pub fn codemode_constrained_sampling() -> Value {

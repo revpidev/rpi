@@ -140,7 +140,7 @@ impl ToolTimerState {
         lock_recover(&self.ticker).is_some()
     }
 
-    /// `toolTimerText` (render-utils.ts:146-170): `Elapsed 4.2s` while the
+    /// `toolTimerText` (render-utils.ts:146-164 at Pi v1.10.0): `Elapsed 4.2s` while the
     /// result is partial and `Took 4.2s` once it is final. A final result's
     /// recorded duration wins; the renderer's own clock is the fallback for
     /// live progress and for results stored without one.

@@ -285,7 +285,7 @@ impl CodemodeSandbox {
         let calls = Arc::new(Mutex::new(CallTable::default()));
         let mut output: Vec<CodemodeOutputItem> = Vec::new();
         // Reserve the shared worker slot immediately before the worker
-        // starts (`acquireWorker`, host.ts:20-46 @ b4afdddf). A denied
+        // starts (`acquireWorker`, host.ts:20-75 at Pi v1.10.0). A denied
         // reservation fails the execution without starting a worker.
         let release = match self.acquire_worker.as_ref() {
             None => None,
@@ -543,7 +543,7 @@ impl CodemodeSandbox {
         // after the output limit failed it) must not spin its worker thread.
         interrupt.store(true, Ordering::SeqCst);
         // Already cancelled by finish(): the record keeps "cancelled" and the
-        // worker is gone or going (execution.ts:410-448).
+        // worker is gone or going (execution.ts:426-464 at Pi v1.10.0).
         abort.cancel();
         drop(replies_tx);
         drop(handle);
@@ -675,7 +675,7 @@ fn parse_deep_value(text: &str) -> Result<Value, serde_json::Error> {
     Ok(value)
 }
 
-/// `handleDone` error branch (execution.ts:357-365): `{name?, message, stack?}`.
+/// `handleDone` error branch (execution.ts:365-373 at Pi v1.10.0): `{name?, message, stack?}`.
 fn parse_script_error(error: Option<&str>) -> CodemodeError {
     let parsed = error
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -750,7 +750,7 @@ fn complete_call(
                     table.records[index].duration_ms = duration;
                     // A call cut off by finish() keeps `cancelled`, even when
                     // the tool surfaces its own cancellation as an error
-                    // (execution.ts:410-448).
+                    // (execution.ts:426-464 at Pi v1.10.0).
                     match result {
                         Ok(value) if !execution.is_cancelled() => {
                             table.records[index].status = CodemodeCallStatus::Ok;
@@ -786,7 +786,7 @@ fn complete_call(
                     }
                 }
             }
-            // After finish(), no reply is needed (execution.ts:410-448).
+            // After finish(), no reply is needed (execution.ts:426-464 at Pi v1.10.0).
             None => return,
         }
     }
@@ -818,7 +818,7 @@ mod tests {
     use super::*;
 
     /// A worker slot is released when the worker thread actually exits, not
-    /// when the host settles the result (`acquireWorker`, host.ts:20-46).
+    /// when the host settles the result (`acquireWorker`, host.ts:20-75 at Pi v1.10.0).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn releases_a_reserved_slot_only_when_the_worker_thread_exits() {
         use std::sync::atomic::{AtomicBool, Ordering};

@@ -203,7 +203,7 @@ g15_check root-editions bash -o pipefail -c 'cargo metadata --no-deps --format-v
 g15_check wasm-extension-editions bash -o pipefail -c 'cd examples/wasm-extension && cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; eds=sorted({p[\"edition\"] for p in json.load(sys.stdin)[\"packages\"]}); assert eds==[\"2024\"], eds; print(\"wasm-extension editions 2024 ok\")"'
 g15_check msrv bash -c 'grep -q "^rust-version = \"1.95\"" Cargo.toml && echo "rust-version 1.95 ok"'
 g15_check no-mod-rs bash -c 'test -z "$(find . -name mod.rs -type f -not -path "./target/*" -not -path "./vendor/*" -not -path "./external/*")" && echo "mod.rs zero hits ok"'
-g15_check export-assets python3 scripts/sync-export-html-assets.py --pin fb0fe823539f6d04850f6e34748c01f01f212e1f --check
+g15_check export-assets python3 scripts/sync-export-html-assets.py --pin 23b38e60d3506a7fefc2b31db65e680f4d7a8350 --check
 g15_check benchmark-inputs python3 scripts/v019-benchmark/generate_inputs.py --check
 g15_check config-schemas python3 scripts/sync-config-schemas.py --check
 record_step g15-and-checks "$g15_fail" "$(( $(date +%s) - t0 ))"

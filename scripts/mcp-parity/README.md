@@ -7,7 +7,7 @@
 > remaining leg plus the shared fixture server.
 
 The built-in `crates/rpi-mcp` client is compared against the upstream package
-client `external/pi/packages/mcp` @ `fb0fe823` (v1.7.0, read-only). The
+client `external/pi/packages/mcp` @ `23b38e60` (v1.10.0 target, read-only). The
 shared fixture server (`fixture-server.mjs`, stdio) drives both sides, and
 the normalized transcripts/results are diffed:
 
@@ -37,6 +37,8 @@ dependency closure beyond an npm install that contains tsx:
   `/tmp/rpi-mcp-parity-deps`); tsx may instead be resolved from
   `external/pi/node_modules`.
 - `RPI_MCP_PARITY_UPSTREAM` — upstream pi source root (default `external/pi`).
+- `RPI_MCP_PARITY_UPSTREAM_PIN` — pin label in the report (default `23b38e60`,
+  the v1.10.0 target; set `fb0fe823` when pointing at the v1.7.0 regression track).
 - `RPI_MCP_PARITY_CARGO` — cargo binary (default `cargo`).
 - `--out-dir <dir>` — report directory override (default
   `fixtures/generated/mcp-parity/`).

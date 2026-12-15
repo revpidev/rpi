@@ -18,7 +18,7 @@ pub const DEFAULT_INPUT_SCHEMA_MAX_CHARS: usize = 16_000;
 /// Local `$ref` expansions per rendered schema (declarations.ts:12).
 const MAX_REF_EXPANSIONS: usize = 32;
 /// JSON Schema keywords with a number or string value shown as
-/// `@keyword value` property tags (declarations.ts:14-34).
+/// `@keyword value` property tags (declarations.ts:14-26 at Pi v1.10.0).
 const TAG_KEYWORDS: [&str; 11] = [
     "minimum",
     "exclusiveMinimum",
@@ -42,7 +42,7 @@ const MAX_TAG_CHARS: usize = 80;
 /// Characters that end a `//` comment (declarations.ts:33-34).
 const LINE_TERMINATORS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
 
-/// `RenderDeclarationsOptions` (declarations.ts:35-44) collapsed to the two
+/// `RenderDeclarationsOptions` (declarations.ts:35-38 at Pi v1.10.0) collapsed to the two
 /// slices.
 #[derive(Default)]
 pub struct RenderDeclarationsOptions<'a> {
@@ -124,7 +124,7 @@ pub fn render_tool_signature(tool: &CodemodeToolInfo, input_max_chars: Option<us
 }
 
 /// A tool's sample: the description followed by the tool's declaration
-/// (declarations.ts:91-99).
+/// (declarations.ts:91-97 at Pi v1.10.0).
 pub fn render_tool_sample(tool: &CodemodeToolInfo) -> String {
     let declaration = format!(
         "declare const tools: {{ {} }};",
@@ -224,7 +224,7 @@ fn union(types: Vec<String>) -> String {
 }
 
 /// Convert a JSON Schema to a TypeScript type expression
-/// (declarations.ts:133-153): a result longer than `max_chars` is rendered
+/// (declarations.ts:210-216 at Pi v1.10.0): a result longer than `max_chars` is rendered
 /// again without constraint tags, and renders as `unknown` if it is still too
 /// long.
 pub fn schema_to_type(schema: &Value, max_chars: Option<usize>) -> String {
@@ -529,7 +529,7 @@ fn escape_line_terminators(tag: &str) -> String {
 
 /// Constraints of a property that its TypeScript type cannot express, as
 /// JSDoc-style tags: `@integer @minimum 1 @maximum 100 @default 20`
-/// (declarations.ts:253-301).
+/// (declarations.ts:335-383 at Pi v1.10.0).
 fn constraint_tags(property: &Value) -> String {
     let Some(property) = property.as_object() else {
         return String::new();

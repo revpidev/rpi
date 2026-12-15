@@ -437,7 +437,7 @@ pub fn validate_read_resource_result(value: &Value) -> Result<ReadResourceResult
 }
 
 /// The `CallToolResult` shape, validated and normalized (`content` defaults
-/// to `[]`; client.ts:143-150). `structuredContent` may be any JSON value,
+/// to `[]`; client.ts:232-237 at Pi v1.10.0). `structuredContent` may be any JSON value,
 /// including arrays and an explicit `null` (MCP 2026-07-28); `None` means the
 /// field is missing and `Some(Value::Null)` means it is present as null.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -451,7 +451,7 @@ pub struct CallToolResult {
     pub extra: Map<String, Value>,
 }
 
-/// `validateCallToolResult` (client.ts:143-150).
+/// `validateCallToolResult` (client.ts:232-237 at Pi v1.10.0).
 pub fn validate_call_tool_result(value: &Value) -> Result<CallToolResult, McpError> {
     let Some(map) = value.as_object() else {
         return Err(invalid("Invalid MCP tools/call result"));

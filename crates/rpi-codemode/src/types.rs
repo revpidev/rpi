@@ -80,7 +80,7 @@ pub struct CodemodeToolInfo {
     pub description: Option<String>,
     pub input_schema: Option<CodemodeJsonSchema>,
     pub output_schema: Option<CodemodeJsonSchema>,
-    /// Globals only: explicit TypeScript signature (declarations.ts:76-90).
+    /// Globals only: explicit TypeScript signature (declarations.ts:76-85 at Pi v1.10.0).
     pub signature: Option<String>,
 }
 
@@ -112,7 +112,7 @@ pub enum CodemodeCallStatus {
     Cancelled,
 }
 
-/// `CodemodeCall` (types.ts:51-55).
+/// `CodemodeCall` (types.ts:53-57 at Pi v1.10.0).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodemodeCall {
@@ -121,7 +121,7 @@ pub struct CodemodeCall {
     pub duration_ms: f64,
 }
 
-/// `CodemodeErrorKind` (types.ts:57-65).
+/// `CodemodeErrorKind` (types.ts:59-73 at Pi v1.10.0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CodemodeErrorKind {
@@ -202,11 +202,11 @@ impl CodemodeTimeout {
 
 /// Releases one reserved worker slot. Called exactly once: when the worker
 /// thread actually exits, or when the worker could not be started
-/// (types.ts:149-155 `acquireWorker`).
+/// (types.ts:155 `acquireWorker` at Pi v1.10.0).
 pub type WorkerRelease = Box<dyn FnOnce() + Send>;
 
 /// Reserves one worker slot synchronously immediately before a worker thread
-/// starts (types.ts:146-153 `acquireWorker`). `Err` denies admission without
+/// starts (types.ts:155 `acquireWorker` at Pi v1.10.0). `Err` denies admission without
 /// starting a worker. The release callback must not panic.
 pub type AcquireWorker = Arc<dyn Fn() -> Result<WorkerRelease, String> + Send + Sync>;
 
@@ -235,7 +235,7 @@ pub struct CodemodeSandboxOptions {
     pub worker_exit_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// `CodemodeExecuteOptions` (types.ts:245-254).
+/// `CodemodeExecuteOptions` (types.ts:247-270 at Pi v1.10.0).
 #[derive(Default)]
 pub struct CodemodeExecuteOptions {
     pub signal: Option<CancellationToken>,
@@ -259,7 +259,7 @@ pub const MAX_STORE_TOTAL_CHARS: usize = 1024 * 1024;
 /// characters of text and base64 image data, and items. The host keeps all
 /// output until the script ends, so without a limit a script that prints in
 /// a loop grows the host's memory until it crashes. The item limit covers
-/// loops that print empty strings (prelude-source.ts:39-42).
+/// loops that print empty strings (prelude-source.ts:50 at Pi v1.10.0).
 pub const MAX_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
 pub const MAX_OUTPUT_ITEMS: usize = 100_000;
 

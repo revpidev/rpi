@@ -24,21 +24,22 @@ pub struct ToolSearchDocument {
     pub namespace_text: Option<String>,
 }
 
-/// `ToolSearchMatch` (tool.ts:33-36).
+/// `ToolSearchMatch` (tool.ts:33-36 at Pi v1.7.0) was removed in v1.10.0;
+/// tool_search uses searchCatalog (V111-03).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSearchMatch {
     pub name: String,
     pub score: f64,
 }
 
-/// `STOP_WORDS` (tool.ts:39-61).
+/// `STOP_WORDS` (ranking.ts:120-142 at Pi v1.10.0).
 const STOP_WORDS: [&str; 21] = [
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on",
     "or", "that", "the", "this", "to", "with",
 ];
 
 /// Naive singular form, so `issues` matches `issue` and `searches` matches
-/// `search` (tool.ts:70-76).
+/// `search` (ranking.ts:163-168 at Pi v1.10.0).
 fn stem(term: &str) -> String {
     if term.len() > 4 && term.ends_with("ies") {
         return format!("{}y", &term[..term.len() - 3]);
@@ -59,7 +60,7 @@ fn stem(term: &str) -> String {
 }
 
 /// Unicode NFC normalization, identifier boundaries, UAX#29 word boundaries,
-/// and English stop words/singular forms (tool.ts:71-80).
+/// and English stop words/singular forms (ranking.ts:145-160 at Pi v1.10.0).
 pub fn tokenize(text: &str) -> Vec<String> {
     use unicode_normalization::UnicodeNormalization;
     use unicode_segmentation::UnicodeSegmentation;
@@ -169,7 +170,7 @@ fn resolve_local_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> 
 }
 
 /// Schema descriptions and property names, following referenced local schemas
-/// once and never walking unreferenced definitions (tool.ts:104-126).
+/// once and never walking unreferenced definitions (ranking.ts:206-227 at Pi v1.10.0).
 fn schema_text(schema: &Value, root: &Value, seen: &mut HashSet<usize>, parts: &mut Vec<String>) {
     let Some(object) = schema.as_object() else {
         return;
@@ -204,7 +205,7 @@ fn schema_text(schema: &Value, root: &Value, seen: &mut HashSet<usize>, parts: &
 }
 
 /// Description and schema text stay separate from the tool and namespace names
-/// (tool.ts:131-141).
+/// (tool.ts:131-141 at Pi v1.7.0; removed in v1.10.0, superseded by toolSearchText in ranking.ts; V111-03).
 pub fn create_tool_search_document(
     name: &str,
     description: &str,
@@ -236,7 +237,7 @@ pub fn create_tool_search_document(
 }
 
 /// Okapi BM25 with the usual parameters. Ties keep document order
-/// (tool.ts:213-261).
+/// (tool.ts:213-261 at Pi v1.7.0; removed in v1.10.0, superseded by rankDocuments in ranking.ts; V111-03).
 pub struct Bm25Ranker {
     k1: f64,
     b: f64,
@@ -408,7 +409,7 @@ fn exact_name_query(query: &str, name: &str) -> bool {
     normalized == query || normalized.ends_with(&format!("__{query}"))
 }
 
-/// `toolSearchSchema` (tool.ts:264-269).
+/// `toolSearchSchema` (tool.ts:20-25 at Pi v1.10.0).
 pub fn tool_search_schema() -> Value {
     json!({
         "type": "object",
@@ -421,10 +422,10 @@ pub fn tool_search_schema() -> Value {
     })
 }
 
-/// `TOOL_SEARCH_DESCRIPTION` (tool.ts:320).
+/// `TOOL_SEARCH_DESCRIPTION` (tool.ts:90 at Pi v1.10.0).
 pub const TOOL_SEARCH_DESCRIPTION: &str = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`.";
 
-/// `isSearchable` (tool.ts:292-294).
+/// `isSearchable` (tool.ts:48-50 at Pi v1.10.0).
 fn is_searchable(exposure: ToolExposure) -> bool {
     matches!(exposure, ToolExposure::Codemode | ToolExposure::Deferred)
 }
@@ -470,7 +471,7 @@ fn parse_searchable_tools(api: &ExtensionApi) -> Vec<SearchableTool> {
 }
 
 /// Rank the searchable tools that are not active yet and activate the
-/// matches, so the next model call declares them (tool.ts:300-315).
+/// matches, so the next model call declares them (tool.ts:56-84 at Pi v1.10.0).
 pub fn search_and_load(api: &ExtensionApi, query: &str, limit: usize) -> Vec<(String, String)> {
     let active = api.get_active_tools().unwrap_or_default();
     let active_set: HashSet<&str> = active.iter().map(String::as_str).collect();
@@ -508,7 +509,7 @@ pub fn search_and_load(api: &ExtensionApi, query: &str, limit: usize) -> Vec<(St
         .collect()
 }
 
-/// `createToolSearchToolDefinition` (tool.ts:322-349).
+/// `createToolSearchToolDefinition` (tool.ts:92-118 at Pi v1.10.0).
 pub fn create_tool_search_tool_definition(api: ExtensionApi) -> ToolDefinition {
     ToolDefinition {
         name: TOOL_SEARCH_TOOL_NAME.to_owned(),
@@ -522,7 +523,7 @@ pub fn create_tool_search_tool_definition(api: ExtensionApi) -> ToolDefinition {
         constrained_sampling: None,
         output_schema: None,
         // Searching is not something scripts need; it changes what the model
-        // sees (tool.ts:335).
+        // sees (tool.ts:105 at Pi v1.10.0).
         exposure: ToolExposure::ModelOnly,
         namespace: None,
         annotations: None,

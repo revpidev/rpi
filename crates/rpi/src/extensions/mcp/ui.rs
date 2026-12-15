@@ -2028,7 +2028,7 @@ impl McpBuiltinState {
         } else {
             // A direct MCP call waits for its own server, including a
             // reconnect that is still closing its old transport
-            // (index.ts:1191-1209).
+            // (index.ts:1306 at Pi v1.10.0).
             let owner = lock(&self.tools)
                 .tool_owners
                 .get(tool_name)

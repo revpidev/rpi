@@ -1,6 +1,6 @@
 //! Process-wide codemode worker capacity (port of the admission queue in
-//! `packages/coding-agent/src/extensions/codemode/execute.ts:55-110`
-//! @ b4afdddf).
+//! `packages/coding-agent/src/extensions/codemode/execute.ts:87-107`
+//! at Pi v1.10.0; first ported @ b4afdddf).
 //!
 //! Every script, including those started by in-process subagents, shares one
 //! queue in this process. A worker holds its slot until its thread actually
@@ -17,14 +17,14 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// Default worker limit (execute.ts:58).
+/// Default worker limit (execute.ts:67 at Pi v1.10.0).
 pub const DEFAULT_MAX_WORKERS: usize = 2;
-/// How long a script waits for a free worker before failing (execute.ts:69).
+/// How long a script waits for a free worker before failing (execute.ts:78 at Pi v1.10.0).
 pub const WORKER_WAIT_MS: u64 = 60_000;
 /// Product configuration key (ADR-0001 maps upstream `PI_` to `RPI_`).
 pub const MAX_WORKERS_ENV: &str = "RPI_CODEMODE_MAX_WORKERS";
 
-/// `maxCodemodeWorkers` (execute.ts:60-64): the environment value if it is a
+/// `maxCodemodeWorkers` (execute.ts:70-73 at Pi v1.10.0): the environment value if it is a
 /// positive integer, else the default. Read on every admission and every
 /// grant so a host can change it at runtime.
 pub fn max_workers() -> usize {
@@ -134,7 +134,7 @@ struct PoolState {
 }
 
 /// A shared worker-capacity queue (`admitCodemodeWorkers`,
-/// `releaseCodemodeWorker`, execute.ts:96-113).
+/// `releaseCodemodeWorker`, execute.ts:110-120 at Pi v1.10.0).
 pub struct WorkerPool {
     limit: Arc<dyn Fn() -> usize + Send + Sync>,
     state: Mutex<PoolState>,
@@ -167,7 +167,7 @@ impl WorkerPool {
     }
 
     /// Reserve one slot, waiting in arrival order while all are taken
-    /// (`reserveCodemodeWorker`, execute.ts:75-95). Cancelling the wait does
+    /// (`reserveCodemodeWorker`, execute.ts:87-107 at Pi v1.10.0). Cancelling the wait does
     /// not release a worker that is already running.
     pub async fn reserve(
         self: &Arc<Self>,
@@ -179,7 +179,7 @@ impl WorkerPool {
         }
         // Always join the queue and run the same FIFO drain as a release:
         // this is upstream `reserveCodemodeWorker` + `admitCodemodeWorkers`
-        // (execute.ts:78-105), and it keeps an older waiter ahead of a
+        // (execute.ts:87-115 at Pi v1.10.0), and it keeps an older waiter ahead of a
         // newcomer when the limit was raised in the meantime.
         let (id, receiver) = {
             let mut state = lock(&self.state);
@@ -223,7 +223,7 @@ impl WorkerPool {
     }
 
     /// Release one slot and hand free capacity to waiters in arrival order
-    /// (`releaseCodemodeWorker`, execute.ts:108-113). Only a
+    /// (`releaseCodemodeWorker`, execute.ts:117-120 at Pi v1.10.0). Only a
     /// [`WorkerReservation`] calls this.
     fn release(self: &Arc<Self>) {
         self.reclaim_slot();
@@ -238,7 +238,7 @@ impl WorkerPool {
     }
 
     /// Give free slots to waiters in arrival order (`admitCodemodeWorkers`,
-    /// execute.ts:96-105). Each grant carries the slot as a RAII reservation,
+    /// execute.ts:110-115 at Pi v1.10.0). Each grant carries the slot as a RAII reservation,
     /// so a receiver that disappears after the send still releases it.
     fn admit(self: &Arc<Self>) {
         loop {
@@ -383,7 +383,7 @@ mod tests {
     }
 
     /// Raising the limit while a waiter is queued admits the oldest waiter,
-    /// not the newcomer (`admitCodemodeWorkers`, execute.ts:96-105).
+    /// not the newcomer (`admitCodemodeWorkers`, execute.ts:110-115 at Pi v1.10.0).
     #[tokio::test]
     async fn a_raised_limit_grants_the_oldest_waiter_first() {
         let limit = Arc::new(AtomicUsize::new(2));

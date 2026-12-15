@@ -14,12 +14,12 @@ use crate::config::get_docs_path;
 use crate::extensions::codemode::tool::{ToolInfo, to_codemode_declaration};
 
 /// Characters per token when estimating the cost of a tool section
-/// (tool.ts:144).
+/// (discovery.ts:77 at Pi v1.10.0).
 const CHARS_PER_TOKEN: usize = 4;
 
 const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
 
-/// `CODEMODE_DOCS_PATH` (tool.ts:121): the reference model-facing doc.
+/// `CODEMODE_DOCS_PATH` (tool.ts:134 at Pi v1.10.0): the reference model-facing doc.
 pub fn codemode_docs_path() -> String {
     get_docs_path()
         .join("codemode.md")
@@ -27,7 +27,8 @@ pub fn codemode_docs_path() -> String {
         .into_owned()
 }
 
-/// One line per global; the details live in the docs path (tool.ts:123-136).
+/// One line per global; the details live in the docs path (tool.ts:123-136 at Pi v1.7.0;
+/// removed in v1.10.0, superseded by CODEMODE_DESCRIPTION in discovery.ts; V111-03).
 fn describe_globals(models: bool) -> String {
     let mut lines = vec![
         "Globals:".to_owned(),
@@ -44,7 +45,8 @@ fn describe_globals(models: bool) -> String {
     lines.join("\n")
 }
 
-/// `CodemodeDescriptionOptions` (tool.ts:163-179).
+/// `CodemodeDescriptionOptions` (tool.ts:163-179 at Pi v1.7.0; removed in v1.10.0,
+/// superseded by codemodeSection in discovery.ts; V111-03).
 #[derive(Default)]
 pub struct CodemodeDescriptionOptions {
     pub models: bool,
@@ -61,7 +63,8 @@ pub struct CodemodeDescriptionOptions {
 }
 
 /// `### \`id\` (\`raw name\`)` followed by the tool's description and
-/// declaration (tool.ts:180-185).
+/// declaration (tool.ts:180-185 at Pi v1.7.0; removed in v1.10.0,
+/// superseded by codemodeSection in discovery.ts; V111-03).
 fn render_tool_section(declaration: &rpi_codemode::CodemodeToolInfo) -> String {
     let id = to_codemode_identifier(&declaration.name);
     let heading = if id == declaration.name {
@@ -83,7 +86,8 @@ struct CatalogGroup {
     entries: Vec<CatalogEntry>,
 }
 
-/// Pick the tool sections that fit the budget (tool.ts:203-227).
+/// Pick the tool sections that fit the budget (tool.ts:203-227 at Pi v1.7.0; removed
+/// in v1.10.0, superseded by selectDeclarations in discovery.ts; V111-03).
 fn select_catalog(groups: &[CatalogGroup], budget: Option<usize>) -> HashSet<String> {
     let Some(budget) = budget else {
         return groups
@@ -135,7 +139,8 @@ fn select_catalog(groups: &[CatalogGroup], budget: Option<usize>) -> HashSet<Str
     shown
 }
 
-/// `createCodemodeDescription` (tool.ts:228-276).
+/// `createCodemodeDescription` (tool.ts:228-276 at Pi v1.7.0; removed in v1.10.0,
+/// superseded by CODEMODE_DESCRIPTION + codemodeSection in discovery.ts; V111-03).
 pub fn create_codemode_description(
     tools: &[ToolInfo],
     options: &CodemodeDescriptionOptions,
@@ -236,7 +241,7 @@ pub fn create_codemode_description(
 
 /// The field names of an object schema, `{ output, exit_code, full_output_path? }`,
 /// with the fields of object-typed fields `depth` levels deep:
-/// `{ content, structuredContent?: { results } }` (tool.ts:274-289). `None`
+/// `{ content, structuredContent?: { results } }` (tool.ts:274-289 at Pi v1.7.0). `None`
 /// for other schemas.
 fn describe_fields(schema: Option<&serde_json::Value>, depth: usize) -> Option<String> {
     let object = schema?.as_object()?;
@@ -280,7 +285,8 @@ fn describe_fields(schema: Option<&serde_json::Value>, depth: usize) -> Option<S
 
 /// What a script call resolves to, in one line: `a string`, the field names
 /// of an object (see [`describe_fields`]), or the rendered type for anything
-/// else (tool.ts:308-318).
+/// else (tool.ts:308-318 at Pi v1.7.0; removed in v1.10.0, superseded by
+/// describeToolOutput in declarations.ts; V111-03).
 pub fn describe_output(schema: Option<&serde_json::Value>) -> String {
     let rendered = render_tool_output_type(schema);
     if rendered == "string" {
@@ -296,7 +302,7 @@ pub fn describe_output(schema: Option<&serde_json::Value>) -> String {
 }
 
 /// A declared tool's description followed by how scripts call it and what
-/// the call resolves to (tool.ts:354-357).
+/// the call resolves to (tool.ts:210-214 at Pi v1.10.0).
 pub fn describe_script_call(tool: &ToolInfo) -> String {
     let declaration = to_codemode_declaration(tool, &[]);
     format!(

@@ -100,9 +100,9 @@ it is in scope.
 ## Non-negotiable rules
 
 1. **Upstream parity pin.** The behavioral gold standard is pinned in
-   `UPSTREAM.md` (currently `fb0fe823`, Pi v1.7.0). Behavior changes that
+   `UPSTREAM.md` (currently `23b38e60`, Pi v1.10.0). Behavior changes that
    diverge from upstream require an ADR first (registered in the docs
-   repository). The red-line pins (`fb0fe823` / subagents `f8248a7d` /
+   repository). The red-line pins (`23b38e60` / subagents `f8248a7d` /
    smart-fetch `feb6da00` / rpiv-mono `a410e921`) move only via the documented
    rebase process, never opportunistically. (mcp-adapter was removed from the
    pin set with ADR-0037, TE49.)

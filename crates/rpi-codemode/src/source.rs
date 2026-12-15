@@ -12,7 +12,7 @@ use serde_json::Value;
 /// `CODEMODE_OPTIONS_PREFIX` (source.ts:11).
 pub const CODEMODE_OPTIONS_PREFIX: &str = "// @options:";
 
-/// `CODEMODE_SOURCE_GRAMMAR` (source.ts:18-30). Kept verbatim for the
+/// `CODEMODE_SOURCE_GRAMMAR` (source.ts:22-30 at Pi v1.10.0). Kept verbatim for the
 /// constrained-sampling surface; rpi's providers do not currently consume a
 /// Lark grammar (see V16-07 §8-4 `[N/A]`).
 pub const CODEMODE_SOURCE_GRAMMAR: &str = r#"

@@ -3,20 +3,20 @@
   "repository": "external/pi",
   "remote": "https://github.com/earendil-works/pi.git",
   "regression": {
-    "tag": "v1.5.2",
-    "commit": "b4afdddf44e059c67ccf5097e5317d913521b470",
-    "tree": "ed418d79cb44d3690f110e1077c4612db033f2c9"
-  },
-  "target": {
     "tag": "v1.7.0",
     "commit": "fb0fe823539f6d04850f6e34748c01f01f212e1f",
     "tree": "12bd22b80a5e430b42054f55b5cf7885320950fb"
   },
+  "target": {
+    "tag": "v1.10.0",
+    "commit": "23b38e60d3506a7fefc2b31db65e680f4d7a8350",
+    "tree": "8a6d2142a5a329ba097d42b491e903166d26173d"
+  },
   "range": {
-    "commits": 1264,
-    "firstParentCommits": 562,
-    "files": 2267,
-    "insertions": 243082,
-    "deletions": 24777
+    "commits": 3247,
+    "firstParentCommits": 2852,
+    "files": 4615,
+    "insertions": 676310,
+    "deletions": 147245
   }
 }
