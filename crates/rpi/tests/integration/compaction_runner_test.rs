@@ -98,6 +98,8 @@ fn fixture(settings: CompactionSettings, responses: Vec<FauxResponseStep>) -> Fi
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -779,6 +781,8 @@ async fn abort_token_cleared_before_compaction_end_emit_manual_3852cb2b8() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -862,6 +866,8 @@ async fn abort_token_cleared_before_auto_compaction_end_emit_3852cb2b8() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -1056,6 +1062,8 @@ async fn manual_compact_marks_only_the_manual_abort_cell() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -1139,6 +1147,8 @@ async fn auto_compact_marks_only_the_auto_abort_cell() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -1417,6 +1427,8 @@ fn faux_provider_window_8192() -> Arc<FauxProvider> {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(65536),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     })

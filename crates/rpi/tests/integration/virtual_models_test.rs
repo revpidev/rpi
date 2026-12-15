@@ -369,6 +369,8 @@ async fn session_fixture(
                 cost: None,
                 context_window: Some(50_000),
                 max_tokens: Some(8192),
+                rank: None,
+                label: None,
             },
             FauxModelDefinition {
                 id: "impl-1".to_owned(),
@@ -379,6 +381,8 @@ async fn session_fixture(
                 cost: None,
                 context_window: Some(10_000),
                 max_tokens: Some(8192),
+                rank: None,
+                label: None,
             },
             FauxModelDefinition {
                 id: "plain-1".to_owned(),
@@ -389,6 +393,8 @@ async fn session_fixture(
                 cost: None,
                 context_window: Some(10_000),
                 max_tokens: Some(8192),
+                rank: None,
+                label: None,
             },
         ]),
         ..Default::default()

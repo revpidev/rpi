@@ -398,6 +398,8 @@ async fn w7_switch_session_cross_cwd_uses_async_trust_selector() {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -573,6 +575,8 @@ async fn w7_llama_command_dispatches_through_prompt_path() {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

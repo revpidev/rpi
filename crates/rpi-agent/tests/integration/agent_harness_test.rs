@@ -950,6 +950,8 @@ async fn test_save_point_refreshes_config_body() {
                 cost: None,
                 context_window: None,
                 max_tokens: None,
+                rank: None,
+                label: None,
             },
             FauxModelDefinition {
                 id: "second".to_owned(),
@@ -960,6 +962,8 @@ async fn test_save_point_refreshes_config_body() {
                 cost: None,
                 context_window: None,
                 max_tokens: None,
+                rank: None,
+                label: None,
             },
         ]),
         ..Default::default()

@@ -212,6 +212,10 @@ pub struct FauxModelDefinition {
     pub cost: Option<ModelCostRates>,
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
+    /// #12926: place among similar matches in model lists and fuzzy lookups.
+    pub rank: Option<i32>,
+    /// #12926: short note shown next to the model in lists and search.
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -283,6 +287,8 @@ impl FauxProvider {
                 cost: Some(ModelCostRates::default()),
                 context_window: Some(DEFAULT_CONTEXT_WINDOW),
                 max_tokens: Some(DEFAULT_MAX_TOKENS),
+                rank: None,
+                label: None,
             }]
         });
         let models = definitions
@@ -312,6 +318,8 @@ impl FauxProvider {
                 compat: None,
                 sampling_params: None,
                 sampling_params_by_thinking_level: None,
+                rank: d.rank,
+                label: d.label,
             })
             .collect();
 

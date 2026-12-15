@@ -199,6 +199,8 @@ async fn fixture_shared(
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -731,6 +733,8 @@ async fn ctx_session_file_round_trip() {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -859,6 +863,8 @@ async fn fixture_with_settings(
             cost: None,
             context_window: Some(context_window),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

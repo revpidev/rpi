@@ -283,6 +283,8 @@ fn post_login_selection_defer_predicate_matches_upstream() {
         compat: None,
         sampling_params: None,
         sampling_params_by_thinking_level: None,
+        rank: None,
+        label: None,
     };
     // Unknown placeholder + empty snapshot → defer (the account-catalog
     // case: "Refreshing model catalog…" until discovery completes).
@@ -1643,6 +1645,8 @@ fn find_exact_model_match_semantics() {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         },
         Model {
             id: "m1".into(),
@@ -1662,6 +1666,8 @@ fn find_exact_model_match_semantics() {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         },
         Model {
             id: "m1".into(),
@@ -1681,6 +1687,8 @@ fn find_exact_model_match_semantics() {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         },
     ];
     // Canonical provider/id.

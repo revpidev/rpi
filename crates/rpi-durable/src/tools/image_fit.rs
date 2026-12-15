@@ -309,6 +309,8 @@ mod tests {
             sampling_params_by_thinking_level: None,
             headers: None,
             compat: None,
+            rank: None,
+            label: None,
         };
         assert_eq!(
             image_limits(Some(&model)),

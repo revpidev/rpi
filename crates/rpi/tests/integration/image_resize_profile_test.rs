@@ -83,6 +83,8 @@ fn model_definition(id: &str, profile: Option<ModelImageResizeOptions>) -> FauxM
         cost: None,
         context_window: Some(200_000),
         max_tokens: Some(8192),
+        rank: None,
+        label: None,
     }
 }
 

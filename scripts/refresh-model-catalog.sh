@@ -2,12 +2,13 @@
 # Refreshes or checks the vendored built-in model catalog. Generated data is
 # read-only; all content changes come from the pinned upstream generator.
 #
-# Generate in a throwaway worktree at the pinned commit, never in external/pi:
+# Generate in a throwaway worktree at the pinned commit (link node_modules from
+# external/pi), never in external/pi:
 #   git -C external/pi worktree add --detach /tmp/rpi-catalog-gen <pin>
 #   ln -s "$PWD/external/pi/node_modules" /tmp/rpi-catalog-gen/node_modules
+#   ln -s "$PWD/external/pi/packages/ai/node_modules" /tmp/rpi-catalog-gen/packages/ai/node_modules
 #   cd /tmp/rpi-catalog-gen/packages/ai
-#   node scripts/generate-models.ts --strict \
-#     --json-output /tmp/rpi-site-catalog
+#   node catalog/generate.ts --strict
 #
 # Vendor the same snapshot into rpi, or verify an existing vendoring without
 # changing files:

@@ -106,6 +106,8 @@ fn default_models() -> Vec<FauxModelDefinition> {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         },
         FauxModelDefinition {
             id: "faux-2".to_owned(),
@@ -116,6 +118,8 @@ fn default_models() -> Vec<FauxModelDefinition> {
             cost: None,
             context_window: Some(100_000),
             max_tokens: Some(4096),
+            rank: None,
+            label: None,
         },
     ]
 }
@@ -790,6 +794,8 @@ async fn cycle_commands_null_data_paths() {
                 cost: None,
                 context_window: Some(8192),
                 max_tokens: Some(4096),
+                rank: None,
+                label: None,
             }]),
             ..Default::default()
         },

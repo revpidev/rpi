@@ -59,7 +59,7 @@ fn test_vendored_files_match_manifest_sha256() {
     )
     .expect("manifest json");
     let files = manifest["files"].as_object().expect("files");
-    assert_eq!(files.len(), 43);
+    assert_eq!(files.len(), 44);
     for (name, hash) in files {
         let bytes = std::fs::read(data_dir().join(name)).expect("vendored file");
         assert_eq!(
@@ -223,9 +223,9 @@ fn test_catalog_field_by_field_roundtrip() {
             total += 1;
         }
     }
-    // v1.7.0 generator @ fb0fe823, snapshot 2026-12-08T03:20:39.924Z:
-    // 1683 chat + 78 image + 93 classifier entries.
-    assert_eq!(total, 1854);
+    // v1.10.0 generator @ 23b38e60, snapshot 2026-12-15T09:26:10.866Z:
+    // 1694 chat + 89 image + 107 classifier entries.
+    assert_eq!(total, 1890);
 }
 
 /// FR-E R2 (V14-09): every `compat` key present in the vendored JSON must
@@ -279,10 +279,10 @@ fn test_catalog_accessors_and_generated_at() {
         }
     }
     // Pinned to the vendored .manifest.json generatedAt
-    // (2026-12-08T03:20:39.924Z); update on catalog refresh.
+    // (2026-12-15T09:26:10.866Z); update on catalog refresh.
     assert_eq!(
         get_builtin_model_data_generated_at(),
-        Some(1_796_700_039_924)
+        Some(1_797_326_770_866)
     );
 }
 
@@ -337,6 +337,203 @@ fn test_v18_required_catalog_walk() {
     assert!(
         get_builtin_model("openai-codex", "gpt-5.5").is_none(),
         "ChatGPT-rejected models stay removed after fdce48eb4"
+    );
+}
+
+/// V111-01 R2-A01: required v1.10.0 catalog walk, generated from the pinned
+/// generator (2026-12-15T09:26:10.866Z snapshot) rather than hand-edited JSON.
+#[test]
+fn test_v111_required_catalog_walk() {
+    use rpi_ai::types::{ModelThinkingLevel, ThinkingFormat, ThinkingTokenBudgetField};
+
+    // gpt-6.3-astra: long-context tiers, tool search, additional tools,
+    // mid-conversation effort, and `off` unsupported.
+    let astra = get_model("openai", "gpt-6.3-astra");
+    assert_eq!(astra.api.as_str(), "openai-responses");
+    assert_eq!(astra.cost.rates.input, 8.0);
+    assert_eq!(astra.cost.rates.output, 40.0);
+    assert_eq!(astra.cost.rates.cache_read, 0.4);
+    assert_eq!(astra.cost.rates.cache_write, 10.0);
+    let tiers = astra.cost.tiers.as_ref().expect("astra long-context tier");
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0].input_tokens_above, 272_000);
+    assert_eq!(tiers[0].rates.input, 16.0);
+    assert_eq!(tiers[0].rates.output, 60.0);
+    assert_eq!(tiers[0].rates.cache_read, 0.8);
+    assert_eq!(tiers[0].rates.cache_write, 20.0);
+    let compat = astra.compat.as_ref().expect("astra compat");
+    assert_eq!(compat.supports_tool_search, Some(true));
+    assert_eq!(compat.supports_additional_tools, Some(true));
+    assert_eq!(compat.supports_mid_convo_effort, Some(true));
+    let map = astra
+        .thinking_level_map
+        .as_ref()
+        .expect("astra thinking map");
+    assert_eq!(map.get(&ModelThinkingLevel::Off), Some(&None));
+    assert_eq!(map.get(&ModelThinkingLevel::Minimal), Some(&None));
+    let codex_astra = get_model("openai-codex", "gpt-6.3-astra");
+    assert_eq!(codex_astra.context_window, 272_000);
+    assert_eq!(codex_astra.max_tokens, 128_000);
+
+    // google-ai-ultra.json: four zero-cost 1M/64K models embedded in the
+    // catalog but never registered in `builtin_providers()`.
+    let ultra = rpi_ai::generated::get_builtin_models("google-ai-ultra");
+    assert_eq!(ultra.len(), 4);
+    for id in [
+        "gemini-3.5-flash-lite",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    ] {
+        let model = get_model("google-ai-ultra", id);
+        assert_eq!(model.api.as_str(), "google-interactions");
+        assert_eq!(model.context_window, 1_048_576);
+        assert_eq!(model.max_tokens, 65_536);
+        assert_eq!(model.cost.rates.input, 0.0);
+        assert_eq!(model.cost.rates.output, 0.0);
+        let limits = model.input_limits.expect("input limits");
+        assert_eq!(limits.max_request_bytes, Some(104_857_600));
+        let images = limits.images.expect("image limits");
+        assert_eq!(images.max_per_request, Some(3600));
+    }
+    assert!(
+        rpi_ai::providers::builtin_providers()
+            .iter()
+            .all(|provider| provider.id() != "google-ai-ultra"),
+        "google-ai-ultra must not join builtin_providers()"
+    );
+
+    // deepseek mid-conversation system message flip.
+    assert_eq!(
+        get_model("deepseek", "deepseek-flash")
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_mid_convo_system_messages),
+        Some(true)
+    );
+    assert_eq!(
+        get_model("deepseek", "deepseek-v4-pro")
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_mid_convo_system_messages),
+        None
+    );
+
+    // groq: strict mode off for every model.
+    for model in rpi_ai::generated::get_builtin_models("groq") {
+        assert_eq!(
+            model
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.supports_strict_mode),
+            Some(false),
+            "{} must disable strict mode",
+            model.id
+        );
+    }
+
+    // qwen-token-plan*: toggle models keep no `off: null` restriction; the
+    // toggle-only qwen3.6/qwen3.7 models carry `thinking_budget`.
+    for provider in [
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "qwen-token-plan-individual",
+        "qwen-token-plan-individual-cn",
+    ] {
+        for id in ["qwen3.8-max", "deepseek-v4.1-flash"] {
+            let model = get_model(provider, id);
+            let map = model.thinking_level_map.as_ref().expect("thinking map");
+            assert!(
+                !map.contains_key(&ModelThinkingLevel::Off),
+                "{provider}/{id} must drop the off:null entry"
+            );
+            assert_eq!(
+                model
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.thinking_format),
+                Some(ThinkingFormat::Qwen)
+            );
+        }
+        for id in ["qwen3.6-flash", "qwen3.7-max"] {
+            let model = get_model(provider, id);
+            assert!(model.thinking_level_map.is_none(), "{provider}/{id}");
+            assert_eq!(
+                model
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.thinking_token_budget_field),
+                Some(ThinkingTokenBudgetField::ThinkingBudget),
+                "{provider}/{id}"
+            );
+        }
+    }
+    for provider in ["qwen-token-plan", "qwen-token-plan-cn"] {
+        let model = get_model(provider, "kimi-k3.1-pro");
+        let map = model.thinking_level_map.as_ref().expect("thinking map");
+        assert!(!map.contains_key(&ModelThinkingLevel::Off), "{provider}");
+    }
+
+    // baseten: five System One decision classifiers (no chat models).
+    let baseten_classifiers = rpi_ai::generated::get_builtin_classifier_models("baseten");
+    assert_eq!(baseten_classifiers.len(), 5);
+    for model in &baseten_classifiers {
+        assert_eq!(model.api.as_str(), "typesafe-system-one");
+    }
+    let decision_ids: Vec<&str> = baseten_classifiers.iter().map(|m| m.id.as_str()).collect();
+    for id in [
+        "decision-models/baseten-bison-latest",
+        "decision-models/baseten-groundhog-latest",
+        "decision-models/baseten-elephant-9b-latest",
+        "decision-models/baseten-mammoth-27b-latest",
+        "decision-models/baseten-joey-2b-latest",
+    ] {
+        assert!(decision_ids.contains(&id), "missing {id}");
+    }
+
+    // opencode/opencode-go: new decision classifiers; Zen jev-1.13* is now
+    // image-capable at 64K context.
+    for provider in ["opencode", "opencode-go"] {
+        for id in ["jev-1.14", "gemini-decision-1", "gpt-6-luna-decision"] {
+            let model = rpi_ai::generated::get_builtin_classifier_models(provider)
+                .into_iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{provider}/{id} classifier missing"));
+            assert_eq!(model.api.as_str(), "typesafe-system-one");
+        }
+    }
+    for id in ["jev-1.13", "jev-1.13-free"] {
+        let model = rpi_ai::generated::get_builtin_classifier_models("opencode")
+            .into_iter()
+            .find(|model| model.id == id)
+            .unwrap_or_else(|| panic!("opencode/{id} classifier missing"));
+        assert_eq!(model.context_window, 64_000);
+        assert_eq!(model.input, vec![InputModality::Text, InputModality::Image]);
+    }
+
+    // openrouter: image models split across the two image APIs.
+    let openrouter_images = rpi_ai::generated::get_builtin_image_models("openrouter");
+    assert!(
+        openrouter_images
+            .iter()
+            .any(|model| model.api.as_str() == "openrouter-images")
+    );
+    assert!(
+        openrouter_images
+            .iter()
+            .any(|model| model.api.as_str() == "openrouter-chat-images")
+    );
+    assert!(
+        openrouter_images
+            .iter()
+            .find(|model| model.id == "google/gemini-3-pro-image")
+            .is_some_and(|model| model.api.as_str() == "openrouter-chat-images")
+    );
+    assert!(
+        openrouter_images
+            .iter()
+            .find(|model| model.id == "black-forest-labs/flux.2-flex")
+            .is_some_and(|model| model.api.as_str() == "openrouter-images")
     );
 }
 
@@ -461,7 +658,7 @@ fn test_baseten_glm52_reasoning_model_fields() {
     );
     assert_eq!(model.input, vec![InputModality::Text]);
     assert_eq!(model.context_window, 1048576);
-    assert_eq!(model.max_tokens, 262144);
+    assert_eq!(model.max_tokens, 131072);
     assert_eq!(model.cost.rates.input, 1.4);
     assert_eq!(model.cost.rates.output, 4.4);
     // models.dev quoted 0.14 in the 2026-10-27 snapshot (was 0.3).

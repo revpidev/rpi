@@ -88,6 +88,8 @@ async fn session_fixture(tmp: TempDir, manager: Arc<Mutex<SessionManager>>) -> F
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

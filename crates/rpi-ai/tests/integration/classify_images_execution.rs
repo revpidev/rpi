@@ -166,6 +166,8 @@ fn classifier_model(base_url: &str, api: &str) -> ClassifierModel {
         context_window: 64_000,
         headers: None,
         compat: None,
+        rank: None,
+        label: None,
     }
 }
 
@@ -812,6 +814,8 @@ async fn generate_images_resolves_auth_and_never_rejects() {
         },
         output: vec![InputModality::Image],
         headers: None,
+        rank: None,
+        label: None,
     };
     let context = ImagesContext {
         input: vec![ImagesInputContent::Text(TextContent {
@@ -1116,6 +1120,8 @@ fn pi_image_model(base_url: &str) -> ImageModel {
         },
         output: vec![InputModality::Text, InputModality::Image],
         headers: None,
+        rank: None,
+        label: None,
     }
 }
 

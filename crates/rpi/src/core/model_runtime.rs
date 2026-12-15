@@ -3970,6 +3970,8 @@ fn json_model_to_model(
             None => provider_compat.cloned().map(Box::new),
         },
         id: model.id,
+        rank: None,
+        label: None,
     })
 }
 
@@ -4027,6 +4029,8 @@ fn config_model_to_model(
         headers: model.headers.clone(),
         id: model.id,
         compat: model.compat.clone().map(Box::new),
+        rank: None,
+        label: None,
     })
 }
 
@@ -4100,6 +4104,8 @@ fn config_model_to_any_model(
                 cost: model.cost.unwrap_or_default(),
                 output,
                 headers: model.headers,
+                rank: None,
+                label: None,
             }))
         }
         rpi_ai::types::ModelType::Classifier => {
@@ -4116,6 +4122,8 @@ fn config_model_to_any_model(
                 context_window: model.context_window,
                 headers: model.headers,
                 compat: model.compat,
+                rank: None,
+                label: None,
             }))
         }
         rpi_ai::types::ModelType::Chat => Err(format!(
@@ -5878,6 +5886,8 @@ mod tests {
                 compat: None,
                 sampling_params: None,
                 sampling_params_by_thinking_level: None,
+                rank: None,
+                label: None,
             }],
             api: ProviderApi::Single(Arc::new(rpi_ai::api::openai_completions::OpenAiCompletions)),
             ..Default::default()
@@ -6102,6 +6112,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         };
         let compat = runtime.get_compatibility_request_config(&model);
         assert!(
@@ -6191,6 +6203,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         };
         let compat = runtime.get_compatibility_request_config(&model);
         assert_eq!(
@@ -6228,6 +6242,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         };
         let auth = runtime.get_auth(&model, None).await.unwrap();
         assert!(auth.is_none(), "missing provider → Ok(None)");
@@ -6266,6 +6282,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         }
     }
 
@@ -6516,6 +6534,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         }
     }
 
@@ -7035,6 +7055,8 @@ mod virtual_model_tests {
             headers: None,
             compat: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         }
     }
 

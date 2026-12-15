@@ -220,6 +220,8 @@ async fn session_fixture_full(config: FixtureConfig<'_>) -> SessionFixture {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]);
     }
     let provider = FauxProvider::new(options);
@@ -1057,6 +1059,8 @@ async fn abort_prevents_post_run_auto_compaction_9340() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     };
@@ -1117,6 +1121,8 @@ async fn abort_during_retry_backoff_prevents_post_run_compaction_9340() {
             cost: None,
             context_window: Some(200),
             max_tokens: Some(50),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     };
@@ -1352,6 +1358,8 @@ async fn threshold_compaction_runs_between_turns_via_prepare_hook() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     };
@@ -1464,6 +1472,8 @@ async fn terminal_turn_over_threshold_skips_prepare_compaction() {
             cost: None,
             context_window: Some(8192),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     };
@@ -2042,6 +2052,8 @@ mod session_scoped_mutations {
                     cost: None,
                     context_window: Some(200_000),
                     max_tokens: Some(8192),
+                    rank: None,
+                    label: None,
                 },
                 FauxModelDefinition {
                     id: "faux-2".to_owned(),
@@ -2052,6 +2064,8 @@ mod session_scoped_mutations {
                     cost: None,
                     context_window: Some(200_000),
                     max_tokens: Some(8192),
+                    rank: None,
+                    label: None,
                 },
             ]),
             ..Default::default()
@@ -3128,6 +3142,8 @@ async fn agent_settled_handlers_defer_requested_runs() {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

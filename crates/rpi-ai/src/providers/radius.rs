@@ -402,13 +402,12 @@ mod tests {
         // 4d38031fb).
         let models = provider.get_models();
         assert!(!models.is_empty());
-        assert!(models.iter().any(|model| model.id == "balanced"));
-        let balanced = models
+        let default_model = models
             .iter()
-            .find(|model| model.id == "balanced")
-            .expect("balanced");
-        assert_eq!(balanced.provider, "radius");
-        assert_eq!(balanced.api.as_str(), "rpi-messages");
+            .find(|model| model.id == "deepseek-v4.1-flash")
+            .expect("deepseek-v4.1-flash");
+        assert_eq!(default_model.provider, "radius");
+        assert_eq!(default_model.api.as_str(), "rpi-messages");
     }
 
     #[test]

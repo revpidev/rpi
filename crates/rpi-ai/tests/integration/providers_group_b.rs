@@ -482,7 +482,7 @@ async fn test_radius_factory_config_and_auth() {
         provider
             .get_models()
             .iter()
-            .any(|model| model.id == "balanced")
+            .any(|model| model.id == "deepseek-v4.1-flash")
     );
 
     let auth = provider.auth();

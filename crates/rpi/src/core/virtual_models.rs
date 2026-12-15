@@ -202,6 +202,8 @@ pub fn create_virtual_model(definition: &VirtualModelDefinition) -> Model {
         headers: None,
         compat: None,
         sampling_params_by_thinking_level: None,
+        rank: None,
+        label: None,
     }
 }
 

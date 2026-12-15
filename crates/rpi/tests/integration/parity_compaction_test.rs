@@ -170,6 +170,8 @@ impl Harness {
                 cost: None,
                 context_window: Some(context_window),
                 max_tokens: Some(65536),
+                rank: None,
+                label: None,
             }]),
             ..Default::default()
         });

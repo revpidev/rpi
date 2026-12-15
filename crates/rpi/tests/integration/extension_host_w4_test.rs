@@ -801,6 +801,8 @@ async fn w4_session_with_host(
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

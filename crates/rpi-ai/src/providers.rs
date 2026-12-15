@@ -408,11 +408,15 @@ mod tests {
         }
         // Since V15-15 every registered provider has a catalog entry; the v6
         // catalog additionally carries `typesafe` (classifier-only), whose
-        // provider spec + system-one adapter landed with V16-07 (02 §1.2) —
-        // the two sides now match one-to-one.
-        assert_eq!(catalog.providers().len(), BUILTIN_PROVIDERS.len());
+        // provider spec + system-one adapter landed with V16-07 (02 §1.2).
+        // v1.10.0 (#12614) adds `google-ai-ultra`, embedded in the catalog
+        // but deliberately absent from `builtin_providers()` (the app must
+        // register its own Google client).
+        assert_eq!(catalog.providers().len(), BUILTIN_PROVIDERS.len() + 1);
         assert!(catalog.providers().contains(&"meta"));
         assert!(catalog.providers().contains(&"typesafe"));
+        assert!(catalog.providers().contains(&"google-ai-ultra"));
+        assert!(get_builtin_provider_spec("google-ai-ultra").is_none());
     }
 
     #[test]

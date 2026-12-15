@@ -203,6 +203,8 @@ fn to_rpi_classifier_model(
         context_window: context_window_of(model),
         headers: None,
         compat: None,
+        rank: None,
+        label: None,
     })
 }
 
@@ -246,6 +248,8 @@ fn to_rpi_model(model: &LlamaModelInfo, server_url: &str) -> Result<Model, Llama
         })),
         sampling_params: None,
         sampling_params_by_thinking_level: None,
+        rank: None,
+        label: None,
     })
 }
 

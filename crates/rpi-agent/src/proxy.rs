@@ -1237,6 +1237,8 @@ mod tests {
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         }
     }
 }

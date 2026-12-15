@@ -341,15 +341,15 @@ mod tests {
     fn test_catalog_loads_all_vendored_providers() {
         let catalog = builtin_catalog().expect("vendored catalog parses");
         assert_eq!(catalog.providers().len(), CATALOG_PROVIDER_DATA.len());
-        assert_eq!(catalog.providers().len(), 43);
+        assert_eq!(catalog.providers().len(), 44);
         let total: usize = catalog
             .providers()
             .iter()
             .map(|provider| catalog.models(provider).len())
             .sum();
-        // Schema v6 regen with the v1.7.0 generator @ fb0fe823; public
-        // catalog snapshot 2026-12-08T03:20:39.924Z.
-        assert_eq!(total, 1683);
+        // Schema v6 regen with the v1.10.0 generator @ 23b38e60; public
+        // catalog snapshot 2026-12-15T09:26:10.866Z.
+        assert_eq!(total, 1694);
         let images: usize = catalog
             .providers()
             .iter()
@@ -360,14 +360,18 @@ mod tests {
             .iter()
             .map(|provider| catalog.classifier_models(provider).len())
             .sum();
-        assert_eq!(images, 78);
-        assert_eq!(classifiers, 93);
+        assert_eq!(images, 89);
+        assert_eq!(classifiers, 107);
         // Radius ships its static public catalog since 4d38031fb; the
         // gateway overlay lives in `providers::radius`.
         assert!(catalog.providers().contains(&"radius"));
         assert!(catalog.providers().contains(&"meta"));
         // v6 new provider: classifier-only static catalog.
         assert!(catalog.providers().contains(&"typesafe"));
+        // v1.10.0 (#12614): embedded catalog provider that is deliberately
+        // absent from `builtin_providers()` (needs the app's own Google
+        // client).
+        assert!(catalog.providers().contains(&"google-ai-ultra"));
     }
 
     #[test]

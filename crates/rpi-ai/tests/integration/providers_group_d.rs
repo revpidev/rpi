@@ -93,7 +93,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.fireworks.ai/inference",
         "Fireworks API key",
         "FIREWORKS_API_KEY",
-        44, // 2026-12-08 snapshot: +glm-5p3-flash-us router and kimi-k3-spot
+        65, // 2026-12-15 snapshot: DeepSeek V4.1 Flash routers joined
     ),
     spec(
         groq_provider,
@@ -111,7 +111,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://router.huggingface.co/v1",
         "Hugging Face token",
         "HF_TOKEN",
-        95, // 2026-12-08 snapshot: current Hugging Face tool-capable catalog
+        92, // 2026-12-15 snapshot: current Hugging Face tool-capable catalog
     ),
     spec(
         nvidia_provider,
@@ -129,7 +129,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.together.ai/v1",
         "Together API key",
         "TOGETHER_API_KEY",
-        23, // 2026-12-08 snapshot: 23 non-deprecated tool-capable models
+        19, // 2026-12-15 snapshot: 19 non-deprecated tool-capable models
     ),
     spec(
         xai_provider,
@@ -156,7 +156,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://token-plan-ams.xiaomimimo.com/v1",
         "Xiaomi Token Plan AMS API key",
         "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
-        2, // 2026-10-19 snapshot: the mimo-v2.5 family retired (v2.6 only)
+        3, // 2026-12-15 snapshot: mimo-v2.6-pro-ultraspeed joined
     ),
     spec(
         xiaomi_token_plan_cn_provider,
@@ -165,7 +165,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://token-plan-cn.xiaomimimo.com/v1",
         "Xiaomi Token Plan CN API key",
         "XIAOMI_TOKEN_PLAN_CN_API_KEY",
-        2, // 2026-10-19 snapshot: the mimo-v2.5 family retired (v2.6 only)
+        3, // 2026-12-15 snapshot: mimo-v2.6-pro-ultraspeed joined
     ),
     spec(
         xiaomi_token_plan_sgp_provider,
@@ -174,7 +174,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://token-plan-sgp.xiaomimimo.com/v1",
         "Xiaomi Token Plan SGP API key",
         "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
-        2, // 2026-10-19 snapshot: the mimo-v2.5 family retired (v2.6 only)
+        3, // 2026-12-15 snapshot: mimo-v2.6-pro-ultraspeed joined
     ),
 ];
 

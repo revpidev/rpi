@@ -205,16 +205,15 @@ async fn auth_resolves_the_env_key() {
 /// family has been retired upstream (catalog refresh @ 4181f66).
 #[test]
 fn zai_tool_stream_compat_is_baked_into_the_catalog() {
-    // zai keeps the GLM-4.7→GLM-5.2 family; zai-coding-cn shrank to the
-    // GLM-5.3 family + glm-4.6v in the 2026-09-20 models.dev snapshot
-    // (rules unchanged — same G2 drift class as the V14-09 xiaomi split).
+    // 2026-12-15 snapshot: both Z.AI regions ship the GLM-5.3 family and
+    // glm-5.4; the GLM-4.7/GLM-5.2 family retired (rules unchanged — same
+    // G2 drift class as the V14-09 xiaomi split).
     type FactoryIds<'a> = (fn() -> Arc<dyn Provider>, &'a [&'a str]);
     let cases: Vec<FactoryIds> = vec![
         (
             zai::zai_provider as fn() -> Arc<dyn Provider>,
-            &["glm-4.7", "glm-5-turbo", "glm-5.2", "glm-5.2-highspeed"],
+            &["glm-5.3", "glm-5.3-flash", "glm-5.4"],
         ),
-        // 2026-12-08 snapshot: glm-5.3-highspeed retired, glm-5.4 joined.
         (
             zai_coding_cn::zai_coding_cn_provider,
             &["glm-5.3", "glm-5.3-flash", "glm-5.4"],

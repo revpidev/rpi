@@ -18,6 +18,7 @@ use crate::api::google_generative_ai::GoogleGenerativeAi;
 use crate::api::openai_completions::OpenAiCompletions;
 use crate::api::openai_responses::OpenAiResponses;
 use crate::api::session_affinity::with_opencode_session_header;
+use crate::api::typesafe_system_one::{TYPESAFE_SYSTEM_ONE_API, typesafe_system_one_api};
 use crate::auth::{ProviderAuth, env_api_key_auth};
 use crate::models::{
     CreateProviderOptions, Provider, ProviderApi, ProviderStreams, create_provider,
@@ -41,6 +42,12 @@ pub fn opencode_go_provider() -> Arc<dyn Provider> {
         shared_all_models: Some(crate::generated::get_builtin_all_models_shared(
             "opencode-go",
         )),
+        // OpenCode Go serves TypeSafe's System One protocol at
+        // /inference/go/systemone/v1/systemone (v1.10.0 #12484).
+        classifiers: HashMap::from([(
+            TYPESAFE_SYSTEM_ONE_API.to_owned(),
+            typesafe_system_one_api(),
+        )]),
         api: ProviderApi::Map(api_map()),
         ..Default::default()
     })
@@ -73,6 +80,24 @@ fn api_map() -> HashMap<String, Arc<dyn ProviderStreams>> {
 mod tests {
     use super::*;
     use crate::generated::get_builtin_model;
+
+    #[test]
+    fn registers_typesafe_system_one_classifier() {
+        let provider = opencode_go_provider();
+        assert!(
+            provider.classifier(TYPESAFE_SYSTEM_ONE_API).is_some(),
+            "opencode-go must dispatch typesafe-system-one classifiers"
+        );
+        let classifiers: Vec<_> = provider
+            .get_all_models()
+            .into_iter()
+            .filter(|model| model.model_type() == crate::types::ModelType::Classifier)
+            .collect();
+        assert_eq!(classifiers.len(), 3);
+        for model in classifiers {
+            assert_eq!(model.api().as_str(), TYPESAFE_SYSTEM_ONE_API);
+        }
+    }
 
     #[test]
     fn api_map_covers_the_four_catalog_apis() {

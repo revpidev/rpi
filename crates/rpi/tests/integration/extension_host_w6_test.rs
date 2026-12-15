@@ -159,6 +159,8 @@ async fn e2e_fixture(responses: Vec<FauxResponseStep>, wasm_wat: Option<&str>) -
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });
@@ -362,6 +364,8 @@ async fn w6_native_and_wasm_gate_behave_identically() {
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

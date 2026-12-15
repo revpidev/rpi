@@ -368,6 +368,8 @@ async fn fixture(
             cost: None,
             context_window: Some(context_window),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

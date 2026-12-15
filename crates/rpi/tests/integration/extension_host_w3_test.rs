@@ -138,6 +138,8 @@ async fn session_fixture_full(
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]);
     }
     let provider = FauxProvider::new(options);

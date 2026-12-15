@@ -2090,6 +2090,14 @@ pub struct Model {
     pub api: ApiKind,
     pub provider: String,
     pub base_url: String,
+    /// Place among similar matches in model lists and fuzzy lookups. Lower
+    /// sorts first; unset is 0 (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Short note shown next to the model in model lists and search, such as
+    /// "preset" or "hf cache" (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub reasoning: bool,
     /// Maps pi thinking levels to provider/model-specific values.
     /// Missing keys use provider defaults; null marks a level as unsupported.
@@ -2165,6 +2173,14 @@ pub struct ImageModel {
     pub api: ApiKind,
     pub provider: String,
     pub base_url: String,
+    /// Place among similar matches in model lists and fuzzy lookups. Lower
+    /// sorts first; unset is 0 (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Short note shown next to the model in model lists and search, such as
+    /// "preset" or "hf cache" (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub input: Vec<InputModality>,
     /// Provider input limits and cache-safe preprocessing metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2189,6 +2205,14 @@ pub struct ClassifierModel {
     pub api: ApiKind,
     pub provider: String,
     pub base_url: String,
+    /// Place among similar matches in model lists and fuzzy lookups. Lower
+    /// sorts first; unset is 0 (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i32>,
+    /// Short note shown next to the model in model lists and search, such as
+    /// "preset" or "hf cache" (#12926).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub input: Vec<InputModality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_limits: Option<ModelInputLimits>,
@@ -2288,6 +2312,34 @@ impl AnyModel {
             AnyModel::Image(model) => &model.api,
             AnyModel::Classifier(model) => &model.api,
             AnyModel::Chat(model) => &model.api,
+        }
+    }
+
+    /// `rank ?? 0` (#12926): lower sorts first across all providers.
+    pub fn rank(&self) -> i32 {
+        match self {
+            AnyModel::Image(model) => model.rank.unwrap_or(0),
+            AnyModel::Classifier(model) => model.rank.unwrap_or(0),
+            AnyModel::Chat(model) => model.rank.unwrap_or(0),
+        }
+    }
+
+    /// `label` (#12926): short note shown next to the model.
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            AnyModel::Image(model) => model.label.as_deref(),
+            AnyModel::Classifier(model) => model.label.as_deref(),
+            AnyModel::Chat(model) => model.label.as_deref(),
+        }
+    }
+
+    /// Mutable API accessor for catalog migrations (remote catalog
+    /// normalization, e.g. `openrouter-images` → `openrouter-chat-images`).
+    pub fn api_mut(&mut self) -> &mut ApiKind {
+        match self {
+            AnyModel::Image(model) => &mut model.api,
+            AnyModel::Classifier(model) => &mut model.api,
+            AnyModel::Chat(model) => &mut model.api,
         }
     }
 
@@ -3913,8 +3965,97 @@ mod tests {
     #[test]
     fn test_model_compat_boxing_compacts_model_types() {
         // v1.7.0 adds `supportsReasoningReplay` (Option<bool>): 592 -> 600.
+        // v1.10.0 adds `rank` + `label` to Model/ImageModel/ClassifierModel:
+        // Model 496 -> 528.
         assert_eq!(std::mem::size_of::<ModelCompat>(), 600);
-        assert_eq!(std::mem::size_of::<Model>(), 496);
-        assert_eq!(std::mem::size_of::<AnyModel>(), 928);
+        assert_eq!(std::mem::size_of::<Model>(), 528);
+        assert_eq!(std::mem::size_of::<AnyModel>(), 960);
+    }
+
+    /// R2-A05 (#12926): `rank` and `label` are optional on every model type;
+    /// absent fields keep `None` and are omitted from serialized output, and
+    /// `AnyModel` exposes `rank()` (defaulting to 0) and `label()`.
+    #[test]
+    fn test_rank_label_defaults_roundtrip_and_accessors() {
+        let base = serde_json::json!({
+            "id": "m",
+            "name": "M",
+            "api": "openai-completions",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+            "contextWindow": 1000,
+            "maxTokens": 100
+        });
+        let model: Model = serde_json::from_value(base.clone()).expect("chat model");
+        assert_eq!(model.rank, None);
+        assert_eq!(model.label, None);
+        let serialized = serde_json::to_value(&model).expect("serialize");
+        assert!(serialized.get("rank").is_none());
+        assert!(serialized.get("label").is_none());
+        let any = AnyModel::Chat(model.clone());
+        assert_eq!(any.rank(), 0);
+        assert_eq!(any.label(), None);
+
+        let mut ranked = base.clone();
+        ranked["rank"] = serde_json::json!(3);
+        ranked["label"] = serde_json::json!("preset");
+        let model: Model = serde_json::from_value(ranked).expect("ranked chat model");
+        assert_eq!(model.rank, Some(3));
+        assert_eq!(model.label.as_deref(), Some("preset"));
+        let serialized = serde_json::to_value(&model).expect("serialize");
+        assert_eq!(serialized["rank"], serde_json::json!(3));
+        assert_eq!(serialized["label"], serde_json::json!("preset"));
+        let any = AnyModel::Chat(model);
+        assert_eq!(any.rank(), 3);
+        assert_eq!(any.label(), Some("preset"));
+
+        let image_json = serde_json::json!({
+            "type": "image",
+            "id": "img",
+            "name": "Img",
+            "api": "openrouter-images",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "input": ["text"],
+            "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+            "output": ["image"]
+        });
+        let image: ImageModel = serde_json::from_value(image_json.clone()).expect("image model");
+        assert_eq!(image.rank, None);
+        assert_eq!(image.label, None);
+        let mut ranked_image = image_json;
+        ranked_image["rank"] = serde_json::json!(1);
+        ranked_image["label"] = serde_json::json!("hf cache");
+        let image: ImageModel = serde_json::from_value(ranked_image).expect("ranked image model");
+        let any = AnyModel::Image(image);
+        assert_eq!(any.rank(), 1);
+        assert_eq!(any.label(), Some("hf cache"));
+
+        let classifier_json = serde_json::json!({
+            "type": "classifier",
+            "id": "clf",
+            "name": "Clf",
+            "api": "typesafe-system-one",
+            "provider": "p",
+            "baseUrl": "https://example.test/v1",
+            "input": ["text"],
+            "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+            "contextWindow": 1000
+        });
+        let classifier: ClassifierModel =
+            serde_json::from_value(classifier_json.clone()).expect("classifier model");
+        assert_eq!(classifier.rank, None);
+        assert_eq!(classifier.label, None);
+        let mut ranked_classifier = classifier_json;
+        ranked_classifier["rank"] = serde_json::json!(-1);
+        ranked_classifier["label"] = serde_json::json!("preset");
+        let classifier: ClassifierModel =
+            serde_json::from_value(ranked_classifier).expect("ranked classifier model");
+        let any = AnyModel::Classifier(classifier);
+        assert_eq!(any.rank(), -1);
+        assert_eq!(any.label(), Some("preset"));
     }
 }

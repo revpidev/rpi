@@ -223,6 +223,8 @@ pub fn get_radius_models_from_config(
             compat: None,
             sampling_params: None,
             sampling_params_by_thinking_level: None,
+            rank: None,
+            label: None,
         })
         .collect()
 }
@@ -249,6 +251,8 @@ pub fn get_radius_classifier_models_from_config(
             context_window: model.context_window,
             headers: None,
             compat: None,
+            rank: None,
+            label: None,
         })
         .collect()
 }
@@ -274,6 +278,8 @@ pub fn get_radius_image_models_from_config(
             cost: model.cost.clone(),
             output: model.output.clone(),
             headers: None,
+            rank: None,
+            label: None,
         })
         .collect()
 }

@@ -61,6 +61,8 @@ pub(crate) async fn build_faux_test_session(text: &str, tokens_per_second: f64) 
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

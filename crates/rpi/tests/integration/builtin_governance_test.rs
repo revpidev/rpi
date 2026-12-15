@@ -50,6 +50,8 @@ async fn model_runtime(agent_dir: &Path) -> Arc<rpi::core::model_runtime::ModelR
             cost: None,
             context_window: Some(200_000),
             max_tokens: Some(8192),
+            rank: None,
+            label: None,
         }]),
         ..Default::default()
     });

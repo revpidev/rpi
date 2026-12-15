@@ -322,31 +322,29 @@ fn test_detect_compat_cerebras_strict_mode_exclusion() {
 
 #[test]
 fn test_catalog_zai_tool_stream_baked() {
-    let glm47 = get_builtin_model("zai", "glm-4.7").expect("glm-4.7");
-    let compat = glm47.compat.as_ref().expect("compat");
+    let glm53 = get_builtin_model("zai", "glm-5.3").expect("glm-5.3");
+    let compat = glm53.compat.as_ref().expect("compat");
     assert_eq!(compat.zai_tool_stream, Some(true));
     assert_eq!(compat.thinking_format, Some(ThinkingFormat::Zai));
     // Merged over detection: zaiToolStream survives get_compat.
-    assert!(get_compat(glm47).zai_tool_stream);
+    assert!(get_compat(glm53).zai_tool_stream);
 
-    // Older GLM 4.5 family has been retired upstream; all remaining zai
-    // models (glm-4.7, glm-5-turbo, glm-5.2, glm-5.2-highspeed) support
-    // tool streaming. Verify glm-5-turbo as a second positive case.
-    let glm5t = get_builtin_model("zai", "glm-5-turbo").expect("glm-5-turbo");
-    assert!(get_compat(glm5t).zai_tool_stream);
+    // All remaining zai models (glm-5.3, glm-5.3-flash, glm-5.4) support
+    // tool streaming. Verify glm-5.3-flash as a second positive case.
+    let glm53_flash = get_builtin_model("zai", "glm-5.3-flash").expect("glm-5.3-flash");
+    assert!(get_compat(glm53_flash).zai_tool_stream);
 
-    // GLM 5.2 thinking level map. Since 3de00332f ("derive Z.AI reasoning
-    // effort metadata") the map comes from models.dev effort options with
-    // glm-5.2 keeping its `off: "none"` override; `low` is no longer forced
-    // to "high" (that hardcoded map was 75b0d723c, replaced upstream).
-    let glm52 = get_builtin_model("zai", "glm-5.2").expect("glm-5.2");
-    let map = glm52.thinking_level_map.as_ref().expect("thinkingLevelMap");
-    assert_eq!(
-        map.get(&ModelThinkingLevel::Off),
-        Some(&Some("none".to_owned()))
-    );
+    // GLM 5.3 thinking level map. Since 3de00332f ("derive Z.AI reasoning
+    // effort metadata") the map comes from models.dev effort options; the
+    // 2026-12-15 snapshot lists low/high/max as the supported levels.
+    let glm53 = get_builtin_model("zai", "glm-5.3").expect("glm-5.3");
+    let map = glm53.thinking_level_map.as_ref().expect("thinkingLevelMap");
+    assert_eq!(map.get(&ModelThinkingLevel::Off), Some(&None));
     assert_eq!(map.get(&ModelThinkingLevel::Minimal), Some(&None));
-    assert_eq!(map.get(&ModelThinkingLevel::Low), Some(&None));
+    assert_eq!(
+        map.get(&ModelThinkingLevel::Low),
+        Some(&Some("low".to_owned()))
+    );
     assert_eq!(
         map.get(&ModelThinkingLevel::High),
         Some(&Some("high".to_owned()))
@@ -393,10 +391,11 @@ fn test_catalog_kimi_mid_convo_tool_additions() {
 
 #[test]
 fn test_catalog_openai_grammar_tools_baked() {
-    // GPT-5 family on first-party Responses APIs passes Lark/regex grammar
-    // tools through.
-    let gpt5 = get_builtin_model("openai", "gpt-5").expect("gpt-5");
-    let compat = gpt5.compat.as_ref().expect("compat");
+    // GPT-6 family on first-party Responses APIs passes Lark/regex grammar
+    // tools through (the 2026-12-15 snapshot retired the GPT-5 base ids;
+    // gpt-6.3-astra is the current grammar/tool-search fixture).
+    let astra = get_builtin_model("openai", "gpt-6.3-astra").expect("gpt-6.3-astra");
+    let compat = astra.compat.as_ref().expect("compat");
     assert_eq!(compat.supports_open_ai_grammar_tools, Some(true));
     assert_eq!(compat.supports_strict_mode, Some(true));
 
