@@ -38,6 +38,14 @@ fn non_retryable_provider_limit_error_pattern() -> &'static Regex {
             // Zhipu code 1308 is a plan usage cap, not a transient 429. Match
             // the JSON field rather than a number elsewhere in the message.
             "\"code\"\\s*:\\s*\"?1308(?:\\D|$)",
+            // Google AI Ultra plan: the monthly allowance shared by all plan
+            // models, and a model the plan does not include (a 429 with a
+            // limit of zero). The first is Google's own allowance text; the
+            // others are hints google-interactions-errors.ts adds to
+            // Google's text, which may read "429 ... rate limit exceeded".
+            "reached (?:your monthly|today's) .*?(?:allowance|limit)",
+            "Monthly Google AI Ultra allowance reached",
+            "is not available on the Google AI Ultra plan",
         ])
     });
     &PATTERN
@@ -51,6 +59,13 @@ fn retryable_provider_error_pattern() -> &'static Regex {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         build_provider_error_pattern(&[
             "overloaded",
+            // formatBedrockError uses this prefix for ThrottlingException.
+            "^throttling error:",
+            // Gemini's transient `MALFORMED_RESPONSE` stop on native
+            // google-generative-ai and google-vertex adapters (#12622).
+            "provider stopped with: malformed_response",
+            // e.g. "upstream_error: upstream SSE stream failed" (#12605).
+            "upstream.?sse.?stream.?failed",
             // #10543 (8b5708dbb): transient server-busy errors.
             "server_busy",
             "servers are currently busy",
@@ -358,6 +373,33 @@ mod tests {
             StopReason::Error,
             Some(AZURE_PEAK_LOAD_ERROR)
         )));
+    }
+
+    /// R2-A07: Bedrock throttling, gateway SSE failures, native Google
+    /// MALFORMED_RESPONSE, and the non-retryable Google AI Ultra limits.
+    #[test]
+    fn test_v111_retry_and_non_retryable_limit_patterns() {
+        for message in [
+            "Throttling error: Too many tokens, please wait before trying again.",
+            "upstream_error: upstream SSE stream failed",
+            "Provider stopped with: MALFORMED_RESPONSE",
+        ] {
+            assert!(
+                is_retryable_assistant_error(&assistant(StopReason::Error, Some(message))),
+                "{message}"
+            );
+        }
+        for message in [
+            "429 You've reached your monthly Google AI Ultra allowance in third-party apps.",
+            "429 reached today's Google AI Ultra limit",
+            "429 Monthly Google AI Ultra allowance reached. Use a Gemini API key until then.",
+            "429 gemini-4-hydrogen is not available on the Google AI Ultra plan. Choose another model.",
+        ] {
+            assert!(
+                !is_retryable_assistant_error(&assistant(StopReason::Error, Some(message))),
+                "{message}"
+            );
+        }
     }
 
     #[test]

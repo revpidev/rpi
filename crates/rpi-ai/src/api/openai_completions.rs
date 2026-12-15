@@ -1819,10 +1819,7 @@ fn close_custom_tool_call_input(
 /// optional string `signature`), `reasoning.summary` (string `summary`),
 /// `reasoning.encrypted` (string `data`); `id`/`format`/`index` optional
 /// common fields.
-fn is_openai_reasoning_detail(detail: &Value) -> bool {
-    let Some(object) = detail.as_object() else {
-        return false;
-    };
+fn has_valid_common_reasoning_detail_fields(object: &serde_json::Map<String, Value>) -> bool {
     // `hasValidCommonReasoningDetailFields`: id/format strings when present,
     // index a number when present.
     for (field, is_string) in [("id", true), ("format", true), ("index", false)] {
@@ -1839,6 +1836,16 @@ fn is_openai_reasoning_detail(detail: &Value) -> bool {
             }
         }
     }
+    true
+}
+
+fn is_openai_reasoning_detail(detail: &Value) -> bool {
+    let Some(object) = detail.as_object() else {
+        return false;
+    };
+    if !has_valid_common_reasoning_detail_fields(object) {
+        return false;
+    }
     match object.get("type").and_then(Value::as_str) {
         Some("reasoning.summary") => object.get("summary").is_some_and(Value::is_string),
         Some("reasoning.encrypted") => object.get("data").is_some_and(Value::is_string),
@@ -1850,6 +1857,33 @@ fn is_openai_reasoning_detail(detail: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// `parseOpenAIReasoningDetail` (#9534/#12615): validates a streamed
+/// `reasoning_details` delta, normalizing signature-only `reasoning.text`
+/// deltas (where `text` is omitted or `null`, as OpenRouter/Bifrost emit for
+/// Claude's final signature chunk) to `text: ""`.
+fn parse_openai_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_openai_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let object = detail.as_object()?;
+    if !has_valid_common_reasoning_detail_fields(object)
+        || object.get("type").and_then(Value::as_str) != Some("reasoning.text")
+        || !matches!(object.get("text"), None | Some(Value::Null))
+    {
+        return None;
+    }
+    let signature_ok = object
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|signature| !signature.is_empty());
+    if !signature_ok {
+        return None;
+    }
+    let mut normalized = object.clone();
+    normalized.insert("text".to_owned(), Value::String(String::new()));
+    Some(Value::Object(normalized))
 }
 
 /// `fillMissingCommonReasoningDetailFields` (:255-262): `??=` for id/index,
@@ -1891,7 +1925,12 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
         && let Some(last) = details.last_mut()
     {
         let last_type = last.get("type").and_then(Value::as_str).unwrap_or("");
-        if last_type == detail_type {
+        // `sameIndex`: entries with a different `index` stay separate; a
+        // missing index on either side still merges (#12615).
+        let same_index = detail.get("index").is_none()
+            || last.get("index").is_none()
+            || detail.get("index") == last.get("index");
+        if last_type == detail_type && same_index {
             if let (Some(last_object), Some(detail_object)) =
                 (last.as_object_mut(), detail.as_object())
             {
@@ -1908,16 +1947,17 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
                 );
                 last_object.insert(merge_field.to_owned(), json!(joined));
                 if detail_type == "reasoning.text" {
-                    // `lastDetail.signature ||= detail.signature`.
+                    // `if (detail.signature) lastDetail.signature ||= detail.signature`.
                     let falsy = last_object.get("signature").is_none_or(|value| {
                         value.is_null() || value == &Value::String(String::new())
                     });
                     if falsy
                         && let Some(signature) = detail_object
                             .get("signature")
-                            .filter(|value| value.is_string())
+                            .and_then(Value::as_str)
+                            .filter(|signature| !signature.is_empty())
                     {
-                        last_object.insert("signature".to_owned(), signature.clone());
+                        last_object.insert("signature".to_owned(), json!(signature));
                     }
                 }
             }
@@ -2584,13 +2624,13 @@ impl<'a> CompletionsProcessor<'a> {
                 delta.get("reasoning_details").and_then(Value::as_array)
             {
                 for detail in reasoning_details {
-                    if !is_openai_reasoning_detail(detail) {
+                    let Some(detail) = parse_openai_reasoning_detail(detail) else {
                         continue;
-                    }
+                    };
                     self.ensure_thinking_block(output, "", events);
                     append_openai_reasoning_detail(
                         self.streamed_reasoning_details.get_or_insert_with(Vec::new),
-                        detail,
+                        &detail,
                     );
                 }
             }
@@ -4559,6 +4599,62 @@ mod build_and_stream_tests {
 
     fn final_chunk() -> &'static str {
         "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    }
+
+    /// R2-A10 (#9534/#12615): a signature-only `reasoning.text` delta
+    /// (missing/null `text` with a non-empty `signature`) is accepted and
+    /// normalized to `text: ""`; consecutive entries with different `index`
+    /// values stay separate.
+    #[test]
+    fn test_reasoning_details_signature_only_and_index_isolation() {
+        let model = make_model(json!({}));
+        let stream = format!(
+            "{}{}{}",
+            reasoning_chunk(json!([
+                {"type": "reasoning.text", "index": 0, "text": "A"},
+                {"type": "reasoning.text", "index": 1, "text": "B"}
+            ])),
+            reasoning_chunk(json!([
+                {"type": "reasoning.text", "index": 1, "signature": "sig-1"}
+            ])),
+            final_chunk(),
+        );
+        let (_events, reason, output) = replay(&model, &no_grammar(), stream.as_bytes());
+        assert_eq!(reason, Ok(DoneReason::Stop));
+        let AssistantContent::Thinking(block) = &output.content[0] else {
+            panic!("thinking block");
+        };
+        let signature: Value =
+            serde_json::from_str(block.thinking_signature.as_deref().expect("signature"))
+                .expect("json");
+        assert_eq!(
+            signature,
+            json!([
+                {"type": "reasoning.text", "index": 0, "text": "A"},
+                {"type": "reasoning.text", "index": 1, "text": "B", "signature": "sig-1"}
+            ])
+        );
+
+        // A missing/null text with a signature is normalized to text "".
+        let stream = format!(
+            "{}{}",
+            reasoning_chunk(json!([
+                {"type": "reasoning.text", "text": null, "signature": "sig-only"}
+            ])),
+            final_chunk(),
+        );
+        let (_events, reason, output) = replay(&model, &no_grammar(), stream.as_bytes());
+        assert_eq!(reason, Ok(DoneReason::Stop));
+        let AssistantContent::Thinking(block) = &output.content[0] else {
+            panic!("thinking block");
+        };
+        let signature: Value =
+            serde_json::from_str(block.thinking_signature.as_deref().expect("signature"))
+                .expect("json");
+        assert_eq!(
+            signature,
+            json!([{"type": "reasoning.text", "text": "", "signature": "sig-only"}])
+        );
     }
 
     /// Streaming merge matrix (b7bb00b93/c5ad7c1b0): consecutive text and

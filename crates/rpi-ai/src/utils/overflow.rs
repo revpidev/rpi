@@ -34,6 +34,8 @@ fn overflow_patterns() -> &'static [Regex] {
             // longer identifier such as `plugin_request_too_large` (v1.6.1,
             // #12343).
             r"(?i)(?:^|[^a-z0-9_])request_too_large(?:$|[^a-z0-9_])",
+            // OpenCode Go request byte-size limit, sent as HTTP 400 (#12625).
+            r"(?i)decoded body exceeds \d+ bytes",
             r"(?i)input is too long for requested model",
             r"(?i)exceeds the context window",
             r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
@@ -227,6 +229,23 @@ mod tests {
             );
             assert!(!is_context_overflow(&message, None));
         }
+    }
+
+    /// R2-A07 (#12625): OpenCode Go's 48 MiB body-size 400 is a
+    /// request-size context overflow.
+    #[test]
+    fn test_opencode_go_decoded_body_exceeds_is_overflow() {
+        let message = assistant(
+            StopReason::Error,
+            Some(
+                "400: {\"error\":{\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes (request_id: req_1)\"}}",
+            ),
+        );
+        assert!(is_context_overflow(&message, None));
+        assert!(!is_context_overflow(
+            &assistant(StopReason::Error, Some("decoded body exceeds many bytes")),
+            None
+        ));
     }
 
     #[test]

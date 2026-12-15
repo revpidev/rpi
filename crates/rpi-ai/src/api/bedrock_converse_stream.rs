@@ -1924,6 +1924,12 @@ async fn run(
     events: &AssistantMessageEventStream,
     failure: Arc<Mutex<BedrockFailureMetadata>>,
 ) -> Result<DoneReason, String> {
+    // The AWS SDK sends through its own request handler and has no fetch
+    // hook; reject a custom fetch before creating the client or sending
+    // anything (#12746).
+    if options.stream.fetch.is_some() {
+        return Err("Custom fetch is not supported by the Amazon Bedrock adapter".to_owned());
+    }
     let config = resolve_bedrock_config(model, options);
     let cache_retention =
         resolve_cache_retention(options.stream.cache_retention, options.stream.env.as_ref());
@@ -2499,5 +2505,81 @@ impl ProviderStreams for BedrockConverseStream {
         options: Option<SimpleStreamOptions>,
     ) -> Result<AssistantMessageEventStream, String> {
         stream_simple(model, context, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::types::{Context, FetchError, FetchFn, FetchRequest, FetchResponse, StreamEvent};
+    use crate::utils::transcript::normalize_context;
+
+    /// R2-A11 (#12746): a custom `fetch` is rejected before any request is
+    /// attempted instead of being silently ignored.
+    #[tokio::test]
+    async fn rejects_a_custom_fetch_before_sending() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let fetch: FetchFn = Arc::new(move |_request: FetchRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Err(FetchError("custom fetch must not be called".to_owned())) })
+        });
+        let model: Model = serde_json::from_value(json!({
+            "id": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "name": "Claude",
+            "api": "bedrock-converse-stream",
+            "provider": "amazon-bedrock",
+            "baseUrl": "http://127.0.0.1:1",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 1.0, "output": 1.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+            "contextWindow": 1000,
+            "maxTokens": 100
+        }))
+        .expect("model");
+        let context = normalize_context(&Context {
+            system_prompt: None,
+            messages: vec![
+                serde_json::from_value(json!({"role": "user", "content": "hi", "timestamp": 0}))
+                    .expect("user"),
+            ],
+            tools: None,
+        });
+        let stream = stream(
+            &model,
+            &context,
+            BedrockOptions {
+                stream: StreamOptions {
+                    request: crate::types::ProviderRequestOptions {
+                        fetch: Some(fetch),
+                        max_retries: Some(0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let events: Vec<StreamEvent> = {
+            use futures::StreamExt;
+            stream.collect().await
+        };
+        let message = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                StreamEvent::Error { error, .. } => Some(error.clone()),
+                StreamEvent::Done { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("terminal event");
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(
+            message.error_message.as_deref(),
+            Some("Custom fetch is not supported by the Amazon Bedrock adapter")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

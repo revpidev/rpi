@@ -747,10 +747,14 @@ fn map_codex_event(
 // ---------------------------------------------------------------------------
 
 /// `requestBodyWithoutInput`.
+// `max_output_tokens` only limits the new response: the clamp to the context
+// window changes it as the input grows, and OpenAI applies a changed limit to
+// a continued response (#12444).
 fn request_body_without_input(body: &Value) -> Value {
     let mut rest = body.as_object().cloned().unwrap_or_default();
     rest.shift_remove("input");
     rest.shift_remove("previous_response_id");
+    rest.shift_remove("max_output_tokens");
     Value::Object(rest)
 }
 
@@ -1854,6 +1858,37 @@ mod tests {
                 "{token}: {error:?}"
             );
         }
+    }
+
+    /// R2-A09 (#12444): WebSocket continuation ignores a changed
+    /// `max_output_tokens` (the context-window clamp lowers it as input
+    /// grows; OpenAI applies the changed limit to a continued response).
+    #[test]
+    fn test_request_body_without_input_strips_max_output_tokens() {
+        let first = json!({
+            "model": "m",
+            "input": [{"type": "message"}],
+            "previous_response_id": "resp_1",
+            "max_output_tokens": 8192,
+            "stream": true
+        });
+        let second = json!({
+            "model": "m",
+            "input": [{"type": "message"}],
+            "max_output_tokens": 4096,
+            "stream": true
+        });
+        let stripped = request_body_without_input(&first);
+        assert!(stripped.get("max_output_tokens").is_none());
+        assert!(request_bodies_match_except_input(&first, &second));
+        // Other body changes still break the match.
+        let changed_model = json!({
+            "model": "other",
+            "input": [],
+            "max_output_tokens": 4096,
+            "stream": true
+        });
+        assert!(!request_bodies_match_except_input(&first, &changed_model));
     }
 
     // -- URLs --------------------------------------------------------------------

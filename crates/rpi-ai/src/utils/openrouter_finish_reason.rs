@@ -44,39 +44,19 @@ pub fn apply_open_router_native_finish_reason(
     }
 }
 
-/// Native reasons OpenRouter treats as a clean stop. Two of OpenRouter's
-/// entries are left out because their providers document them as failures:
-/// Gemini's `OTHER` and DeepSeek's `insufficient_system_resource`.
+/// Turns an OpenRouter `stop` with `native_finish_reason: "MALFORMED_RESPONSE"`
+/// and no visible output into a retryable error (#12407).
 ///
-/// OpenRouter does not publish this list, so it can drift. It is an allowlist
-/// on purpose: a missing clean reason costs a few retries of an empty turn,
-/// while a missing failure reason would end the turn silently.
-const CLEAN_STOP_NATIVE_REASONS: [&str; 9] = [
-    "stop",
-    "end_turn",
-    "stop_sequence",
-    "eos",
-    "complete",
-    "completed",
-    "pause_turn",
-    "compaction",
-    "end_of_stream",
-];
-
-/// Turns an OpenRouter `stop` that is really an upstream failure into a
-/// retryable error.
-///
-/// A legitimately empty turn also arrives as `stop`, e.g. Claude ending with
-/// an empty `end_turn` after a tool result, and should still end quietly. Only
-/// the native reason tells the two apart: a turn without visible output (text
-/// or tool calls; reasoning does not count) is flagged unless its native
-/// reason is a clean stop. The message matches the retry pattern for
+/// OpenRouter reports Gemini's transient `MALFORMED_RESPONSE` as
+/// `finish_reason: "stop"` when reasoning has already streamed, which would
+/// otherwise end the turn silently with only a thinking block. Matching
+/// `malformed_response` directly avoids maintaining OpenRouter's unpublished
+/// clean-stop mapping; other empty stops keep `stop` with `rawStopReason`
+/// recorded for diagnostics. The message matches the retry pattern for
 /// OpenRouter's own "Provider returned an empty response".
 pub fn flag_open_router_empty_stop(message: &mut AssistantMessage, native_reason: &str) {
     if message.stop_reason != StopReason::Stop
-        || CLEAN_STOP_NATIVE_REASONS
-            .iter()
-            .any(|clean| clean.eq_ignore_ascii_case(native_reason))
+        || !native_reason.eq_ignore_ascii_case("malformed_response")
     {
         return;
     }
@@ -162,6 +142,32 @@ mod tests {
         flag_open_router_empty_stop(&mut message, "end_turn");
         assert_eq!(message.stop_reason, StopReason::Stop);
         assert!(message.error_message.is_none());
+    }
+
+    /// R2-A06 (#12407): only `malformed_response` (case-insensitive) flags an
+    /// empty stop; other failure-looking native reasons stay a quiet stop.
+    #[test]
+    fn empty_stop_with_a_non_malformed_failure_native_reason_stays_a_stop() {
+        for native in [
+            "SAFETY",
+            "OTHER",
+            "insufficient_system_resource",
+            "end_turn",
+        ] {
+            let mut message = message(StopReason::Stop, vec![]);
+            flag_open_router_empty_stop(&mut message, native);
+            assert_eq!(message.stop_reason, StopReason::Stop, "{native}");
+            assert!(message.error_message.is_none(), "{native}");
+        }
+        let mut message = message(StopReason::Stop, vec![]);
+        flag_open_router_empty_stop(&mut message, "Malformed_Response");
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(
+            message.error_message.as_deref(),
+            Some(
+                "OpenRouter returned an empty response (native_finish_reason: Malformed_Response)"
+            )
+        );
     }
 
     #[test]

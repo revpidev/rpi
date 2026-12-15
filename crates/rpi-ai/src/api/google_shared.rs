@@ -297,8 +297,9 @@ pub fn retain_thought_signature(existing: Option<&str>, incoming: Option<&str>) 
     existing.map(str::to_owned)
 }
 
-/// Thought signatures must be base64 for Google APIs (TYPE_BYTES).
-/// (`/^[A-Za-z0-9+/]+={0,2}$/` plus a length % 4 check.)
+/// Thought signatures must be base64 for Google APIs (TYPE_BYTES). The proto3
+/// JSON mapping accepts both standard and URL-safe base64, and some
+/// Gemini-compatible hosts return URL-safe signatures (#12637).
 fn is_valid_thought_signature(signature: &str) -> bool {
     if signature.is_empty() || !signature.len().is_multiple_of(4) {
         return false;
@@ -308,7 +309,7 @@ fn is_valid_thought_signature(signature: &str) -> bool {
     padding <= 2
         && bytes[..bytes.len() - padding]
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'-' | b'_'))
 }
 
 /// `resolveThoughtSignature`: only keep signatures from the same
@@ -887,6 +888,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2-A08 (#12637): URL-safe base64 characters `-` and `_` are accepted
+    /// by thought-signature validation and survive replay.
+    #[test]
+    fn thought_signature_accepts_url_safe_base64() {
+        assert!(is_valid_thought_signature("AY89a18tFAnVDb0ig_7rIyoV"));
+        assert!(is_valid_thought_signature("abc-def_ghi="));
+        assert_eq!(
+            resolve_thought_signature(true, Some("AY89a18tFAnVDb0ig_7rIyoV")),
+            Some("AY89a18tFAnVDb0ig_7rIyoV".to_owned())
+        );
+        assert_eq!(
+            resolve_thought_signature(false, Some("AY89a18tFAnVDb0ig_7rIyoV")),
+            None
+        );
+        // Length % 4 and invalid characters still reject.
+        assert!(!is_valid_thought_signature("abc"));
+        assert!(!is_valid_thought_signature("abc$def_"));
+    }
 
     fn map_model(map: serde_json::Value) -> crate::types::Model {
         let mut value = serde_json::json!({

@@ -382,15 +382,23 @@ impl<T: Clone + Send + Sync + 'static> OAuthCallbackServer<T> {
     /// `close()` — stop accepting connections. Graceful shutdown also closes
     /// idle keep-alive connections, the axum equivalent of the upstream
     /// `closeAllConnections()` call that keeps a browser's spare connection
-    /// from serving a later login's callback.
+    /// from serving a later login's callback. A connection that never
+    /// finishes its request would keep graceful shutdown waiting forever
+    /// (#12724), so the serve task is aborted after a bounded 1-second grace.
     pub async fn close(mut self) {
         self.state.finish(CallbackOutcome::Failed(ModelsError::new(
             ModelsErrorCode::Oauth,
             "OAuth callback server closed",
         )));
         self.shutdown.cancel();
-        if let Some(serve) = self.serve.take() {
-            let _ = serve.await;
+        if let Some(mut serve) = self.serve.take() {
+            if tokio::time::timeout(Duration::from_secs(1), &mut serve)
+                .await
+                .is_err()
+            {
+                serve.abort();
+                let _ = serve.await;
+            }
         }
     }
 }
@@ -1112,5 +1120,29 @@ mod tests {
             assert_eq!(winners.load(Ordering::SeqCst), 1, "round {round}");
             assert!(state.claimed.load(Ordering::SeqCst));
         }
+    }
+
+    /// R2-A12 (#12724): `close()` must not hang on a browser's open
+    /// keep-alive / partial connection; after the graceful window the serve
+    /// task is aborted so a later login on the same port is not blocked.
+    #[tokio::test]
+    async fn close_aborts_a_held_open_connection() {
+        use tokio::io::AsyncWriteExt;
+
+        let (server, _base) = start_test_server(None).await;
+        let addr = server.local_addr();
+        let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // Send an incomplete request head and keep the connection open.
+        socket
+            .write_all(b"GET /callback HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write partial request");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), server.close()).await;
+        assert!(
+            close.is_ok(),
+            "close() must finish instead of hanging on the connection"
+        );
+        drop(socket);
     }
 }
