@@ -12,9 +12,8 @@
 //! `refresh_token`), so a 401/403 from mint means the session is dead and
 //! the user must sign in again (error text directs to `/login meta`).
 //!
-//! Upstream `lazyOAuth({ loginLabel: "Sign in with Meta" })` has no
-//! `OAuthAuth` slot in rpi (same as the other flows, see
-//! `providers/meta.rs`).
+//! Upstream `lazyOAuth({ loginLabel: "Sign in with Meta" })` is carried by
+//! [`OAuthAuth::login_label`] (the old D-032 gap is closed).
 //!
 //! Test seams (upstream stubs the global `fetch` and matches URLs; here the
 //! two hosts become constructor fields — same precedent as

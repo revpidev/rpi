@@ -1,5 +1,5 @@
-//! Port of `packages/ai/src/utils/openrouter-finish-reason.ts` @ pi v1.7.0
-//! (`fb0fe823`).
+//! Port of `packages/ai/src/utils/openrouter-finish-reason.ts` @ pi v1.10.0
+//! (`23b38e60`; first ported @ v1.7.0 `fb0fe823`, narrowed by #12407).
 //!
 //! OpenRouter's `native_finish_reason`: the upstream provider's own finish
 //! reason, which OpenRouter sends next to the OpenAI-style `finish_reason` it

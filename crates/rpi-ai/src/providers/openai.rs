@@ -21,7 +21,7 @@ pub fn openai_provider() -> Arc<dyn Provider> {
                 &["OPENAI_API_KEY"],
             ))),
             // `lazyOAuth({ name: "OpenAI (ChatGPT subscription)", ... })`
-            // (`02eed88fd`); loginLabel has no `OAuthAuth` slot in rpi.
+            // (`02eed88fd`); `loginLabel` is carried by `OAuthAuth::login_label`.
             oauth: Some(openai_chatgpt_oauth()),
         },
         // Schema-v6 all-type baseline: chat + the `openai-decisions`

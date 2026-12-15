@@ -15,10 +15,10 @@
 //! - DPoP keys are generated and signed with `ring` (P-256
 //!   `ECDSA_P256_SHA256_FIXED_SIGNING` gives the 64-byte raw `R||S` signature
 //!   Google requires) instead of WebCrypto; no new cryptography dependency.
-//! - The loopback callback follows the shared rpi flow (identity complete +
-//!   `wait_for_callback_or_manual_input`, then the exchange with the
-//!   `AuthInteraction` in scope), so the progress notice and cancellation
-//!   behave like the other rpi OAuth flows.
+//! - The token exchange finishes inside the loopback callback handler (like
+//!   upstream, so the browser page shows exchange/check failures). The shared
+//!   `CompleteFn` carries no `AuthInteraction`, so that path omits the
+//!   `Finishing sign-in...` progress notice; the pasted-URL path emits it.
 //! - `token_url`/`authorize_url`/`callback_port` are constructor seams for
 //!   loopback tests (upstream stubs the global `fetch`).
 

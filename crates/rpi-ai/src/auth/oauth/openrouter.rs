@@ -25,8 +25,8 @@
 //!   `setTimeout` timer (dropping the request future aborts it);
 //! - `expires` maps `Number.MAX_SAFE_INTEGER` to the exact i64 value
 //!   9007199254740991;
-//! - the `loginLabel` ("Sign in with OpenRouter") has no `OAuthAuth` slot
-//!   and is not ported (deviation D-032).
+//! - `loginLabel` ("Sign in with OpenRouter") is carried by
+//!   [`OAuthAuth::login_label`] (the old D-032 gap is closed).
 
 use std::sync::Arc;
 
