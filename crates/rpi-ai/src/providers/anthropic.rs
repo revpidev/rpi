@@ -6,12 +6,18 @@
 
 use std::sync::Arc;
 
-use crate::api::anthropic_messages::AnthropicMessages;
+use crate::api::anthropic_messages::{AnthropicMessagesSettings, anthropic_messages_api};
 use crate::auth::{ProviderAuth, anthropic_api_key_auth, anthropic_oauth};
 use crate::models::{CreateProviderOptions, Provider, ProviderApi, create_provider};
 
 /// `anthropicProvider()`.
 pub fn anthropic_provider() -> Arc<dyn Provider> {
+    anthropic_provider_with_settings(AnthropicMessagesSettings::default())
+}
+
+/// `anthropicProvider(settings)` (#13015): the Anthropic provider with
+/// settings applied to every request (e.g. `claude_code_tool_names: false`).
+pub fn anthropic_provider_with_settings(settings: AnthropicMessagesSettings) -> Arc<dyn Provider> {
     create_provider(CreateProviderOptions {
         id: "anthropic".to_owned(),
         name: Some("Anthropic".to_owned()),
@@ -22,7 +28,7 @@ pub fn anthropic_provider() -> Arc<dyn Provider> {
             oauth: Some(anthropic_oauth()),
         },
         shared_all_models: Some(crate::generated::get_builtin_all_models_shared("anthropic")),
-        api: ProviderApi::Single(Arc::new(AnthropicMessages)),
+        api: ProviderApi::Single(anthropic_messages_api(settings)),
         ..Default::default()
     })
 }
