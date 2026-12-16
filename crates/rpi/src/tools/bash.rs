@@ -1475,7 +1475,10 @@ mod shell_resolver_tests {
         ));
     }
 
-    /// The legacy launcher gets stdin transport; Git Bash gets argv.
+    /// The legacy launcher gets stdin transport; Git Bash gets argv on
+    /// non-Windows hosts (the Windows `Env` transport is pinned by
+    /// `windows_git_bash_selects_the_env_transport` through the explicit
+    /// platform seam, so this test stays host-independent).
     #[test]
     fn shell_config_transport_matches_the_launcher() {
         let legacy = get_bash_shell_config_with(r"D:\WinNT\System32\bash.exe", Some(r"D:\WinNT"));
@@ -1486,7 +1489,8 @@ mod shell_resolver_tests {
         assert_eq!(conventional.command_transport, CommandTransport::Stdin);
         assert_eq!(conventional.args, ["-s"]);
 
-        let git_bash = get_bash_shell_config(r"C:\Program Files\Git\bin\bash.exe");
+        let git_bash =
+            get_bash_shell_config_for_platform(r"C:\Program Files\Git\bin\bash.exe", None, false);
         assert_eq!(git_bash.command_transport, CommandTransport::Argv);
         assert_eq!(git_bash.args, ["-c"]);
     }

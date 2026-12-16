@@ -1030,16 +1030,33 @@ mod canonical_key_tests {
     /// V111-04 R2-B11: synthetic paths stay verbatim, existing paths follow
     /// symlinks, missing paths use the lexical absolute key, and Windows
     /// case-folds the comparison key.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("rpi-loader-{tag}-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&root).expect("dir");
+            TempDir(root)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn canonical_key_dedupes_symlinks_and_folds_windows_case() {
         assert_eq!(
             canonical_key_for(Path::new("builtin:mcp"), false),
             PathBuf::from("builtin:mcp")
         );
-        let root =
-            std::env::temp_dir().join(format!("rpi-loader-canonical-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("dir");
+        let tmp = TempDir::new("canonical-key");
+        let root = tmp.0.clone();
         let target = root.join("target.json");
         std::fs::write(&target, "{}").expect("write");
         let alias = root.join("alias.json");
@@ -1059,6 +1076,5 @@ mod canonical_key_tests {
             canonical_key_for(&root.join("Case.TXT"), true),
             canonical_key_for(&root.join("case.txt"), true)
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
