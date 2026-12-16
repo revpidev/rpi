@@ -9,7 +9,9 @@ use crate::harness::types::{Extension, ToolNamespace};
 
 /// The namespaces the extensions declare, theirs (`namespace`, `namespaces`)
 /// and their tools' own, by name (the first declaration of a name wins),
-/// sorted by name.
+/// sorted by name. As in `rpi_codemode::discovery`, ASCII names compare
+/// case-insensitively first (JS `localeCompare` order), with ties in code-point
+/// order.
 pub fn declared_namespaces(extensions: &[Arc<Extension>]) -> Vec<ToolNamespace> {
     let mut by_name: BTreeMap<String, ToolNamespace> = BTreeMap::new();
     let mut declare = |namespace: Option<&ToolNamespace>| {
@@ -28,7 +30,14 @@ pub fn declared_namespaces(extensions: &[Arc<Extension>]) -> Vec<ToolNamespace> 
             declare(tool.namespace.as_ref());
         }
     }
-    by_name.into_values().collect()
+    let mut namespaces: Vec<ToolNamespace> = by_name.into_values().collect();
+    namespaces.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    namespaces
 }
 
 /// The names of the declared namespaces that are pending

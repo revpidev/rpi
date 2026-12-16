@@ -4019,8 +4019,12 @@ where
 mod tests {
     use super::create_storage_conformance;
 
+    /// Upstream v1.10.0 defines 32 conformance cases; this port currently
+    /// carries 26 (the pre-existing 7-case gap is older than V111-06 and is
+    /// tracked for the V111-07 documentation review, alongside one merged
+    /// batch-refusal case). V111-06 removed the legacy identity case.
     #[test]
-    fn includes_the_complete_upstream_case_list() {
+    fn has_the_expected_case_list() {
         let cases = create_storage_conformance();
         assert_eq!(cases.len(), 26);
         assert_eq!(cases[12].name, "stores and scans sleeping tasks by status");
