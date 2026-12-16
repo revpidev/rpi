@@ -181,6 +181,11 @@ mod windows_job {
     /// dies, the whole server process tree is terminated with it.
     pub struct KillOnCloseJob(HANDLE);
 
+    // SAFETY: the handle is only used by the owning `StdioTransport` through
+    // its `Mutex`; job-object handles may be used from any thread, and the
+    // struct owns the handle exclusively (closing it in `Drop`).
+    unsafe impl Send for KillOnCloseJob {}
+
     impl Drop for KillOnCloseJob {
         fn drop(&mut self) {
             // SAFETY: the handle was created by `CreateJobObjectW` and is
@@ -618,7 +623,9 @@ impl McpTransport for StdioTransport {
                     untrack_process_group(pid);
                 }
                 #[cfg(windows)]
-                untrack_windows_pid(pid);
+                if let Some(pid) = pid {
+                    untrack_windows_pid(pid);
+                }
                 *lock(&self.pid) = None;
                 *self.state.child.lock().await = None;
                 self.state.disconnected.store(true, Ordering::SeqCst);
