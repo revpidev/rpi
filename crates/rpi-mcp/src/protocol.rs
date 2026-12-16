@@ -1,5 +1,5 @@
 //! JSON-RPC 2.0 message model and errors (port of
-//! `packages/mcp/src/protocol/jsonrpc.ts` @ fb0fe823, v1.7.0; first ported @ b4afdddf, v1.5.2).
+//! `packages/mcp/src/protocol/jsonrpc.ts` @ 23b38e60, v1.10.0; first ported @ b4afdddf, v1.5.2).
 
 use std::fmt;
 
@@ -252,7 +252,11 @@ pub enum McpError {
     Network(String),
     /// A non-auth HTTP failure (`McpHttpError`).
     #[error("MCP HTTP request failed with status {status}: {message}")]
-    HttpError { status: u16, message: String },
+    HttpError {
+        status: u16,
+        message: String,
+        body: String,
+    },
     /// `McpAuthRequiredError` 401 (or 403 asking for more scope).
     #[error("MCP server requires authentication")]
     AuthRequired,
@@ -265,6 +269,14 @@ pub enum McpError {
     /// Invalid data or call shape (upstream `invalid(...)`).
     #[error("{0}")]
     Invalid(String),
+    /// `McpInitializeRejectedError` (client.ts:100): `initialize` and
+    /// `server/discover` both failed.
+    #[error("{message}")]
+    InitializeRejected {
+        message: String,
+        rejection: Box<McpError>,
+        discover_error: Box<McpError>,
+    },
 }
 
 impl McpError {
@@ -305,6 +317,32 @@ impl McpError {
 
     pub fn is_http_error(&self) -> bool {
         matches!(self, McpError::HttpError { .. })
+    }
+
+    /// Whether this is the `initialize` + `server/discover` double failure.
+    pub fn is_initialize_rejected(&self) -> bool {
+        matches!(self, McpError::InitializeRejected { .. })
+    }
+
+    /// Why `server/discover` failed inside an [`McpError::InitializeRejected`].
+    pub fn initialize_rejected_discover_error(&self) -> Option<&McpError> {
+        match self {
+            McpError::InitializeRejected { discover_error, .. } => Some(discover_error),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a request timeout (`McpTimeoutError`).
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, McpError::Timeout { .. })
+    }
+
+    /// The HTTP response body kept for a non-auth HTTP failure.
+    pub fn http_body(&self) -> Option<&str> {
+        match self {
+            McpError::HttpError { body, .. } => Some(body),
+            _ => None,
+        }
     }
 
     pub(crate) fn connection_closed() -> Self {

@@ -103,8 +103,15 @@ impl McpTransportError {
         match self {
             McpTransportError::ConnectionClosed => McpError::connection_closed(),
             McpTransportError::Http {
-                status, message, ..
-            } => McpError::HttpError { status, message },
+                status,
+                message,
+                body,
+                ..
+            } => McpError::HttpError {
+                status,
+                message,
+                body,
+            },
             McpTransportError::AuthRequired { .. } => McpError::AuthRequired,
             McpTransportError::AuthorizationRequired => McpError::AuthorizationRequired,
             McpTransportError::SessionExpired { .. } => McpError::SessionExpired,
@@ -260,6 +267,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Default)]
 pub struct McpTransportSendOptions {
     pub signal: Option<tokio_util::sync::CancellationToken>,
+    /// HTTP headers for this message (`Mcp-Param-*` of MCP 2026-07-28),
+    /// for transports with `sends_headers`.
+    pub headers: Option<std::collections::HashMap<String, String>>,
 }
 
 /// A transport the client drives (`McpTransport`, transport.ts:9).
@@ -279,6 +289,13 @@ pub trait McpTransport: Send + Sync {
     async fn close(&self) -> Result<(), McpTransportError>;
     /// `setProtocolVersion?` (transport.ts:15).
     fn set_protocol_version(&self, _version: &str) {}
+    /// `sendsHeaders?` (transport.ts:29): transports whose messages are HTTP
+    /// requests, which send [`McpTransportSendOptions::headers`]. On MCP
+    /// 2026-07-28 the client then also leaves out tools whose `x-mcp-header`
+    /// annotations are invalid.
+    fn sends_headers(&self) -> bool {
+        false
+    }
     /// Captured stderr tail (stdio only), for connection-failure diagnostics.
     fn stderr_tail(&self) -> Option<String> {
         None

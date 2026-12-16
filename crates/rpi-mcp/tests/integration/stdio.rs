@@ -269,3 +269,107 @@ async fn host_exit_kills_the_tracked_process_group() {
     assert!(status.is_some_and(|status| status.success()), "{stderr}");
     assert!(!leaked, "host exited with live server processes: {stderr}");
 }
+
+/// #12749: a helper outside every kill's reach (another process group) keeps
+/// the server's stdout/stderr open; `close()` must still finish at its
+/// deadline.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_finishes_at_the_deadline_when_an_unreachable_helper_keeps_pipes_open() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut options = StdioTransportOptions::new(fixture_command());
+    options.args = vec!["--escaping-launcher".to_owned()];
+    options.close_timeout_ms = Some(100);
+    let transport = StdioTransport::new(options);
+    let close_events = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = close_events.clone();
+        let _subscription = transport.events().on_close(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        transport.start().await.unwrap();
+        let mut helper: Option<i32> = None;
+        for _ in 0..200 {
+            helper = transport.stderr().lines().find_map(|line| {
+                line.strip_prefix("helper ")
+                    .and_then(|value| value.trim().parse().ok())
+            });
+            if helper.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let helper = helper.expect("helper pid in stderr");
+        let started = std::time::Instant::now();
+        let closed = tokio::time::timeout(Duration::from_secs(3), transport.close())
+            .await
+            .expect("close must not hang")
+            .is_ok();
+        let elapsed = started.elapsed();
+        let alive = is_running(helper);
+        // SAFETY: signal the fixture helper pid only.
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+        }
+        assert!(closed);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "close returned before the grace + close timeout deadline: {elapsed:?}"
+        );
+        assert_eq!(close_events.load(Ordering::SeqCst), 1);
+        assert!(
+            alive,
+            "the unreachable helper must still be alive after close"
+        );
+    }
+}
+
+/// #12749: a server that exited on its own leaves a helper behind; the
+/// monitor signals the process group before waiting for the pipes.
+#[cfg(unix)]
+#[tokio::test]
+async fn kills_the_children_of_a_server_that_exited_on_its_own() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut options = StdioTransportOptions::new(fixture_command());
+    options.args = vec!["--exiting-wrapper".to_owned()];
+    let transport = StdioTransport::new(options);
+    let closed = Arc::new(AtomicBool::new(false));
+    let _subscription = {
+        let closed = closed.clone();
+        transport.events().on_close(Arc::new(move || {
+            closed.store(true, Ordering::SeqCst);
+        }))
+    };
+    transport.start().await.unwrap();
+    let mut helper: Option<i32> = None;
+    for _ in 0..200 {
+        helper = transport.stderr().lines().find_map(|line| {
+            line.strip_prefix("helper ")
+                .and_then(|value| value.trim().parse().ok())
+        });
+        if helper.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let helper = helper.expect("helper pid in stderr");
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) && !is_running(helper) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let still_alive = is_running(helper);
+    if still_alive {
+        // SAFETY: signal the fixture helper pid only.
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+        }
+    }
+    assert!(closed.load(Ordering::SeqCst), "transport close event");
+    assert!(!still_alive, "helper {helper} outlived the exited server");
+}

@@ -27,6 +27,27 @@ pub fn mcp_namespace(server: &str) -> String {
     format!("mcp__{}", server.replace('-', "_"))
 }
 
+/// `mcpServerSummary` (naming.ts:41): a server's one-line summary for the
+/// system prompt: the first line of its configured `description`, else of the
+/// instructions it sent in `initialize`; empty when it has neither. Heading
+/// lines that end in `:` ("Azure MCP server usage rules:") are skipped when a
+/// line follows.
+pub fn mcp_server_summary(description: Option<&str>, instructions: Option<&str>) -> String {
+    let source = description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| instructions.map(str::trim).filter(|text| !text.is_empty()))
+        .unwrap_or("");
+    let lines: Vec<&str> = source.split('\n').map(str::trim).collect();
+    lines
+        .iter()
+        .find(|line| !line.is_empty() && !line.ends_with(':'))
+        .or_else(|| lines.first())
+        .copied()
+        .unwrap_or("")
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,5 +64,36 @@ mod tests {
         let long = create_mcp_tool_name("s", &"x".repeat(100), |_| false);
         assert_eq!(long.len(), MAX_TOOL_NAME_LENGTH);
         assert_eq!(mcp_namespace("dev-radius"), "mcp__dev_radius");
+    }
+
+    #[test]
+    fn summaries_take_first_line_and_skip_colon_headings() {
+        assert_eq!(
+            mcp_server_summary(Some(" Docs search.\nMore. "), Some("Ignored.")),
+            "Docs search."
+        );
+        assert_eq!(
+            mcp_server_summary(
+                None,
+                Some("\n  Web search for current information.\nDetails.")
+            ),
+            "Web search for current information."
+        );
+        assert_eq!(
+            mcp_server_summary(Some("  "), Some("From instructions.")),
+            "From instructions."
+        );
+        assert_eq!(mcp_server_summary(None, None), "");
+        assert_eq!(
+            mcp_server_summary(
+                None,
+                Some("Azure MCP server usage rules:\n- Use azd for deployments.")
+            ),
+            "- Use azd for deployments."
+        );
+        assert_eq!(
+            mcp_server_summary(None, Some("Only a heading:")),
+            "Only a heading:"
+        );
     }
 }

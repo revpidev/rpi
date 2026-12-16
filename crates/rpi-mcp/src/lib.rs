@@ -12,26 +12,28 @@ pub mod auth_provider;
 pub mod client;
 pub mod config;
 pub mod content;
+pub mod http_headers;
 pub mod input_schema;
 pub mod naming;
 pub mod oauth;
 pub mod output_limit;
 pub mod protocol;
+pub mod stateless;
 pub mod transport;
 pub mod types;
 
 pub use auth_provider::{AuthProvider, UnauthorizedContext};
 pub use client::{
-    ClientState, DEFAULT_REQUEST_TIMEOUT_MS, ListenerGuard, McpClient, McpClientOptions,
-    McpRequestOptions,
+    ClientState, DEFAULT_REQUEST_TIMEOUT_MS, ExtensionResultFuture, ExtensionResultHandler,
+    ListenerGuard, McpClient, McpClientOptions, McpRequestOptions, McpSubscription,
 };
 pub use config::{
     McpServerConfigOptions, McpServerConfigResult, is_loopback_redirect_uri,
     is_mcp_server_override, validate_mcp_server_config,
 };
 pub use content::{LlmContent, block_to_llm_content, to_llm_content};
-pub use input_schema::normalize_mcp_input_schema;
-pub use naming::{MAX_TOOL_NAME_LENGTH, create_mcp_tool_name, mcp_namespace};
+pub use input_schema::{is_mcp_input_schema_declarable, normalize_mcp_input_schema};
+pub use naming::{MAX_TOOL_NAME_LENGTH, create_mcp_tool_name, mcp_namespace, mcp_server_summary};
 pub use output_limit::{
     LimitedMcpContent, MCP_OUTPUT_MAX_BYTES, McpOutputData, McpOutputSaver, limit_mcp_content,
 };
@@ -50,10 +52,12 @@ pub use transport::streamable_http::{
     StreamableHttpTransportOptions,
 };
 pub use transport::{
-    DEFAULT_MAX_MESSAGE_BYTES, McpTransport, McpTransportError, TransportEvents, Unsubscribe,
+    DEFAULT_MAX_MESSAGE_BYTES, McpTransport, McpTransportError, McpTransportSendOptions,
+    TransportEvents, Unsubscribe,
 };
 pub use types::{
     CallToolResult, Implementation, InitializeResult, LATEST_PROTOCOL_VERSION, ListPage,
-    ProgressNotification, ReadResourceResult, Resource, ResourceTemplate, Root,
-    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, Tool, ToolAnnotations,
+    LoggingLevel, McpProtocolMode, ProgressNotification, ReadResourceResult, Resource,
+    ResourceTemplate, Root, STATELESS_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
+    ServerCapabilities, SubscriptionFilter, Tool, ToolAnnotations,
 };

@@ -1,5 +1,5 @@
 //! MCP protocol types and result validation (port of
-//! `packages/mcp/src/protocol/types.ts` @ b4afdddf).
+//! `packages/mcp/src/protocol/types.ts` @ 23b38e60, v1.10.0).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -18,6 +18,104 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = [
     "2025-03-26",
     "2024-11-05",
 ];
+
+/// `STATELESS_PROTOCOL_VERSION` (types.ts:16): the stateless protocol
+/// revision, which has no `initialize` handshake and no session; every
+/// request carries the protocol version and client info in `_meta`.
+pub const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// `McpProtocolMode` (types.ts:23): how a client picks the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpProtocolMode {
+    /// `initialize` first; `server/discover` only when the server rejects it.
+    #[default]
+    Auto,
+    /// Speak only the stateless revision.
+    Stateless20260728,
+}
+
+impl McpProtocolMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(McpProtocolMode::Auto),
+            STATELESS_PROTOCOL_VERSION => Some(McpProtocolMode::Stateless20260728),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            McpProtocolMode::Auto => "auto",
+            McpProtocolMode::Stateless20260728 => STATELESS_PROTOCOL_VERSION,
+        }
+    }
+}
+
+/// `LoggingLevel` (types.ts:28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoggingLevel {
+    Debug,
+    Info,
+    Notice,
+    Warning,
+    Error,
+    Critical,
+    Alert,
+    Emergency,
+}
+
+impl LoggingLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoggingLevel::Debug => "debug",
+            LoggingLevel::Info => "info",
+            LoggingLevel::Notice => "notice",
+            LoggingLevel::Warning => "warning",
+            LoggingLevel::Error => "error",
+            LoggingLevel::Critical => "critical",
+            LoggingLevel::Alert => "alert",
+            LoggingLevel::Emergency => "emergency",
+        }
+    }
+}
+
+/// `SubscriptionFilter` (types.ts:73): notification types a
+/// `subscriptions/listen` stream delivers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_list_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts_list_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources_list_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_subscriptions: Option<Vec<String>>,
+}
+
+impl SubscriptionFilter {
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(value) = self.tools_list_changed {
+            map.insert("toolsListChanged".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = self.prompts_list_changed {
+            map.insert("promptsListChanged".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = self.resources_list_changed {
+            map.insert("resourcesListChanged".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = &self.resource_subscriptions {
+            map.insert(
+                "resourceSubscriptions".to_owned(),
+                Value::Array(value.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        Value::Object(map)
+    }
+}
 
 /// `Implementation` (types.ts:14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +149,8 @@ pub struct Root {
 pub struct ServerCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

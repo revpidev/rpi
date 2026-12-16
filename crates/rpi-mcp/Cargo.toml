@@ -41,6 +41,14 @@ sha2.workspace = true
 # Process-group kill for the stdio transport (whole wrapper tree).
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Kill-on-close job object for the stdio transport's server process tree
+# (V111-02 R2-M02); the workspace already pins windows-sys.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+] }
+
 [dev-dependencies]
 rpi-test-env.workspace = true
 libc.workspace = true

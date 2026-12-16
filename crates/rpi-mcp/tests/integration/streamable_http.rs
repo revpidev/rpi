@@ -10,6 +10,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, Response};
+use bytes::Bytes;
 use rpi_mcp::protocol::McpError;
 use rpi_mcp::{
     LATEST_PROTOCOL_VERSION, McpClient, McpClientOptions, McpRequestOptions,
@@ -870,4 +871,584 @@ async fn enforces_max_message_bytes_for_json_responses() {
         "{error}"
     );
     client.close().await.unwrap();
+}
+
+// -- MCP 2026-07-28 stateless revision over Streamable HTTP -----------------
+
+fn stateless_http_response(request: &RecordedRequest) -> TestResponse {
+    if request.method != "POST" {
+        return TestResponse {
+            status: 405,
+            headers: vec![],
+            body: Vec::new(),
+        };
+    }
+    let Some(message) = &request.body else {
+        return TestResponse {
+            status: 400,
+            headers: vec![],
+            body: Vec::new(),
+        };
+    };
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let reply = |status: u16, payload: Value| {
+        let mut body = json!({"jsonrpc": "2.0", "id": id});
+        if let Some(object) = payload.as_object() {
+            for (key, value) in object {
+                body[key] = value.clone();
+            }
+        }
+        TestResponse::json(
+            status,
+            body,
+            &[
+                ("content-type", "application/json"),
+                ("mcp-session-id", "ignored"),
+            ],
+        )
+    };
+    match message.get("method").and_then(Value::as_str) {
+        Some("initialize") => reply(
+            400,
+            json!({
+                "error": {
+                    "code": -32022,
+                    "message": "Unsupported protocol version",
+                    "data": {"supported": ["2026-07-28"]}
+                }
+            }),
+        ),
+        Some("server/discover") => reply(
+            200,
+            json!({
+                "result": {
+                    "supportedVersions": ["2026-07-28"],
+                    "capabilities": {"tools": {}}
+                }
+            }),
+        ),
+        Some("tools/list") => reply(
+            200,
+            json!({
+                "result": {
+                    "tools": [{
+                        "name": "deploy",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}
+                        }
+                    }]
+                }
+            }),
+        ),
+        Some("resources/read") => reply(
+            404,
+            json!({"error": {"code": -32602, "message": "Unknown resource"}}),
+        ),
+        _ => {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"content": [{"type": "text", "text": "done"}]},
+            });
+            TestResponse::sse(200, format!("id: 1\ndata: {payload}\n\n"), &[])
+        }
+    }
+}
+
+#[tokio::test]
+async fn stateless_http_falls_back_from_a_rejected_initialize_and_sends_requests_without_a_session()
+{
+    let (url, requests) = start_server(Arc::new(|request| {
+        Box::pin(async move { stateless_http_response(&request) })
+    }))
+    .await;
+    let transport =
+        Arc::new(StreamableHttpTransport::new(StreamableHttpTransportOptions::new(&url)).unwrap());
+    let client = McpClient::new(McpClientOptions::new("http-test", "1.0.0"));
+    client.connect(transport.clone()).await.unwrap();
+    assert_eq!(
+        client.protocol_version().as_deref(),
+        Some(rpi_mcp::STATELESS_PROTOCOL_VERSION)
+    );
+    client
+        .list_tools(McpRequestOptions::default())
+        .await
+        .unwrap();
+    let result = client
+        .call_tool(
+            "deploy",
+            Some(json!({"region": "Zürich"})),
+            McpRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.content[0]["text"], "done");
+    let error = client
+        .read_resource("file:///missing", McpRequestOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, McpError::Rpc { code: -32602, .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "Unknown resource");
+    client.close().await.unwrap();
+    assert_eq!(transport.session_id(), None);
+
+    // No GET stream, no session to delete, no handshake notification.
+    let recorded = requests.lock().unwrap().clone();
+    let methods: Vec<String> = recorded
+        .iter()
+        .map(|entry| {
+            entry
+                .body
+                .as_ref()
+                .and_then(|body| body.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or(&entry.method)
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "server/discover",
+            "tools/list",
+            "tools/call",
+            "resources/read"
+        ]
+    );
+    let initialize = &recorded[0];
+    assert!(initialize.header("mcp-method").is_none());
+    for entry in &recorded[1..] {
+        assert_eq!(
+            entry.header("mcp-protocol-version").as_deref(),
+            Some("2026-07-28")
+        );
+        assert_eq!(
+            entry.header("mcp-method"),
+            entry
+                .body
+                .as_ref()
+                .and_then(|body| body.get("method"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        );
+        assert!(entry.header("mcp-session-id").is_none());
+    }
+    let call = recorded
+        .iter()
+        .find(|entry| entry.body_method() == Some("tools/call"))
+        .unwrap();
+    assert_eq!(call.header("mcp-name").as_deref(), Some("deploy"));
+    assert_eq!(
+        call.header("mcp-param-region").as_deref(),
+        Some("=?base64?WsO8cmljaA==?=")
+    );
+    let read = recorded
+        .iter()
+        .find(|entry| entry.body_method() == Some("resources/read"))
+        .unwrap();
+    assert_eq!(read.header("mcp-name").as_deref(), Some("file:///missing"));
+}
+
+#[tokio::test]
+async fn stateless_http_drops_the_session_of_initialize_answered_with_the_stateless_revision() {
+    let (url, requests) = start_server(Arc::new(|request| {
+        Box::pin(async move {
+            if request.method != "POST" {
+                return stateless_http_response(&request);
+            }
+            let message = request.body.clone().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                return TestResponse::json(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2026-07-28",
+                            "capabilities": {},
+                            "serverInfo": {"name": "s", "version": "1"}
+                        }
+                    }),
+                    &[
+                        ("content-type", "application/json"),
+                        ("mcp-session-id", "session-1"),
+                    ],
+                );
+            }
+            stateless_http_response(&request)
+        })
+    }))
+    .await;
+    let transport =
+        Arc::new(StreamableHttpTransport::new(StreamableHttpTransportOptions::new(&url)).unwrap());
+    let client = McpClient::new(McpClientOptions::new("http-test", "1.0.0"));
+    client.connect(transport.clone()).await.unwrap();
+    client
+        .list_tools(McpRequestOptions::default())
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    let recorded = requests.lock().unwrap().clone();
+    let methods: Vec<String> = recorded
+        .iter()
+        .map(|entry| {
+            entry
+                .body
+                .as_ref()
+                .and_then(|body| body.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or(&entry.method)
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(methods, ["initialize", "server/discover", "tools/list"]);
+    assert!(
+        recorded[1..]
+            .iter()
+            .all(|entry| entry.header("mcp-session-id").is_none())
+    );
+    assert_eq!(transport.session_id(), None);
+}
+
+#[tokio::test]
+async fn stateless_http_reports_a_sign_in_required_after_rejecting_initialize() {
+    let (url, _requests) = start_server(Arc::new(|request| {
+        Box::pin(async move {
+            let message = request.body.clone().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                return TestResponse::json(
+                    400,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32020, "message": "Missing MCP-Protocol-Version header"}
+                    }),
+                    &[("content-type", "application/json")],
+                );
+            }
+            TestResponse {
+                status: 401,
+                headers: vec![(
+                    "www-authenticate".to_owned(),
+                    "Bearer resource_metadata=\"https://example.com/meta\"".to_owned(),
+                )],
+                body: Vec::new(),
+            }
+        })
+    }))
+    .await;
+    let client = McpClient::new(McpClientOptions::new("http-test", "1.0.0"));
+    let error = client
+        .connect(Arc::new(
+            StreamableHttpTransport::new(StreamableHttpTransportOptions::new(&url)).unwrap(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, McpError::AuthRequired), "{error:?}");
+}
+
+type RawResponseFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
+type RawHandler = Arc<dyn Fn(RecordedRequest) -> RawResponseFuture + Send + Sync>;
+
+async fn start_raw_server(handler: RawHandler) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+    #[derive(Clone)]
+    struct RawState {
+        handler: RawHandler,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    }
+    async fn handle(State(state): State<RawState>, request: Request<Body>) -> Response<Body> {
+        let method = request.method().to_string();
+        let headers = request.headers().clone();
+        let body = axum::body::to_bytes(request.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let recorded = RecordedRequest {
+            method,
+            headers,
+            body: serde_json::from_slice(&body).ok(),
+        };
+        state.requests.lock().unwrap().push(recorded.clone());
+        (state.handler)(recorded).await
+    }
+    let state = RawState {
+        handler,
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new().fallback(handle).with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/mcp"), state.requests)
+}
+
+fn json_response(payload: Value) -> Response<Body> {
+    Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+        .unwrap()
+}
+
+fn stateless_json_reply(request: &RecordedRequest) -> Option<Response<Body>> {
+    let message = request.body.as_ref()?;
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    match message.get("method").and_then(Value::as_str)? {
+        "initialize" => Some(
+            Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32022, "message": "Unsupported protocol version"}
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        ),
+        "server/discover" => Some(json_response(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {"listChanged": true}}
+            }
+        }))),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn stateless_http_subscription_stream_acknowledges_and_closes_with_the_stream() {
+    let closed_streams: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_for_handler = closed_streams.clone();
+    let (url, requests) = start_raw_server(Arc::new(move |request| {
+        let closed_streams = closed_for_handler.clone();
+        Box::pin(async move {
+            if let Some(response) = stateless_json_reply(&request) {
+                return response;
+            }
+            let message = request.body.clone().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("subscriptions/listen") {
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let meta = json!({"io.modelcontextprotocol/subscriptionId": id});
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {"_meta": meta, "notifications": {"toolsListChanged": true}}
+                });
+                let changed = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": {"_meta": meta}
+                });
+                let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Bytes::from(format!("data: {ack}\n\n"))).await;
+                    let _ = tx.send(Bytes::from(format!("data: {changed}\n\n"))).await;
+                    tx.closed().await;
+                    closed_streams.lock().unwrap().push("listen".to_owned());
+                });
+                let stream = futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv()
+                        .await
+                        .map(|bytes| (Ok::<Bytes, std::io::Error>(bytes), rx))
+                });
+                return Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap();
+            }
+            Response::builder().status(405).body(Body::empty()).unwrap()
+        })
+    }))
+    .await;
+    let client = McpClient::new(McpClientOptions::new("http-test", "1.0.0"));
+    client
+        .connect(Arc::new(
+            StreamableHttpTransport::new(StreamableHttpTransportOptions::new(&url)).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let changes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let changes = changes.clone();
+        client.on_notification(
+            "notifications/tools/list_changed",
+            Arc::new(move |params| changes.lock().unwrap().push(params.clone())),
+        );
+    }
+    let subscription = client
+        .listen(
+            rpi_mcp::SubscriptionFilter {
+                tools_list_changed: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if changes.lock().unwrap().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(changes.lock().unwrap().len(), 1);
+    subscription.close();
+    subscription.closed().await.unwrap();
+    for _ in 0..100 {
+        if closed_streams
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| name == "listen")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(*closed_streams.lock().unwrap(), vec!["listen".to_owned()]);
+    client.close().await.unwrap();
+    let recorded = requests.lock().unwrap().clone();
+    let listen = recorded
+        .iter()
+        .find(|entry| entry.body_method() == Some("subscriptions/listen"))
+        .expect("subscriptions/listen recorded");
+    assert_eq!(
+        listen.header("mcp-method").as_deref(),
+        Some("subscriptions/listen")
+    );
+    assert!(!recorded.iter().any(|entry| {
+        entry
+            .body
+            .as_ref()
+            .and_then(|body| body.get("method"))
+            .and_then(Value::as_str)
+            == Some("notifications/cancelled")
+    }));
+}
+
+#[tokio::test]
+async fn stateless_http_cancels_a_request_by_closing_its_stream_and_does_not_resume() {
+    let closed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_for_handler = closed.clone();
+    let (url, requests) = start_raw_server(Arc::new(move |request| {
+        let closed = closed_for_handler.clone();
+        Box::pin(async move {
+            if let Some(response) = stateless_json_reply(&request) {
+                return response;
+            }
+            let message = request.body.clone().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let name = message
+                    .get("params")
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if name == "dropped" {
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from("id: 1\nretry: 5\ndata:\n\n"))
+                        .unwrap();
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Bytes::from_static(b": waiting\n\n")).await;
+                    tx.closed().await;
+                    closed.lock().unwrap().push(name);
+                });
+                let stream = futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv()
+                        .await
+                        .map(|bytes| (Ok::<Bytes, std::io::Error>(bytes), rx))
+                });
+                return Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap();
+            }
+            Response::builder().status(405).body(Body::empty()).unwrap()
+        })
+    }))
+    .await;
+    let client = McpClient::new(McpClientOptions::new("http-test", "1.0.0"));
+    client
+        .connect(Arc::new(
+            StreamableHttpTransport::new(StreamableHttpTransportOptions::new(&url)).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let signal = tokio_util::sync::CancellationToken::new();
+    let waiting_client = client.clone();
+    let waiting_signal = signal.clone();
+    let waiting = tokio::spawn(async move {
+        waiting_client
+            .call_tool(
+                "wait",
+                Some(json!({})),
+                McpRequestOptions {
+                    signal: Some(waiting_signal),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    for _ in 0..100 {
+        if requests.lock().unwrap().iter().any(|entry| {
+            entry.body_method() == Some("tools/call")
+                && entry
+                    .body
+                    .as_ref()
+                    .and_then(|body| body["params"]["name"].as_str())
+                    == Some("wait")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    signal.cancel();
+    let error = waiting.await.unwrap().unwrap_err();
+    assert!(matches!(error, McpError::Aborted), "{error:?}");
+    for _ in 0..100 {
+        if !closed.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(*closed.lock().unwrap(), vec!["wait".to_owned()]);
+
+    let error = client
+        .call_tool("dropped", Some(json!({})), McpRequestOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "MCP response stream failed: stream ended without a response"
+    );
+    client.close().await.unwrap();
+    let recorded = requests.lock().unwrap().clone();
+    assert!(!recorded.iter().any(|entry| entry.method == "GET"));
+    assert!(!recorded.iter().any(|entry| {
+        entry
+            .body
+            .as_ref()
+            .and_then(|body| body.get("method"))
+            .and_then(Value::as_str)
+            == Some("notifications/cancelled")
+    }));
 }

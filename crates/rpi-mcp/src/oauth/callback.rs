@@ -394,6 +394,47 @@ mod tests {
         assert_eq!(read, 0);
     }
 
+    /// `oauth.test.ts` "answers 400 to a request target that is no URL"
+    /// @ 23b38e60 (#22444492a): a malformed request line must not throw out of
+    /// the handler, and the server stays alive for the next request.
+    #[tokio::test]
+    async fn malformed_request_target_answers_400_and_the_server_survives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = OAuthCallbackServer::listen(OAuthCallbackServerOptions::default())
+            .await
+            .unwrap();
+        let url = url::Url::parse(server.redirect_url()).unwrap();
+        let address = (url.host_str().unwrap(), url.port().unwrap());
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(b"GET http://[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            socket.read_to_end(&mut answer),
+        )
+        .await
+        .expect("malformed request answered")
+        .unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert_eq!(
+            answer.split("\r\n").next(),
+            Some("HTTP/1.1 400 Bad Request"),
+            "{answer}"
+        );
+        // The server still answers a normal request.
+        let response = reqwest::Client::new()
+            .get(format!("{}?code=abc&state=other", server.redirect_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), ClientStatus::BAD_REQUEST);
+        server.close().await;
+    }
+
     #[tokio::test]
     async fn wrong_state_is_rejected() {
         let server = OAuthCallbackServer::listen(OAuthCallbackServerOptions::default())

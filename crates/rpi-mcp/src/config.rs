@@ -75,6 +75,12 @@ fn validate_base_fields(entry: &Map<String, Value>) -> Option<String> {
     {
         return Some("enabled must be a boolean".to_owned());
     }
+    if let Some(protocol) = entry.get("protocol")
+        && protocol.as_str() != Some("auto")
+        && protocol.as_str() != Some(crate::types::STATELESS_PROTOCOL_VERSION)
+    {
+        return Some("protocol must be \"auto\" or \"2026-07-28\"".to_owned());
+    }
     if entry
         .get("description")
         .is_some_and(|value| !value.is_string())
@@ -326,6 +332,22 @@ mod tests {
                 &McpServerConfigOptions::default()
             ),
             McpServerConfigResult::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn accepts_auto_and_stateless_protocols_only() {
+        for protocol in ["auto", "2026-07-28"] {
+            let raw = json!({"command": "server", "protocol": protocol});
+            assert!(matches!(
+                validate_mcp_server_config("s", &raw, &McpServerConfigOptions::default()),
+                McpServerConfigResult::Stdio(_)
+            ));
+        }
+        let invalid = json!({"command": "server", "protocol": "legacy"});
+        assert!(matches!(
+            validate_mcp_server_config("s", &invalid, &McpServerConfigOptions::default()),
+            McpServerConfigResult::Invalid(error) if error == "server \"s\": protocol must be \"auto\" or \"2026-07-28\""
         ));
     }
 

@@ -1,6 +1,6 @@
 //! streamable HTTP transport (port of
-//! `packages/mcp/src/transports/streamable-http.ts` @ fb0fe823,
-//! v1.7.0; first ported @ b4afdddf, v1.5.2).
+//! `packages/mcp/src/transports/streamable-http.ts` @ 23b38e60,
+//! v1.10.0; first ported @ b4afdddf, v1.5.2).
 //!
 //! POST carries requests/notifications; responses arrive as JSON or as an
 //! SSE stream on the POST response, and the server may additionally expose a
@@ -22,10 +22,12 @@ use url::Url;
 
 use super::{DEFAULT_MAX_MESSAGE_BYTES, McpTransport, McpTransportError, TransportEvents};
 use crate::auth_provider::{AuthProvider, UnauthorizedContext};
+use crate::http_headers::standard_request_headers;
 use crate::protocol::{
-    JSON_RPC_ERROR_INTERNAL, JsonRpcId, JsonRpcMessage, is_json_rpc_request, parse_json_rpc_id,
-    parse_json_rpc_message,
+    JSON_RPC_ERROR_INTERNAL, JsonRpcErrorObject, JsonRpcId, JsonRpcMessage,
+    is_json_rpc_notification, is_json_rpc_request, parse_json_rpc_id, parse_json_rpc_message,
 };
+use crate::types::STATELESS_PROTOCOL_VERSION;
 
 /// `MAX_ERROR_BODY_BYTES` (streamable-http.ts:16).
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
@@ -400,6 +402,32 @@ fn http_error(
     McpTransportError::http(status, message, body)
 }
 
+/// The JSON-RPC error in an HTTP error body, which servers on the stateless
+/// revision send with 4xx statuses (`jsonRpcErrorIn`, streamable-http.ts:251).
+pub fn json_rpc_error_in(body: &str) -> Option<JsonRpcErrorObject> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = parsed.as_object()?;
+    if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return None;
+    }
+    let error = object.get("error")?.as_object()?;
+    let code = error.get("code").and_then(|value| {
+        value.as_i64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|code| code.fract() == 0.0)
+                .map(|code| code as i64)
+        })
+    })?;
+    let message = error.get("message")?.as_str()?.to_owned();
+    let data = error.get("data").cloned();
+    Some(JsonRpcErrorObject {
+        code,
+        message,
+        data,
+    })
+}
+
 /// `isRetryable` (streamable-http.ts:495): network failures and transient
 /// statuses are retried; auth, session, and protocol errors are not.
 fn is_retryable(error: &McpTransportError) -> bool {
@@ -469,6 +497,10 @@ struct HttpShared {
     closed: AtomicBool,
     session_id: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
+    /// MCP 2026-07-28: no session, `Mcp-Method` and `Mcp-Name` headers,
+    /// response streams that cannot be resumed, and closing a request's
+    /// response stream cancels it.
+    stateless: AtomicBool,
     /// Access token of the latest request, which `close()` reuses instead
     /// of asking the auth provider (streamable-http.ts:198).
     last_token: Mutex<Option<String>>,
@@ -540,6 +572,7 @@ impl HttpShared {
         extra: Vec<(String, String)>,
         body: Option<String>,
         signal: Option<&tokio_util::sync::CancellationToken>,
+        abort_fetch: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<reqwest::Response, McpTransportError> {
         let mut attempt = 0;
         loop {
@@ -556,10 +589,18 @@ impl HttpShared {
             if let Some(body) = &body {
                 request = request.body(body.clone());
             }
-            let response = tokio::select! {
-                biased;
-                () = self.controller.cancelled() => return Err(McpTransportError::ConnectionClosed),
-                result = request.send() => result.map_err(map_reqwest_error)?,
+            let response = match abort_fetch {
+                Some(abort) => tokio::select! {
+                    biased;
+                    () = self.controller.cancelled() => return Err(McpTransportError::ConnectionClosed),
+                    () = abort.cancelled() => return Err(McpTransportError::Aborted),
+                    result = request.send() => result.map_err(map_reqwest_error)?,
+                },
+                None => tokio::select! {
+                    biased;
+                    () = self.controller.cancelled() => return Err(McpTransportError::ConnectionClosed),
+                    result = request.send() => result.map_err(map_reqwest_error)?,
+                },
             };
             let provider = self.options.auth_provider.clone();
             if attempt > 0 || provider.is_none() || !needs_authorization(&response) {
@@ -632,6 +673,9 @@ impl HttpShared {
     }
 
     fn capture_session(&self, response: &reqwest::Response) {
+        if self.stateless.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(value) = response
             .headers()
             .get("mcp-session-id")
@@ -673,7 +717,7 @@ impl HttpShared {
             extra.push(("last-event-id".to_owned(), last_event_id.to_owned()));
         }
         let response = self
-            .authorized_fetch(reqwest::Method::GET, extra, None, None)
+            .authorized_fetch(reqwest::Method::GET, extra, None, None, None)
             .await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Ok(None);
@@ -707,12 +751,12 @@ impl HttpShared {
             .options
             .max_message_bytes
             .unwrap_or(DEFAULT_MAX_MESSAGE_BYTES);
-        let mut parsed_events: Vec<JsonRpcMessage> = Vec::new();
+        let events = self.events.clone();
         let mut parse_errors: Vec<McpTransportError> = Vec::new();
+        let last_event_id = &mut cursor.last_event_id;
+        let retry_ms = &mut cursor.retry_ms;
+        let received = &mut cursor.received;
         {
-            let last_event_id = &mut cursor.last_event_id;
-            let retry_ms = &mut cursor.retry_ms;
-            let received = &mut cursor.received;
             let mut options = ConsumeSseOptions {
                 max_event_bytes,
                 on_event: &mut |event| {
@@ -728,7 +772,12 @@ impl HttpShared {
                         .ok()
                         .and_then(parse_json_rpc_message)
                     {
-                        Some(message) => parsed_events.push(message),
+                        Some(message) => {
+                            if let Some(callback) = on_message.as_deref_mut() {
+                                callback(&message);
+                            }
+                            events.emit_message(&message);
+                        }
                         None => parse_errors.push(McpTransportError::Other(
                             "MCP SSE event is not a valid JSON-RPC message".to_owned(),
                         )),
@@ -746,12 +795,6 @@ impl HttpShared {
         for error in parse_errors {
             self.events.emit_error(&error);
         }
-        for message in parsed_events {
-            if let Some(callback) = on_message.as_deref_mut() {
-                callback(&message);
-            }
-            self.events.emit_message(&message);
-        }
         Ok(())
     }
 
@@ -759,7 +802,12 @@ impl HttpShared {
     /// answering one request; when it ends or breaks before the response
     /// arrives and the server assigned event IDs, resume it with GET and
     /// `Last-Event-ID`. Otherwise only this request fails.
-    async fn consume_response_stream(self: &Arc<Self>, first: BodyStream, request_id: JsonRpcId) {
+    async fn consume_response_stream(
+        self: &Arc<Self>,
+        first: BodyStream,
+        request_id: JsonRpcId,
+        signal: Option<CancellationToken>,
+    ) {
         let mut cursor = StreamCursor::default();
         let mut answered = false;
         let mut failure: Option<McpTransportError> = None;
@@ -781,17 +829,34 @@ impl HttpShared {
                         *answered_flag = true;
                     }
                 };
-                let result = self
-                    .consume_sse(current, &mut cursor, Some(&mut on_message))
-                    .await;
+                let result = match &signal {
+                    Some(signal) => tokio::select! {
+                        biased;
+                        () = signal.cancelled() => return,
+                        result = self.consume_sse(current, &mut cursor, Some(&mut on_message)) => result,
+                    },
+                    None => {
+                        self.consume_sse(current, &mut cursor, Some(&mut on_message))
+                            .await
+                    }
+                };
                 failure = result.err();
             }
             if answered || self.closed.load(Ordering::SeqCst) {
                 return;
             }
+            if signal
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return;
+            }
             if let Some(error) = &failure
                 && !is_retryable(error)
             {
+                break;
+            }
+            if self.stateless.load(Ordering::SeqCst) {
                 break;
             }
             let Some(last_event_id) = cursor.last_event_id.clone() else {
@@ -918,6 +983,7 @@ impl StreamableHttpTransport {
                 closed: AtomicBool::new(false),
                 session_id: Mutex::new(None),
                 protocol_version: Mutex::new(None),
+                stateless: AtomicBool::new(false),
                 last_token: Mutex::new(None),
                 events: Arc::new(TransportEvents::default()),
             }),
@@ -977,21 +1043,83 @@ impl McpTransport for StreamableHttpTransport {
         let body = serde_json::to_string(&message).map_err(|error| {
             McpTransportError::Other(format!("failed to serialize MCP message: {error}"))
         })?;
+        let stateless = self.shared.stateless.load(Ordering::SeqCst);
+        let stateless_request = stateless && is_json_rpc_request(&message);
+        // Aborting the request's response stream already cancelled it.
+        if stateless
+            && is_json_rpc_notification(&message)
+            && message.get("method").and_then(serde_json::Value::as_str)
+                == Some("notifications/cancelled")
+        {
+            return Ok(());
+        }
+        let mut extra = vec![
+            (
+                "accept".to_owned(),
+                "application/json, text/event-stream".to_owned(),
+            ),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ];
+        if stateless_request {
+            if let Some(headers) = &options.headers {
+                for (name, value) in headers {
+                    extra.push((name.clone(), value.clone()));
+                }
+            }
+            let params = message
+                .get("params")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let method = message
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            for (name, value) in standard_request_headers(method, &params) {
+                extra.push((name, value));
+            }
+        }
         let response = self
             .shared
             .authorized_fetch(
                 reqwest::Method::POST,
-                vec![
-                    (
-                        "accept".to_owned(),
-                        "application/json, text/event-stream".to_owned(),
-                    ),
-                    ("content-type".to_owned(), "application/json".to_owned()),
-                ],
+                extra,
                 Some(body),
                 options.signal.as_ref(),
+                if stateless_request {
+                    options.signal.as_ref()
+                } else {
+                    None
+                },
             )
             .await?;
+        if stateless_request {
+            let status = response.status().as_u16();
+            if (400..500).contains(&status) && status != 401 {
+                let body = self
+                    .shared
+                    .read_body(response, MAX_ERROR_BODY_BYTES)
+                    .await
+                    .map(|body| body.text)
+                    .unwrap_or_default();
+                if let Some(error) = json_rpc_error_in(&body) {
+                    let id = message
+                        .get("id")
+                        .and_then(parse_json_rpc_id)
+                        .unwrap_or(JsonRpcId::Number(serde_json::Number::from(0)));
+                    self.shared.events.emit_message(&JsonRpcMessage::Response {
+                        id,
+                        result: None,
+                        error: Some(error),
+                    });
+                    return Ok(());
+                }
+                return Err(http_error(
+                    status,
+                    describe_http_failure(status, &body),
+                    body,
+                ));
+            }
+        }
         let response = self.shared.check_response(response).await?;
         self.shared.capture_session(&response);
 
@@ -1055,8 +1183,11 @@ impl McpTransport for StreamableHttpTransport {
                     .expect("checked request");
                 let shared = self.shared.clone();
                 let stream = body_stream(response);
+                let signal = options.signal.clone();
                 tokio::spawn(async move {
-                    shared.consume_response_stream(stream, request_id).await;
+                    shared
+                        .consume_response_stream(stream, request_id, signal)
+                        .await;
                 });
                 Ok(())
             }
@@ -1100,6 +1231,17 @@ impl McpTransport for StreamableHttpTransport {
 
     fn set_protocol_version(&self, version: &str) {
         *lock(&self.shared.protocol_version) = Some(version.to_owned());
+        let stateless = version == STATELESS_PROTOCOL_VERSION;
+        self.shared.stateless.store(stateless, Ordering::SeqCst);
+        // A server that answered `initialize` with the stateless revision may
+        // have started a session.
+        if stateless {
+            *lock(&self.shared.session_id) = None;
+        }
+    }
+
+    fn sends_headers(&self) -> bool {
+        true
     }
 
     fn events(&self) -> Arc<TransportEvents> {

@@ -8,6 +8,9 @@
 //!   process group.
 //! - `--parent`: spawns a grandchild and serves MCP normally.
 //! - `--exiting-parent`: exits after spawning a SIGTERM-resistant grandchild.
+//! - `--escaping-launcher`: hands stdout/stderr to a helper in another process
+//!   group, then exits on stdin EOF (the helper keeps the pipes open).
+//! - `--exiting-wrapper`: starts a helper with its own stdio, then exits.
 //! - `--grandchild` / `--stubborn-grandchild`: sleep forever.
 
 use std::io::{BufRead, Write};
@@ -28,6 +31,43 @@ fn main() {
         }
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+    let escaping_launcher = args.iter().any(|arg| arg == "--escaping-launcher");
+    let exiting_wrapper = args.iter().any(|arg| arg == "--exiting-wrapper");
+    if escaping_launcher || exiting_wrapper {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("current exe"));
+        command.arg("--grandchild");
+        if escaping_launcher {
+            command.stdin(std::process::Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+        } else {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+        #[allow(clippy::zombie_processes)]
+        let child = command.spawn().expect("spawn helper");
+        eprintln!("helper {}", child.id());
+        if exiting_wrapper {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return;
+        }
+        // Wait for stdin EOF, then exit while the helper holds the pipes.
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
         }
     }
     let stubborn = args.iter().any(|arg| arg == "--stubborn");

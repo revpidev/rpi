@@ -1,18 +1,19 @@
 //! stdio transport: child-process management with LF-delimited JSON-RPC
-//! framing (port of `packages/mcp/src/transports/stdio.ts` @ b4afdddf).
+//! framing (port of `packages/mcp/src/transports/stdio.ts` @ 23b38e60,
+//! v1.10.0; first ported @ b4afdddf).
 //!
 //! Shutdown follows the spec: close stdin and let the server exit, then
 //! SIGTERM the process group, then SIGKILL after `close_timeout_ms`. The
 //! process group covers wrappers like `npx`/`uvx`, so children do not
 //! outlive the direct child (G4 red line).
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::AbortHandle;
 
 use super::{DEFAULT_MAX_MESSAGE_BYTES, McpTransport, McpTransportError, TransportEvents};
 
@@ -73,6 +75,154 @@ fn track_process_group(pid: u32) {
 #[cfg(unix)]
 fn untrack_process_group(pid: u32) {
     lock(live_process_groups()).remove(&(pid as i32));
+}
+
+#[cfg(windows)]
+fn live_windows_pids() -> &'static Mutex<BTreeSet<u32>> {
+    LIVE_WINDOWS_PIDS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+#[cfg(windows)]
+static LIVE_WINDOWS_PIDS: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+#[cfg(windows)]
+fn taskkill_path() -> std::path::PathBuf {
+    std::path::Path::new(
+        &std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")),
+    )
+    .join("System32")
+    .join("taskkill.exe")
+}
+
+#[cfg(windows)]
+fn taskkill_command(pids: &[u32]) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut args: Vec<String> = vec!["/F".to_owned(), "/T".to_owned()];
+    for pid in pids {
+        args.push("/PID".to_owned());
+        args.push(pid.to_string());
+    }
+    let mut command = std::process::Command::new(taskkill_path());
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// `killLiveServers` (stdio.ts:53) on Windows: exiting kills each direct
+/// child (the job object), after which `taskkill /T` no longer finds what a
+/// wrapper such as cmd.exe started, so wait for it (bounded to 2s).
+#[cfg(windows)]
+extern "C" fn terminate_live_windows_pids() {
+    let Some(pids) = LIVE_WINDOWS_PIDS.get() else {
+        return;
+    };
+    let pids: Vec<u32> = lock(pids).iter().copied().collect();
+    if pids.is_empty() {
+        return;
+    }
+    if let Ok(mut child) = taskkill_command(&pids).spawn() {
+        let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn track_windows_pid(pid: u32) {
+    static EXIT_HOOK: Once = Once::new();
+    EXIT_HOOK.call_once(|| {
+        // SAFETY: the callback remains valid for the life of the process and
+        // only kills tracked server trees.
+        unsafe {
+            atexit(terminate_live_windows_pids);
+        }
+    });
+    lock(live_windows_pids()).insert(pid);
+}
+
+#[cfg(windows)]
+fn untrack_windows_pid(pid: u32) {
+    lock(live_windows_pids()).remove(&pid);
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::io;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// A job object whose last handle closes with this process: when the host
+    /// dies, the whole server process tree is terminated with it.
+    pub struct KillOnCloseJob(HANDLE);
+
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            // SAFETY: the handle was created by `CreateJobObjectW` and is
+            // closed exactly once here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn create() -> Option<KillOnCloseJob> {
+        // SAFETY: plain job-object calls; the information struct is a live
+        // local of the documented size.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut information: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&information).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(KillOnCloseJob(job))
+        }
+    }
+
+    pub fn assign(job: &KillOnCloseJob, process: HANDLE) -> io::Result<()> {
+        // SAFETY: both handles are valid for the duration of the call.
+        let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
+        if assigned == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// stderr line callback (`onStderr`, stdio.ts:61).
@@ -137,8 +287,13 @@ pub struct StdioTransport {
     state: Arc<StdioState>,
     lines: Arc<Mutex<super::lines::JsonRpcLineReader>>,
     started: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     pid: Arc<Mutex<Option<u32>>>,
+    /// Reader task abort handles: after the close deadline they are aborted
+    /// so a process no kill reaches cannot hold the pipes open forever.
+    readers: Arc<Mutex<Vec<AbortHandle>>>,
+    #[cfg(windows)]
+    windows_job: Mutex<Option<windows_job::KillOnCloseJob>>,
 }
 
 impl StdioTransport {
@@ -165,8 +320,11 @@ impl StdioTransport {
             }),
             lines: Arc::new(Mutex::new(lines)),
             started: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(Mutex::new(None)),
+            readers: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(windows)]
+            windows_job: Mutex::new(None),
         }
     }
 
@@ -217,9 +375,23 @@ impl StdioTransport {
             // (`detached: USE_PROCESS_GROUPS`, stdio.ts:20/104).
             command.process_group(0);
         }
-        command.spawn().map_err(|error| {
+        let child = command.spawn().map_err(|error| {
             McpTransportError::Io(format!("failed to spawn {}: {error}", self.options.command))
-        })
+        })?;
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            let mut slot = lock(&self.windows_job);
+            if slot.is_none() {
+                *slot = windows_job::create();
+            }
+            if let Some(job) = slot.as_ref()
+                && let Some(handle) = child.raw_handle()
+            {
+                let _ = windows_job::assign(job, handle.cast());
+            }
+            track_windows_pid(pid);
+        }
+        Ok(child)
     }
 
     /// `killProcessTree` (stdio.ts:24): the process group where possible,
@@ -248,11 +420,7 @@ impl StdioTransport {
             // Windows has no graceful signals; `taskkill /T /F` reaps the
             // tree (stdio.ts:31). Best effort.
             let _ = signal;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/pid", &pid.to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let _ = taskkill_command(&[pid]).spawn();
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -266,6 +434,7 @@ impl StdioTransport {
         let events = self.events.clone();
         let lines = self.lines.clone();
         let pid_cell = self.pid.clone();
+        let closed = self.closed.clone();
         let pid = *lock(&self.pid);
         tokio::spawn(async move {
             loop {
@@ -282,14 +451,26 @@ impl StdioTransport {
                     Err(_) => break,
                 }
             }
+            #[cfg(windows)]
+            if let Some(pid) = pid {
+                // Remove the pid as soon as the child exits, before Windows
+                // can reuse it for another process (stdio.ts:131).
+                untrack_windows_pid(pid);
+            }
             #[cfg(not(unix))]
             state.exited.store(true, Ordering::SeqCst);
-            // A server can exit while its children keep the inherited pipes
-            // open. Keep the group live until those pipes actually close.
+            // A server that ended on its own can leave children behind (a
+            // wrapper's server, a helper with pipes of its own); `close()`
+            // signals the group only while it knows the child. Signal the
+            // group before waiting for the readers, which those children may
+            // hold open.
+            #[cfg(unix)]
+            if !closed.load(Ordering::SeqCst) {
+                StdioTransport::kill_process_tree(pid, KillSignal::Term);
+            }
             for reader in readers.into_iter().flatten() {
                 let _ = reader.await;
             }
-            StdioTransport::kill_process_tree(pid, KillSignal::Term);
             #[cfg(unix)]
             if let Some(pid) = pid {
                 untrack_process_group(pid);
@@ -345,7 +526,7 @@ impl McpTransport for StdioTransport {
         *self.state.child.lock().await = Some(child);
 
         let lines = self.lines.clone();
-        let stdout = stdout.map(|stdout| {
+        let stdout_handle = stdout.map(|stdout| {
             let lines = lines.clone();
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stdout);
@@ -358,7 +539,7 @@ impl McpTransport for StdioTransport {
                 }
             })
         });
-        let stderr = stderr.map(|stderr| {
+        let stderr_handle = stderr.map(|stderr| {
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stderr);
                 let mut buffer = [0u8; 4096];
@@ -370,7 +551,12 @@ impl McpTransport for StdioTransport {
                 }
             })
         });
-        self.start_monitor([stdout, stderr]);
+        *lock(&self.readers) = stdout_handle
+            .iter()
+            .chain(stderr_handle.iter())
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        self.start_monitor([stdout_handle, stderr_handle]);
         Ok(())
     }
 
@@ -418,7 +604,27 @@ impl McpTransport for StdioTransport {
             StdioTransport::kill_process_tree(pid, KillSignal::Term);
             if !wait_for_disconnect(&self.state, close_timeout).await {
                 StdioTransport::kill_process_tree(pid, KillSignal::Kill);
-                wait_until_disconnected(&self.state).await;
+                // A process no kill reaches (another process group; on
+                // Windows, the child of a server that already exited) can
+                // hold the pipes open forever, and the close event waits for
+                // them. Abort the reader tasks and finish at the deadline
+                // (#12749).
+                for reader in lock(&self.readers).drain(..) {
+                    reader.abort();
+                }
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    untrack_process_group(pid);
+                }
+                #[cfg(windows)]
+                untrack_windows_pid(pid);
+                *lock(&self.pid) = None;
+                *self.state.child.lock().await = None;
+                self.state.disconnected.store(true, Ordering::SeqCst);
+                self.state.disconnect.notify_waiters();
+                lock(&self.lines).end();
+                self.events.emit_close();
+                return Ok(());
             }
         }
         *self.state.child.lock().await = None;
