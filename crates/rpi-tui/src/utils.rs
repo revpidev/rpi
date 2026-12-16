@@ -320,18 +320,41 @@ fn is_printable_ascii(str: &str) -> bool {
     str.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-/// Width of a string made of printable ASCII, tabs, and ANSI escape
-/// sequences, or `None` if it contains anything else. Matches
-/// [`visible_width`] for those strings without allocating or segmenting
-/// graphemes (`asciiVisibleWidth`, utils.ts:255-275 @ b485fa312).
-fn ascii_visible_width(str: &str) -> Option<usize> {
+/// Whether a UTF-8 three-byte sequence at `i` is box drawing or a block
+/// element (`U+2500..=U+259F`, bytes `E2 94 80..=E2 96 9F`).
+fn is_box_drawing_or_block_at(bytes: &[u8], i: usize) -> bool {
+    if bytes.get(i) != Some(&0xe2) {
+        return false;
+    }
+    let Some(&second) = bytes.get(i + 1) else {
+        return false;
+    };
+    let Some(&third) = bytes.get(i + 2) else {
+        return false;
+    };
+    match second {
+        0x94 | 0x95 => (0x80..=0xbf).contains(&third),
+        0x96 => (0x80..=0x9f).contains(&third),
+        _ => false,
+    }
+}
+
+/// Width of printable ASCII, box drawing, block elements, tabs, and ANSI
+/// escape sequences, or `None` for anything else. Matches [`visible_width`]
+/// for those strings without allocating or segmenting graphemes
+/// (`simpleVisibleWidth`, utils.ts:564-584 @ 23b38e60).
+fn simple_visible_width(str: &str) -> Option<usize> {
+    let bytes = str.as_bytes();
     let mut width = 0;
     let mut i = 0;
-    while i < str.len() {
-        let byte = str.as_bytes()[i];
+    while i < bytes.len() {
+        let byte = bytes[i];
         if (0x20..=0x7e).contains(&byte) {
             width += 1;
             i += 1;
+        } else if is_box_drawing_or_block_at(bytes, i) {
+            width += 1;
+            i += 3;
         } else if byte == 0x09 {
             width += 3;
             i += 1;
@@ -345,6 +368,124 @@ fn ascii_visible_width(str: &str) -> Option<usize> {
         }
     }
     Some(width)
+}
+
+/// Whether a character always forms a grapheme cluster on its own: printable
+/// ASCII, Latin, Greek, Cyrillic, punctuation, arrows, box drawing, symbols,
+/// kana, CJK ideographs and fullwidth forms. These ranges hold no combining
+/// marks, joiners, variation selectors, Hangul jamo or surrogates, so no
+/// Unicode grapheme rule can join two of them
+/// (`isStandaloneGraphemeUnit`, utils.ts:183-202 @ 23b38e60).
+pub fn is_standalone_grapheme_char(c: char) -> bool {
+    let code = c as u32;
+    if (0x20..=0x7e).contains(&code) {
+        return true;
+    }
+    if (0xa0..=0x2ff).contains(&code) {
+        return code != 0xad;
+    }
+    // Greek and Cyrillic, without the Cyrillic combining marks U+0483..U+0489.
+    if (0x370..=0x52f).contains(&code) {
+        return !(0x483..=0x489).contains(&code);
+    }
+    if (0x2010..=0x2bff).contains(&code) {
+        // Line and bidi controls, invisible operators and combining marks for
+        // symbols.
+        return !(0x2028..=0x202e).contains(&code)
+            && !(0x2060..=0x206f).contains(&code)
+            && !(0x20d0..=0x20ff).contains(&code);
+    }
+    (0x3040..=0x3096).contains(&code)
+        || (0x30a0..=0x30ff).contains(&code)
+        || (0x4e00..=0x9fff).contains(&code)
+        || (0xff01..=0xff60).contains(&code)
+}
+
+fn is_standalone_grapheme_run(text: &str) -> bool {
+    text.chars().all(is_standalone_grapheme_char)
+}
+
+/// Segment a run that contains complex units (`segmentGraphemes`,
+/// utils.ts:211-232 @ 23b38e60). A standalone unit whose neighbours are
+/// standalone too is its own cluster, since no grapheme rule joins two
+/// standalone units. Only the stretches between such units go through
+/// `graphemes(true)`; cutting there is safe because both cut edges are
+/// boundaries.
+fn segment_graphemes(text: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let len = chars.len() as isize;
+    let standalone = |index: isize| -> bool {
+        if index < 0 || index >= len {
+            true
+        } else {
+            is_standalone_grapheme_char(chars[index as usize].1)
+        }
+    };
+    let mut segments = Vec::new();
+    let mut complex_start: Option<usize> = None;
+    for (index, &(byte_index, ch)) in chars.iter().enumerate() {
+        let i = index as isize;
+        if standalone(i) && standalone(i - 1) && standalone(i + 1) {
+            if let Some(start) = complex_start.take() {
+                let start_byte = chars[start].0;
+                for segment in text[start_byte..byte_index].graphemes(true) {
+                    segments.push(segment);
+                }
+            }
+            let end_byte = byte_index + ch.len_utf8();
+            segments.push(&text[byte_index..end_byte]);
+        } else if complex_start.is_none() {
+            complex_start = Some(index);
+        }
+    }
+    if let Some(start) = complex_start {
+        for segment in text[chars[start].0..].graphemes(true) {
+            segments.push(segment);
+        }
+    }
+    segments
+}
+
+/// Iterator returned by [`iter_graphemes`].
+pub struct GraphemeIter<'a> {
+    inner: GraphemeIterInner<'a>,
+}
+
+enum GraphemeIterInner<'a> {
+    Standalone(&'a str),
+    Mixed(std::vec::IntoIter<&'a str>),
+}
+
+impl<'a> Iterator for GraphemeIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            GraphemeIterInner::Standalone(rest) => {
+                let first = rest.chars().next()?;
+                let (head, tail) = rest.split_at(first.len_utf8());
+                *rest = tail;
+                Some(head)
+            }
+            GraphemeIterInner::Mixed(iter) => iter.next(),
+        }
+    }
+}
+
+/// Grapheme clusters of a text run without ANSI codes (`graphemesOf`,
+/// utils.ts:234-243 @ 23b38e60). Standalone units are split per character
+/// without running the Unicode segmenter; complex stretches fall back to
+/// `graphemes(true)`.
+pub fn iter_graphemes(text: &str) -> GraphemeIter<'_> {
+    if is_standalone_grapheme_run(text) {
+        GraphemeIter {
+            inner: GraphemeIterInner::Standalone(text),
+        }
+    } else {
+        GraphemeIter {
+            inner: GraphemeIterInner::Mixed(segment_graphemes(text).into_iter()),
+        }
+    }
 }
 
 /// `truncateFragmentToWidth` (utils.ts:61-139): truncate a fragment (typically
@@ -364,7 +505,7 @@ fn truncate_fragment_to_width(text: &str, max_width: usize) -> (String, usize) {
     if !has_ansi && !has_tabs {
         let mut result = String::new();
         let mut width = 0;
-        for segment in text.graphemes(true) {
+        for segment in iter_graphemes(text) {
             let w = grapheme_width(segment);
             if width + w > max_width {
                 break;
@@ -409,7 +550,7 @@ fn truncate_fragment_to_width(text: &str, max_width: usize) -> (String, usize) {
             end += 1;
         }
 
-        for segment in text[i..end].graphemes(true) {
+        for segment in iter_graphemes(&text[i..end]) {
             let w = grapheme_width(segment);
             if width + w > max_width {
                 return (result, width);
@@ -501,11 +642,11 @@ pub fn visible_width(str: &str) -> usize {
         return 0;
     }
 
-    // Fast path: printable ASCII, tabs, and ANSI escape sequences. Styled
-    // lines take this path, so re-rendering after a theme change does not
-    // run grapheme segmentation on every line (`asciiVisibleWidth`,
-    // utils.ts @ b485fa312).
-    if let Some(width) = ascii_visible_width(str) {
+    // Fast path: printable ASCII, box drawing, block elements, tabs, and ANSI
+    // escape sequences. Framed and styled lines avoid grapheme segmentation
+    // even when the whole-line cache misses (`simpleVisibleWidth`,
+    // utils.ts @ 23b38e60).
+    if let Some(width) = simple_visible_width(str) {
         return width;
     }
 
@@ -537,9 +678,11 @@ pub fn visible_width(str: &str) -> usize {
         clean = stripped;
     }
 
-    // Calculate width
+    // Calculate width: standalone units skip the segmenter, so lines past the
+    // cache size stay cheap; only stretches around marks, joiners and emoji
+    // are segmented.
     let mut width = 0;
-    for segment in clean.graphemes(true) {
+    for segment in iter_graphemes(&clean) {
         width += grapheme_width(segment);
     }
 
@@ -1204,7 +1347,7 @@ fn split_into_tokens_with_ansi(text: &str) -> Vec<String> {
 
         let end = next_ansi_start(text, i);
 
-        for segment in text[i..end].graphemes(true) {
+        for segment in iter_graphemes(&text[i..end]) {
             let segment_is_space = segment == " ";
             if !segment_is_space && cjk_break_regex(segment) {
                 flush_current(&mut current, &mut current_kind, &mut tokens);
@@ -1546,7 +1689,7 @@ fn break_long_word_into(
 
         let end = next_ansi_start(word, i);
         // Segment this non-ANSI portion into graphemes
-        for grapheme in word[i..end].graphemes(true) {
+        for grapheme in iter_graphemes(&word[i..end]) {
             let grapheme_width = visible_width(grapheme);
 
             if *current_width + grapheme_width > width {
@@ -2449,7 +2592,7 @@ pub fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool
     let has_tabs = text.contains('\t');
 
     let exhausted_input = if !has_ansi && !has_tabs {
-        for segment in text.graphemes(true) {
+        for segment in iter_graphemes(text) {
             let width = grapheme_width(segment);
             if keep_contiguous_prefix && kept_width + width <= target_width {
                 result.push_str(segment);
@@ -2502,7 +2645,7 @@ pub fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str, pad: bool
                 end += 1;
             }
 
-            for segment in text[i..end].graphemes(true) {
+            for segment in iter_graphemes(&text[i..end]) {
                 let width = grapheme_width(segment);
                 if keep_contiguous_prefix && kept_width + width <= target_width {
                     if !pending_ansi.is_empty() {
@@ -2628,30 +2771,21 @@ pub fn slice_with_width(
 /// `column_slicing_matches_the_reference_implementations` and
 /// `printable_ascii_bytes_are_single_cell_graphemes`).
 struct RunGraphemes<'a> {
-    run: &'a str,
-    pos: usize,
+    graphemes: GraphemeIter<'a>,
 }
 
 fn run_graphemes(run: &str) -> RunGraphemes<'_> {
-    RunGraphemes { run, pos: 0 }
+    RunGraphemes {
+        graphemes: iter_graphemes(run),
+    }
 }
 
 impl<'a> Iterator for RunGraphemes<'a> {
     type Item = (&'a str, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.run.len() {
-            return None;
-        }
-        let rest = &self.run[self.pos..];
-        let bytes = rest.as_bytes();
-        if (0x20..=0x7e).contains(&bytes[0]) && !bytes.get(1).is_some_and(|&next| next >= 0x80) {
-            self.pos += 1;
-            return Some((&rest[..1], 1));
-        }
-        let segment = rest.graphemes(true).next()?;
+        let segment = self.graphemes.next()?;
         let width = grapheme_width(segment);
-        self.pos += segment.len();
         Some((segment, width))
     }
 }
@@ -2880,7 +3014,7 @@ pub fn get_osc8_link_at_column(line: &str, column: usize) -> Option<String> {
         while text_end < line.len() && extract_ansi_code(line, text_end).is_none() {
             text_end += 1;
         }
-        for segment in line[i..text_end].graphemes(true) {
+        for segment in iter_graphemes(&line[i..text_end]) {
             // Upstream special-cases a lone "\t" as 3 cells (utils.ts:359);
             // `grapheme_width` already returns 3 for it (utils.rs:240-242).
             let width = grapheme_width(segment);
@@ -6323,6 +6457,321 @@ mod tests {
     fn should_treat_unterminated_escape_sequences_as_zero_width_control_characters() {
         assert_eq!(visible_width("\x1b[31"), 3);
         assert_eq!(visible_width("a\x1b"), 1);
+    }
+
+    // ---- V111-05 R2-C01: non-ASCII width and standalone grapheme fast path ----
+
+    fn reference_visible_width(text: &str) -> usize {
+        let mut clean = text.to_string();
+        if text.contains('\t') {
+            clean = clean.replace('\t', "   ");
+        }
+        if clean.contains('\x1b') {
+            let mut stripped = String::with_capacity(clean.len());
+            let mut i = 0;
+            while i < clean.len() {
+                if let Some(ansi) = extract_ansi_code(&clean, i) {
+                    i += ansi.length;
+                    continue;
+                }
+                let ch = clean[i..].chars().next().unwrap_or('\u{fffd}');
+                stripped.push(ch);
+                i += ch.len_utf8();
+            }
+            clean = stripped;
+        }
+        clean.graphemes(true).map(grapheme_width).sum()
+    }
+
+    fn truncate_fragment_to_width_reference(text: &str, max_width: usize) -> (String, usize) {
+        if max_width == 0 || text.is_empty() {
+            return (String::new(), 0);
+        }
+        if is_printable_ascii(text) {
+            let clipped = &text[..max_width.min(text.len())];
+            return (clipped.to_string(), clipped.len());
+        }
+        let has_ansi = text.contains('\x1b');
+        let has_tabs = text.contains('\t');
+        if !has_ansi && !has_tabs {
+            let mut result = String::new();
+            let mut width = 0;
+            for segment in text.graphemes(true) {
+                let w = grapheme_width(segment);
+                if width + w > max_width {
+                    break;
+                }
+                result.push_str(segment);
+                width += w;
+            }
+            return (result, width);
+        }
+        let mut result = String::new();
+        let mut width = 0;
+        let mut i = 0;
+        let mut pending_ansi = String::new();
+        while i < text.len() {
+            if let Some(ansi) = extract_ansi_code(text, i) {
+                pending_ansi.push_str(ansi.code);
+                i += ansi.length;
+                continue;
+            }
+            if text.as_bytes()[i] == b'\t' {
+                if width + 3 > max_width {
+                    break;
+                }
+                if !pending_ansi.is_empty() {
+                    result.push_str(&pending_ansi);
+                    pending_ansi.clear();
+                }
+                result.push('\t');
+                width += 3;
+                i += 1;
+                continue;
+            }
+            let mut end = i;
+            while end < text.len() && text.as_bytes()[end] != b'\t' {
+                if extract_ansi_code(text, end).is_some() {
+                    break;
+                }
+                end += 1;
+            }
+            for segment in text[i..end].graphemes(true) {
+                let w = grapheme_width(segment);
+                if width + w > max_width {
+                    return (result, width);
+                }
+                if !pending_ansi.is_empty() {
+                    result.push_str(&pending_ansi);
+                    pending_ansi.clear();
+                }
+                result.push_str(segment);
+                width += w;
+            }
+            i = end;
+        }
+        (result, width)
+    }
+
+    fn v111_grapheme_corpus() -> Vec<String> {
+        let mut corpus = Vec::new();
+        let mut blocks = String::new();
+        for code in 0x2500u32..=0x259f {
+            blocks.push(char::from_u32(code).unwrap());
+        }
+        corpus.push(blocks.clone());
+        corpus.push(format!("\x1b[31m│ row 0001 │\x1b[0m"));
+        corpus.push(format!("\x1b]8;;https://example.com\x07│link│\x1b]8;;\x07"));
+        corpus.push("╭─╮\t█░".to_string());
+        corpus.push("Ελληνικά κείμενο αβγδεζηθικλμνξοπρστυφχψω".to_string());
+        corpus.push("привет мир ивет α".to_string());
+        corpus.push("ае\u{301}бвгд".to_string());
+        for mark in 0x0483u32..=0x0489 {
+            let mark = char::from_u32(mark).unwrap();
+            corpus.push(format!("ж{mark}→"));
+            corpus.push(format!("│{mark}│"));
+        }
+        corpus.push("ж\u{0483}ж\u{0483}ж\u{0483}".to_string());
+        corpus.push("日本語中文汉字测试 한국어".to_string());
+        corpus.push("ひらがなカタカナ".to_string());
+        corpus.push("ＡＢＣ１２３".to_string());
+        corpus.push("café e\u{301} → ± × ÷".to_string());
+        corpus.push("र्क नेटवर्क".to_string());
+        corpus.push("│👩‍💻│ ❤️ 🇨🇳 👍🏽 🏳️‍🌈 👨‍👩‍👧‍👦".to_string());
+        corpus.push("│\u{301}│ ─\u{093e} │日本│".to_string());
+        corpus.push("\x1b[38;5;4mпривет\x1b[39m αβγ".to_string());
+        corpus.push("│ row 0001 │".to_string());
+        // Deterministic combinations of standalone, complex and ANSI pieces.
+        let pieces = [
+            "a",
+            "word",
+            " ",
+            "\t",
+            "é",
+            "e\u{301}",
+            "→",
+            "±",
+            "─",
+            "█",
+            "│",
+            "αβγ",
+            "привет",
+            "ж\u{0483}",
+            "ж\u{0484}",
+            "中",
+            "日本語",
+            "한국어",
+            "Ａ",
+            "👍",
+            "👍🏽",
+            "🇨🇳",
+            "👩‍💻",
+            "❤️",
+            "\u{200d}",
+            "\u{fe0f}",
+            "\u{0301}",
+            "र्क",
+            "\x1b[31m",
+            "\x1b[0m",
+            "\x1b]8;;https://e.invalid\x07",
+            "\x1b]8;;\x07",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..400 {
+            let count = 1 + (next() % 12) as usize;
+            let mut text = String::new();
+            for _ in 0..count {
+                text.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            corpus.push(text);
+        }
+        corpus
+    }
+
+    #[test]
+    fn grapheme_fast_path_matches_unicode_segmentation_and_widths() {
+        for text in v111_grapheme_corpus() {
+            let expected: Vec<&str> = text.graphemes(true).collect();
+            let actual: Vec<&str> = iter_graphemes(&text).collect();
+            assert_eq!(actual, expected, "grapheme split mismatch for {text:?}");
+            let expected_width = reference_visible_width(&text);
+            assert_eq!(
+                visible_width(&text),
+                expected_width,
+                "visible_width mismatch for {text:?}"
+            );
+            if let Some(width) = simple_visible_width(&text) {
+                assert_eq!(width, expected_width, "simple width mismatch for {text:?}");
+            }
+            let visible = expected_width;
+            for max_width in [0usize, 1, 2, 3, 5, 8, 13, 21, visible, visible + 1] {
+                assert_eq!(
+                    truncate_fragment_to_width(&text, max_width),
+                    truncate_fragment_to_width_reference(&text, max_width),
+                    "truncate_fragment mismatch for {text:?} width {max_width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simple_visible_width_counts_box_drawing_and_block_elements() {
+        let mut blocks = String::new();
+        for code in 0x2500u32..=0x259f {
+            blocks.push(char::from_u32(code).unwrap());
+            assert_eq!(
+                simple_visible_width(&char::from_u32(code).unwrap().to_string()),
+                Some(1),
+                "U+{code:04X}"
+            );
+        }
+        assert_eq!(simple_visible_width(&blocks), Some(160));
+        assert_eq!(visible_width(&blocks), 160);
+        assert_eq!(visible_width("╭─╮\t█░"), 8);
+        assert_eq!(
+            visible_width("\x1b]8;;https://example.com\x07│link│\x1b]8;;\x07"),
+            6
+        );
+        // 1024 distinct framed rows exceed the 512-entry width cache; every
+        // row stays on the no-allocation box-drawing fast path.
+        for i in 0..1024 {
+            let line = format!("\x1b[31m│ row {i:04} │\x1b[0m");
+            assert_eq!(simple_visible_width(&line), Some(12));
+            assert_eq!(visible_width(&line), 12);
+        }
+        assert_eq!(simple_visible_width("café"), None);
+    }
+
+    #[test]
+    fn complex_graphemes_stay_on_the_unicode_width_path() {
+        assert_eq!(visible_width("│\u{0301}│"), 2);
+        assert_eq!(visible_width("─\u{093e}"), 2);
+        assert_eq!(visible_width("│日本│"), 6);
+        assert_eq!(visible_width("│👩‍💻│"), 4);
+        assert_eq!(visible_width("│❤️│"), 4);
+        assert_eq!(visible_width("café e\u{301} →"), 8);
+    }
+
+    #[test]
+    fn standalone_character_table_covers_greek_and_cyrillic_without_combining_marks() {
+        for c in [
+            'a', ' ', '~', 'é', '÷', 'α', 'Ω', 'Ж', 'я', '─', '█', '→', '日', 'Ａ',
+        ] {
+            assert!(is_standalone_grapheme_char(c), "U+{:04X}", c as u32);
+        }
+        for c in [
+            '\u{ad}', '\u{0301}', '\u{0483}', '\u{0489}', '\u{200d}', '\u{fe0f}', '\u{2028}',
+            '\u{2060}', '\u{20d0}', '👍',
+        ] {
+            assert!(!is_standalone_grapheme_char(c), "U+{:04X}", c as u32);
+        }
+        // Ports of test/slice-graphemes.test.ts (#6665).
+        assert_eq!(
+            slice_with_width("привет αβγ", 2, 6, true),
+            ("ивет α".to_string(), 6)
+        );
+        let titlo = "→ж\u{0483}→";
+        assert_eq!(
+            slice_with_width(titlo, 1, 1, true),
+            ("ж\u{0483}".to_string(), 1)
+        );
+        assert_eq!(
+            get_grapheme_cell_range(titlo, 2),
+            Some(GraphemeCellRange { start: 2, end: 3 })
+        );
+        assert_eq!(wrap_text_with_ansi("привет мир", 6), vec!["привет", "мир"]);
+        assert_eq!(
+            wrap_text_with_ansi("ае\u{301}бвгд", 3),
+            vec!["ае\u{301}б", "вгд"]
+        );
+        assert_eq!(
+            truncate_to_width("Ελληνικά κείμενο", 8, "…", false),
+            "Ελληνικ\x1b[0m…\x1b[0m"
+        );
+        assert_eq!(
+            truncate_to_width("ж\u{0483}ж\u{0483}ж\u{0483}", 2, "", false),
+            "ж\u{0483}ж\u{0483}\x1b[0m"
+        );
+        assert_eq!(
+            extract_segments("абв\u{0301}гдежз", 2, 5, 3, true),
+            Segments {
+                before: "аб".to_string(),
+                before_width: 2,
+                after: "ежз".to_string(),
+                after_width: 3,
+            }
+        );
+        assert_eq!(
+            extract_segments("абв\u{0301}гд", 3, 4, 2, true).before,
+            "абв\u{0301}"
+        );
+        // split_into_tokens_with_ansi and break_long_word_into consume the
+        // same grapheme boundaries.
+        assert_eq!(
+            split_into_tokens_with_ansi("привет αβγ"),
+            vec!["привет", " ", "αβγ"]
+        );
+        assert_eq!(
+            wrap_text_with_ansi("Ελληνικά κείμενο", 8),
+            vec!["Ελληνικά", "κείμενο"]
+        );
+        // OSC 8 link column lookup over Greek/Cyrillic text.
+        let linked = "\x1b]8;;https://example.com\x07привет αβγ\x1b]8;;\x07";
+        assert_eq!(
+            get_osc8_link_at_column(linked, 0).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            get_osc8_link_at_column(linked, 9).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(get_osc8_link_at_column(linked, 10), None);
     }
 
     // ---- R5.3.2 grapheme-width exception table guards (dfe47d3fb) ----

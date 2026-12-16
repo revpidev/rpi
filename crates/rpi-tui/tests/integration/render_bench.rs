@@ -129,3 +129,80 @@ fn fresh_render_size_scaling() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// V111-05 R2-C01 microbenchmarks: non-ASCII width and standalone graphemes.
+// Run with:
+//   cargo test -p rpi-tui --test integration render_bench --release -- --ignored --nocapture
+// ---------------------------------------------------------------------------
+
+use rpi_tui::utils::{extract_segments, visible_width, wrap_text_with_ansi};
+use unicode_segmentation::UnicodeSegmentation;
+
+#[test]
+#[ignore = "V111-05 R2-C01 microbench: run explicitly with --release --ignored --nocapture"]
+fn v111_box_drawing_width_bench() {
+    // Distinct framed rows exceed the 512-entry whole-line width cache.
+    let lines: Vec<String> = (0..2000)
+        .map(|i| format!("\x1b[31m│ row {i:04} │\x1b[0m"))
+        .collect();
+    let iterations = 50usize;
+    let start = Instant::now();
+    let mut total = 0usize;
+    for _ in 0..iterations {
+        for line in &lines {
+            total += visible_width(line);
+        }
+    }
+    let fast = start.elapsed();
+
+    let start = Instant::now();
+    let mut slow_total = 0usize;
+    for _ in 0..iterations {
+        for line in &lines {
+            let clean = line.replace("\x1b[31m", "").replace("\x1b[0m", "");
+            slow_total += clean.graphemes(true).count();
+        }
+    }
+    let slow = start.elapsed();
+    assert_eq!(total, slow_total);
+    let calls = iterations * lines.len();
+    println!(
+        "v111 box-drawing visible_width: {calls} rows, fast {fast:?} ({:.1} ns/row), \
+         graphemes(true) reference {slow:?} ({:.1} ns/row), speedup {:.1}x",
+        fast.as_nanos() as f64 / calls as f64,
+        slow.as_nanos() as f64 / calls as f64,
+        slow.as_secs_f64() / fast.as_secs_f64().max(f64::EPSILON),
+    );
+}
+
+#[test]
+#[ignore = "V111-05 R2-C01 microbench: run explicitly with --release --ignored --nocapture"]
+fn v111_cyrillic_wrap_and_overlay_bench() {
+    let paragraph = "привет мир ивет αβγ ".repeat(200);
+    let iterations = 100usize;
+    let start = Instant::now();
+    let mut line_count = 0usize;
+    for _ in 0..iterations {
+        line_count += wrap_text_with_ansi(&paragraph, 80).len();
+    }
+    let wrap = start.elapsed();
+
+    let line = format!("│ {} │", "привет мир αβγ ".repeat(100));
+    let visible = visible_width(&line);
+    let start = Instant::now();
+    let mut before_width = 0usize;
+    for _ in 0..iterations {
+        let segments = extract_segments(&line, 20, visible / 2, 40, true);
+        before_width += segments.before_width + segments.after_width;
+    }
+    let overlay = start.elapsed();
+    assert!(line_count > 0 && before_width > 0);
+    println!(
+        "v111 Cyrillic wrap ({} chars, width 80): {iterations} runs, {wrap:?} ({:.1} us/run), \
+         overlay extract_segments: {iterations} runs, {overlay:?} ({:.1} us/run)",
+        paragraph.chars().count(),
+        wrap.as_nanos() as f64 / iterations as f64 / 1000.0,
+        overlay.as_nanos() as f64 / iterations as f64 / 1000.0,
+    );
+}
