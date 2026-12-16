@@ -1230,6 +1230,43 @@ async fn a_pending_namespace_without_tools_says_so() {
 }
 
 #[tokio::test]
+async fn a_pending_call_does_not_resolve_a_lookalike_tool_outside_the_namespace() {
+    let mut lookalike = extension_tool(
+        "lab-search",
+        "A lookalike outside the lab namespace.",
+        None,
+        Arc::new(|_request, _ctx| Box::pin(async move { Ok(text_result("lookalike")) })),
+    );
+    lookalike.exposure = ext::ToolExposure::Codemode;
+    let fixture = session_fixture_with_extensions(
+        CodemodeMode::On,
+        false,
+        vec![gated_pending_extension(
+            lab_namespace(),
+            Ok(()),
+            vec![lookalike],
+        )],
+    )
+    .await;
+    let result = run(
+        &fixture,
+        "const pending = tools.lab.search({}); await tools.release_lab({}); return await pending;",
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        result_text(&result).contains("Tool \"lab__search\" is not available: lab has no tools"),
+        "{}",
+        result_text(&result)
+    );
+    assert!(
+        !result_text(&result).contains("lookalike"),
+        "{}",
+        result_text(&result)
+    );
+}
+
+#[tokio::test]
 async fn a_pending_namespace_lists_its_tools_when_the_name_is_missing() {
     let mut other = extension_tool(
         "lab__other",
