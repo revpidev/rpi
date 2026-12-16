@@ -2057,6 +2057,14 @@ pub(crate) struct InteractiveUi {
     /// Signals the run loop to shut down (Ctrl+C double press, Ctrl+D,
     /// `/quit`, SIGTERM/SIGHUP, extension shutdown).
     pub(crate) shutdown_tx: watch::Sender<bool>,
+    /// Set once when the process terminal's read/write fails with a
+    /// dead-terminal errno (`terminal_lost`, interactive-mode.ts:4653-4670
+    /// @ 23b38e60); carries the error message for the crash log.
+    pub(crate) terminal_lost: Mutex<Option<String>>,
+    /// The process-exit outlet used after a terminal_lost shutdown (and by
+    /// the 5 s fallback timer). Production exits 129; tests inject a recorder
+    /// so the exit code path is observable without ending the test process.
+    pub(crate) terminal_lost_exit: Mutex<Arc<dyn Fn() + Send + Sync>>,
     /// Incremented when a compaction ends and the queued messages should be
     /// flushed (run loop drains the compaction queue). The payload carries
     /// the event's `willRetry` flag (V17-11 FR-A).
@@ -4063,7 +4071,12 @@ impl InteractiveUi {
                             }
                             None => {
                                 // User pressed escape — re-show the tree
-                                // selector with the same selection.
+                                // selector with the same selection. A shutdown
+                                // cancelled the dialog instead (KI-30): leave
+                                // the run loop to exit without reopening.
+                                if commands_selectors::shutdown_requested(&ui) {
+                                    return;
+                                }
                                 InteractiveUi::show_tree_selector(&ui, Some(entry_id));
                                 return;
                             }
@@ -7054,6 +7067,10 @@ impl InteractiveMode {
             verbose: options.verbose,
             shutdown_requested: AtomicBool::new(false),
             shutdown_tx,
+            terminal_lost: Mutex::new(None),
+            terminal_lost_exit: Mutex::new(Arc::new(|| {
+                crate::process_exit::exit_terminal_lost();
+            })),
             flush_tx,
             compaction_queue: Mutex::new(Vec::new()),
             flush_generation: AtomicU64::new(0),
@@ -7678,6 +7695,14 @@ impl InteractiveMode {
         }
 
         self.shutdown().await;
+        if lock(&self.ui_state.terminal_lost).is_some() {
+            // #12317 (interactive-mode.ts:4653-4670 @ 23b38e60): the terminal
+            // went away; session_shutdown ran without writing to it and the
+            // process exits with 129 (128 + SIGHUP).
+            let exit = lock(&self.ui_state.terminal_lost_exit).clone();
+            exit();
+            return;
+        }
         if self.driver_crashed() {
             // KI-28: a render panic is a crash even though the session was
             // finalized — Rust's panic exit code, after the terminal restore
@@ -7771,7 +7796,10 @@ impl InteractiveMode {
         // message in `prompt_or_shutdown`) was consumed there, and a driver
         // crash ends the loop through the same watch (KI-28): both must end
         // the loop on the next call, not on the next change of the watch.
-        if *self.shutdown_rx.borrow() || self.driver_crashed() {
+        if *self.shutdown_rx.borrow()
+            || self.driver_crashed()
+            || lock(&self.ui_state.terminal_lost).is_some()
+        {
             return None;
         }
         tokio::select! {
@@ -8511,6 +8539,11 @@ impl InteractiveMode {
             return;
         }
         self.is_shutting_down = true;
+        // A terminal error observed outside the driver (main-loop writes,
+        // signal paths) is recorded here so the restore path is skipped.
+        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+            driver::record_terminal_lost(&self.ui_state, message);
+        }
 
         // ADR-0024 C3 (R-U1.5 / design §3.6): the session is going away —
         // deliver `dispose{sessionShutdown}` to a mounted interactive
@@ -8527,6 +8560,11 @@ impl InteractiveMode {
         if let Some(driver) = self.driver.take() {
             let _ = driver.join();
         }
+
+        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+            driver::record_terminal_lost(&self.ui_state, message);
+        }
+        let terminal_lost = lock(&self.ui_state.terminal_lost).is_some();
 
         // Stop the theme watcher thread (bounded by its poll interval).
         self.theme_watcher_stop.store(true, Ordering::Relaxed);
@@ -8546,7 +8584,7 @@ impl InteractiveMode {
         let show_progress = self
             .session
             .settings_manager(|settings| settings.get_show_terminal_progress());
-        if show_progress {
+        if show_progress && !terminal_lost {
             self.ui.with_terminal(|t| t.set_progress(false));
         }
         self.ui_state.clear_status_indicator(None);
@@ -8560,7 +8598,7 @@ impl InteractiveMode {
         // (interactive-mode.ts:4588 @ fb0fe823). Signal shutdowns (SIGTERM,
         // SIGHUP, console close, Ctrl+Break) keep the command: that is when
         // the terminal needs it (program-resume-reporter.ts:19-20).
-        if !crate::core::console_signals::signal_shutdown_requested() {
+        if !terminal_lost && !crate::core::console_signals::signal_shutdown_requested() {
             self.ui_state
                 .report_program_resume(ProgramResumeReport::Clear);
         }
@@ -8569,17 +8607,24 @@ impl InteractiveMode {
         // (interactive-mode.ts:3572-3583 `terminal.drainInput(1000)`): a late
         // DA1 / Kitty release left in the pty must not be re-read by the
         // next process (issue #77). The driver is already joined, so the
-        // blocking form can take the terminal lock safely.
-        self.ui
-            .with_terminal(|terminal| terminal.drain_input_blocking(Some(1000), Some(50)));
+        // blocking form can take the terminal lock safely. A lost terminal
+        // is never written to or read from again.
+        if !terminal_lost {
+            self.ui
+                .with_terminal(|terminal| terminal.drain_input_blocking(Some(1000), Some(50)));
+        }
 
         // T32: stopInteractiveTui applies the fullscreen exit-output logic
         // (interactive-mode.ts:6393-6396, 779-786 @ ac4ac9eaf). A driver
         // crash (KI-28) skips it: the panic hook already restored the
         // terminal (the fixed sequence when the renderer lock was held), and
         // the transcript exit would render the component that panicked again.
+        // A lost terminal (terminal_lost) skips every restore write: the
+        // terminal is gone and the restore codes would go nowhere.
         let driver_crash = lock(&self.driver_crash).clone();
-        if driver_crash.is_some() {
+        if terminal_lost {
+            // No restore sequence and no transcript repaint.
+        } else if driver_crash.is_some() {
             self.ui.stop(TuiStopOptions::default());
         } else {
             let exit_output = self
@@ -8595,7 +8640,10 @@ impl InteractiveMode {
         self.session.kill_tracked_shell_children();
         crate::core::console_signals::mark_console_shutdown_complete();
 
-        if let Some(crash) = driver_crash {
+        if terminal_lost {
+            // `record_terminal_lost` already wrote the crash log; stderr is
+            // the dead terminal, so nothing is printed.
+        } else if let Some(crash) = driver_crash {
             // The panic hook's stderr line is above; the report with its
             // backtrace goes to the crash log, and one line points at it.
             match driver::write_crash_log(
@@ -8616,7 +8664,7 @@ impl InteractiveMode {
             }
         }
 
-        if let Some(resume_command) = format_resume_command(&self.session) {
+        if !terminal_lost && let Some(resume_command) = format_resume_command(&self.session) {
             // Own line so the command can be selected with a triple-click
             // (#12237, interactive-mode.ts:4593-4597 @ fb0fe823).
             println!(

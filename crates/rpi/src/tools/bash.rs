@@ -102,10 +102,23 @@ impl Default for BashToolOptions {
     }
 }
 
+/// Environment variable carrying the command when [`CommandTransport::Env`]
+/// is selected (ADR-0001/ADR-0054 decision 4: `RPI_BASH_COMMAND`).
+pub const SHELL_COMMAND_ENV_VAR: &str = "RPI_BASH_COMMAND";
+
+/// Runner passed to Windows bash builds (`bash -c <runner>`): the command
+/// arrives whole in `RPI_BASH_COMMAND` instead of the Cygwin-truncated
+/// command line (#12340). `unset` shares the command's first line so
+/// `$LINENO` matches `bash -c`; a missing variable fails explicitly; `--`
+/// keeps a command starting with `-` from being read as an `eval` option;
+/// child processes do not inherit the variable.
+const WINDOWS_ENV_COMMAND_RUNNER: &str = ": \"${RPI_BASH_COMMAND?rpi: the command was not passed in RPI_BASH_COMMAND}\"; eval -- \"unset RPI_BASH_COMMAND; $RPI_BASH_COMMAND\"";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandTransport {
     Argv,
     Stdin,
+    Env,
 }
 
 #[derive(Debug, Clone)]
@@ -280,17 +293,44 @@ fn find_executable_on_path(executable: &str) -> Option<String> {
     Some(first.to_string())
 }
 
+/// `isWindowsBashPath` (shell.ts:46-50 @ 23b38e60): a Windows bash build
+/// (Git Bash, MSYS2, Cygwin). Launchers under `WindowsApps` (the `bash.exe`
+/// alias and its package directories) start WSL, which does not receive
+/// Windows environment variables, so they keep the argv transport.
+fn is_windows_bash_path(path: &str) -> bool {
+    let normalized = normalize_windows_path(path);
+    let segments: Vec<&str> = normalized.split('\\').collect();
+    let Some((name, parents)) = segments.split_last() else {
+        return false;
+    };
+    (*name == "bash.exe" || *name == "bash") && !parents.contains(&"windowsapps")
+}
+
 fn get_bash_shell_config(shell: &str) -> ShellConfig {
     let system_root = std::env::var("SystemRoot").ok();
     get_bash_shell_config_with(shell, system_root.as_deref())
 }
 
 fn get_bash_shell_config_with(shell: &str, system_root: Option<&str>) -> ShellConfig {
+    get_bash_shell_config_for_platform(shell, system_root, cfg!(windows))
+}
+
+fn get_bash_shell_config_for_platform(
+    shell: &str,
+    system_root: Option<&str>,
+    windows: bool,
+) -> ShellConfig {
     if is_legacy_wsl_bash_path_with(shell, system_root) {
         ShellConfig {
             shell: shell.to_string(),
             args: vec!["-s".into()],
             command_transport: CommandTransport::Stdin,
+        }
+    } else if windows && is_windows_bash_path(shell) {
+        ShellConfig {
+            shell: shell.to_string(),
+            args: vec!["-c".into(), WINDOWS_ENV_COMMAND_RUNNER.into()],
+            command_transport: CommandTransport::Env,
         }
     } else {
         ShellConfig {
@@ -646,14 +686,18 @@ impl BashOperations for LocalBashOperations {
         }
         let env = options.env.unwrap_or_else(get_shell_env);
         let from_stdin = sc.command_transport == CommandTransport::Stdin;
+        let from_env = sc.command_transport == CommandTransport::Env;
         let mut cmd = tokio::process::Command::new(&sc.shell);
         cmd.args(&sc.args);
-        if !from_stdin {
+        if sc.command_transport == CommandTransport::Argv {
             cmd.arg(command);
         }
         cmd.current_dir(cwd).env_clear();
         for (k, v) in &env {
             cmd.env(k, v);
+        }
+        if from_env {
+            cmd.env(SHELL_COMMAND_ENV_VAR, command);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.stdin(if from_stdin {
@@ -1288,6 +1332,110 @@ mod kill_tests {
 #[cfg(test)]
 mod shell_resolver_tests {
     use super::*;
+
+    /// V111-04 R2-B09: Windows bash builds get the environment-variable
+    /// transport; `WindowsApps` launchers (WSL aliases) and legacy WSL
+    /// launchers keep their existing transports.
+    #[test]
+    fn windows_git_bash_selects_the_env_transport() {
+        assert!(is_windows_bash_path(r"C:\Program Files\Git\bin\bash.exe"));
+        assert!(is_windows_bash_path("C:/Program Files/Git/usr/bin/bash"));
+        assert!(!is_windows_bash_path(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe"
+        ));
+        assert!(!is_windows_bash_path(r"C:\Program Files\Git\bin\sh.exe"));
+
+        let git_bash =
+            get_bash_shell_config_for_platform(r"C:\Program Files\Git\bin\bash.exe", None, true);
+        assert_eq!(git_bash.command_transport, CommandTransport::Env);
+        assert_eq!(git_bash.args.len(), 2);
+        assert_eq!(git_bash.args[0], "-c");
+        assert_eq!(git_bash.args[1], WINDOWS_ENV_COMMAND_RUNNER);
+        assert!(
+            WINDOWS_ENV_COMMAND_RUNNER.contains("RPI_BASH_COMMAND"),
+            "runner uses the RPI_BASH_COMMAND variable"
+        );
+        assert!(
+            WINDOWS_ENV_COMMAND_RUNNER
+                .starts_with(": \"${RPI_BASH_COMMAND?rpi: the command was not passed in RPI_BASH_COMMAND}\"; eval -- \"unset RPI_BASH_COMMAND; $RPI_BASH_COMMAND\""),
+            "runner shape: {WINDOWS_ENV_COMMAND_RUNNER}"
+        );
+        // On non-Windows platforms the same path keeps argv transport.
+        let unix_style =
+            get_bash_shell_config_for_platform(r"C:\Program Files\Git\bin\bash.exe", None, false);
+        assert_eq!(unix_style.command_transport, CommandTransport::Argv);
+        // Legacy WSL launchers win over the generic Windows bash check.
+        let wsl = get_bash_shell_config_for_platform(
+            r"C:\Windows\System32\bash.exe",
+            Some(r"C:\Windows"),
+            true,
+        );
+        assert_eq!(wsl.command_transport, CommandTransport::Stdin);
+        // WindowsApps aliases keep argv (WSL does not receive the env var).
+        let windows_apps = get_bash_shell_config_for_platform(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            None,
+            true,
+        );
+        assert_eq!(windows_apps.command_transport, CommandTransport::Argv);
+        assert_eq!(windows_apps.args, vec!["-c".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    fn run_env_runner(command: Option<&str>) -> std::process::Output {
+        let mut process = std::process::Command::new("/bin/bash");
+        process
+            .arg("-c")
+            .arg(WINDOWS_ENV_COMMAND_RUNNER)
+            .env_remove(SHELL_COMMAND_ENV_VAR);
+        if let Some(command) = command {
+            process.env(SHELL_COMMAND_ENV_VAR, command);
+        }
+        process.output().expect("run bash runner")
+    }
+
+    /// V111-04 R2-B09 runner behavior: whole commands arrive (including
+    /// multi-line and >8KB no-space commands), a missing variable fails
+    /// explicitly, `-`-leading commands are protected by `--`, `$LINENO`
+    /// matches `bash -c`, and the child cannot see the variable.
+    #[cfg(unix)]
+    #[test]
+    fn env_runner_preserves_commands_and_isolates_the_variable() {
+        let output = run_env_runner(Some("printf 'a\\nb\\n'"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "a\nb\n");
+
+        // Long unbroken command (>8KB) arrives whole.
+        let payload = "x".repeat(12_000);
+        let output = run_env_runner(Some(&format!("printf '%s' '{payload}'")));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).len(), 12_000);
+
+        // Missing variable fails explicitly.
+        let output = run_env_runner(None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("RPI_BASH_COMMAND"), "{stderr}");
+
+        // A command starting with `-` is not parsed as an eval option.
+        let output = run_env_runner(Some("-e"));
+        assert!(!output.status.success(), "eval -- protects leading -");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("-e"), "{stderr}");
+
+        // `$LINENO` and error line numbers match `bash -c` (unset shares
+        // the first command line).
+        let output = run_env_runner(Some("echo $LINENO\necho $LINENO"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n");
+
+        // Child processes do not inherit the variable.
+        let output = run_env_runner(Some(
+            "sh -c 'if [ \"${RPI_BASH_COMMAND+x}\" = x ]; then echo inherited; else echo isolated; fi'",
+        ));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "isolated\n");
+    }
 
     /// #9501: a `%SystemRoot%` anywhere on any drive resolves the legacy WSL
     /// launchers; a relative/unknown root keeps the conventional fallback

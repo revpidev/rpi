@@ -276,37 +276,12 @@ fn generate_theme_vars(theme_name: Option<&str>) -> String {
     lines.join("\n      ")
 }
 
-/// Replace the first placeholder with JavaScript `String.prototype.replace`
-/// replacement-string semantics. The string search value has no capture groups,
-/// so `$1`…`$99` and `$<name>` stay literal.
-fn js_replace(input: &str, placeholder: &str, replacement: &str) -> String {
-    let Some(index) = input.find(placeholder) else {
-        return input.to_string();
-    };
-    let before = &input[..index];
-    let after = &input[index + placeholder.len()..];
-    let mut output = String::with_capacity(input.len() + replacement.len());
-    output.push_str(before);
-    let mut chars = replacement.chars();
-    while let Some(character) = chars.next() {
-        if character != '$' {
-            output.push(character);
-            continue;
-        }
-        match chars.next() {
-            Some('$') => output.push('$'),
-            Some('&') => output.push_str(placeholder),
-            Some('`') => output.push_str(before),
-            Some('\'') => output.push_str(after),
-            Some(other) => {
-                output.push('$');
-                output.push(other);
-            }
-            None => output.push('$'),
-        }
-    }
-    output.push_str(after);
-    output
+/// Replace the first placeholder literally (`replacen(..., 1)`): upstream
+/// passes a function replacement (`() => value`), so `$` sequences in theme
+/// vars, session data or the embedded highlight.js source stay literal
+/// (#12608/#12609, index.ts:168-179 @ 23b38e60).
+fn replace_placeholder(input: &str, placeholder: &str, replacement: &str) -> String {
+    input.replacen(placeholder, replacement, 1)
 }
 
 /// `generateHtml` (index.ts:143-175): substitute the placeholders in the
@@ -332,17 +307,17 @@ fn generate_html(session_data: &SessionData, theme_name: Option<&str>) -> Result
     let session_data_base64 =
         base64::engine::general_purpose::STANDARD.encode(serde_json::to_string(session_data)?);
 
-    let css = js_replace(TEMPLATE_CSS, "{{THEME_VARS}}", &theme_vars);
-    let css = js_replace(&css, "{{BODY_BG}}", body_bg);
-    let css = js_replace(&css, "{{CONTAINER_BG}}", container_bg);
-    let css = js_replace(&css, "{{INFO_BG}}", info_bg);
+    let css = replace_placeholder(TEMPLATE_CSS, "{{THEME_VARS}}", &theme_vars);
+    let css = replace_placeholder(&css, "{{BODY_BG}}", body_bg);
+    let css = replace_placeholder(&css, "{{CONTAINER_BG}}", container_bg);
+    let css = replace_placeholder(&css, "{{INFO_BG}}", info_bg);
 
-    let html = js_replace(TEMPLATE_HTML, "{{CSS}}", &css);
-    let html = js_replace(&html, "{{JS}}", TEMPLATE_JS);
-    let html = js_replace(&html, "{{SESSION_DATA}}", &session_data_base64);
-    let html = js_replace(&html, "{{MARKED_JS}}", MARKED_JS);
-    let html = js_replace(&html, "{{MARKED_CJK_FRIENDLY_JS}}", MARKED_CJK_FRIENDLY_JS);
-    Ok(js_replace(&html, "{{HIGHLIGHT_JS}}", HIGHLIGHT_JS))
+    let html = replace_placeholder(TEMPLATE_HTML, "{{CSS}}", &css);
+    let html = replace_placeholder(&html, "{{JS}}", TEMPLATE_JS);
+    let html = replace_placeholder(&html, "{{SESSION_DATA}}", &session_data_base64);
+    let html = replace_placeholder(&html, "{{MARKED_JS}}", MARKED_JS);
+    let html = replace_placeholder(&html, "{{MARKED_CJK_FRIENDLY_JS}}", MARKED_CJK_FRIENDLY_JS);
+    Ok(replace_placeholder(&html, "{{HIGHLIGHT_JS}}", HIGHLIGHT_JS))
 }
 
 /// `basename(path, ".jsonl")`: strip the `.jsonl` suffix only.
@@ -550,22 +525,23 @@ mod tests {
     // ---------------------------------------------------------------
 
     #[test]
-    fn js_replace_matches_upstream_replacement_patterns() {
-        for (replacement, expected) in [
-            ("$$", "left$right"),
-            ("$&", "left{{JS}}right"),
-            ("$`", "leftleftright"),
-            ("$'", "leftrightright"),
-            ("$1", "left$1right"),
-            ("$01", "left$01right"),
-            ("$<x>", "left$<x>right"),
-        ] {
+    fn replace_placeholder_keeps_dollar_sequences_literal() {
+        for replacement in ["$$", "$&", "$`", "$'", "$1", "$01", "$<x>", "$0.03"] {
             assert_eq!(
-                js_replace("left{{JS}}right", "{{JS}}", replacement),
-                expected
+                replace_placeholder("left{{JS}}right", "{{JS}}", replacement),
+                format!("left{replacement}right"),
+                "replacement {replacement:?} must stay literal"
             );
         }
-        assert_eq!(js_replace("unchanged", "{{JS}}", "$$"), "unchanged");
+        // Only the first occurrence is replaced.
+        assert_eq!(
+            replace_placeholder("{{JS}} and {{JS}}", "{{JS}}", "$5"),
+            "$5 and {{JS}}"
+        );
+        assert_eq!(
+            replace_placeholder("unchanged", "{{JS}}", "$$"),
+            "unchanged"
+        );
     }
 
     fn sample_session_data() -> SessionData {
@@ -610,8 +586,8 @@ mod tests {
         }
         assert_eq!(
             html.matches("{{HIGHLIGHT_JS}}").count(),
-            1,
-            "the highlight asset's regex character class re-inserts its placeholder once, as upstream"
+            0,
+            "literal replacement keeps highlight.js's own `$&` instead of expanding it to the placeholder"
         );
         let mut remaining = html;
         while let Some(open) = remaining.find("{{") {
@@ -620,8 +596,7 @@ mod tests {
                 panic!("unclosed template marker");
             };
             let candidate = &after_open[..close];
-            if candidate != "HIGHLIGHT_JS"
-                && !candidate.is_empty()
+            if !candidate.is_empty()
                 && candidate
                     .chars()
                     .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
@@ -649,8 +624,10 @@ mod tests {
         // Theme export colors land in the CSS (dark theme explicit values).
         assert!(html.contains("--exportPageBg: #21252c;"));
         assert!(html.contains("--body-bg: #21252c;"), "body bg substituted");
-        assert!(html.contains("${totalCost.toFixed(3)}"));
-        assert!(!html.contains("$${totalCost.toFixed(3)}"));
+        // The viewer script's own `$$` stays literal (#12608/#12609):
+        // upstream replaces with a function, so `$${...}` is not collapsed.
+        assert!(html.contains("$${totalCost.toFixed(3)}"));
+        assert!(!html.contains("$0.03"));
     }
 
     #[test]
@@ -757,6 +734,124 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("viewer depth 20000"));
     }
+
+    /// V111-04 R2-B08: template.js `computeStats()` aggregates usage from all
+    /// five usage-bearing entry kinds — assistant replies, tool results,
+    /// `usage` entries, compactions and branch summaries — matching `/session`.
+    #[test]
+    fn compute_stats_includes_all_five_usage_kinds() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        let Ok(version) = node else {
+            eprintln!("skipping computeStats run: node is not installed");
+            return;
+        };
+        if !version.status.success() {
+            eprintln!("skipping computeStats run: node is not usable");
+            return;
+        }
+        let usage = |input: u64, output: u64, cache_read: u64, cache_write: u64, total: f64| {
+            serde_json::json!({
+                "input": input,
+                "output": output,
+                "cacheRead": cache_read,
+                "cacheWrite": cache_write,
+                "totalTokens": input + output + cache_read + cache_write,
+                "cost": {
+                    "input": total / 4.0,
+                    "output": total / 4.0,
+                    "cacheRead": total / 4.0,
+                    "cacheWrite": total / 4.0,
+                    "total": total
+                }
+            })
+        };
+        let mut data = sample_session_data();
+        data.entries = vec![
+            serde_json::json!({
+                "type": "message", "id": "e1", "parentId": null,
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "message": {"role": "assistant", "content": [], "usage": usage(1, 2, 3, 4, 0.1)}
+            }),
+            serde_json::json!({
+                "type": "message", "id": "e2", "parentId": "e1",
+                "timestamp": "2026-01-01T00:00:01.000Z",
+                "message": {"role": "toolResult", "content": [], "usage": usage(10, 20, 30, 40, 1.0)}
+            }),
+            serde_json::json!({
+                "type": "usage", "id": "e3", "parentId": "e2",
+                "timestamp": "2026-01-01T00:00:02.000Z",
+                "kind": "subagent", "provider": "acme", "model": "m1",
+                "usage": usage(100, 200, 300, 400, 10.0)
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "e4", "parentId": "e3",
+                "timestamp": "2026-01-01T00:00:03.000Z",
+                "summary": "compacted", "firstKeptEntryId": "e1",
+                "tokensBefore": 10, "usage": usage(1000, 2000, 3000, 4000, 100.0)
+            }),
+            serde_json::json!({
+                "type": "branch_summary", "id": "e5", "parentId": "e4",
+                "timestamp": "2026-01-01T00:00:04.000Z",
+                "summary": "branch", "fromId": "e1",
+                "usage": usage(10000, 20000, 30000, 40000, 1000.0)
+            }),
+        ];
+        data.leaf_id = Some("e5".to_string());
+        let html = generate_html(&data, Some("dark")).expect("html");
+        let tmp = TempDir::new();
+        let html_path = tmp.path().join("stats.html");
+        std::fs::write(&html_path, html).expect("write html");
+        let output = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("--eval")
+            .arg(COMPUTE_STATS_TEST)
+            .arg(&html_path)
+            .output()
+            .expect("run computeStats with Node.js");
+        assert!(
+            output.status.success(),
+            "computeStats run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats: Value =
+            serde_json::from_slice(&output.stdout).expect("computeStats JSON output");
+        assert_eq!(stats["tokens"]["input"], 11111);
+        assert_eq!(stats["tokens"]["output"], 22222);
+        assert_eq!(stats["tokens"]["cacheRead"], 33333);
+        assert_eq!(stats["tokens"]["cacheWrite"], 44444);
+        assert!((stats["cost"]["total"].as_f64().unwrap() - 1111.1).abs() < 1e-6);
+        assert_eq!(stats["assistantMessages"], 1);
+        assert_eq!(stats["toolResults"], 1);
+        assert_eq!(stats["compactions"], 1);
+        assert_eq!(stats["branchSummaries"], 1);
+    }
+
+    const COMPUTE_STATS_TEST: &str = r#"
+import { readFileSync } from "node:fs";
+import { createContext, runInContext } from "node:vm";
+
+const html = readFileSync(process.argv.at(-1), "utf8");
+const sessionData = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+const viewer = scripts.pop();
+if (!sessionData || !viewer) throw new Error("Missing exported session data or viewer script");
+const context = createContext({
+    atob,
+    TextDecoder,
+    URLSearchParams,
+    document: { getElementById: () => ({ textContent: sessionData }), querySelector: () => null },
+    window: { location: { search: "" } },
+});
+const stats = runInContext(
+    viewer.replace(
+        "const globalStats = computeStats(entries);",
+        "return computeStats(entries);",
+    ),
+    context,
+);
+console.log(JSON.stringify(stats));
+"#;
 
     const DEEP_VIEWER_TEST: &str = r#"
 import { readFileSync } from "node:fs";

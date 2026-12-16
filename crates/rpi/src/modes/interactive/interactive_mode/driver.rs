@@ -44,6 +44,12 @@ pub(super) const DRIVER_PUMP_CAP: Duration = Duration::from_millis(50);
 /// The name of the crash log under `<agent dir>/logs/`.
 pub(super) const CRASH_LOG_FILE: &str = "rpi-crash.log";
 
+/// How long session cleanup may run after the terminal is lost
+/// (interactive-mode.ts:328-330 @ 23b38e60): nobody is left to press Ctrl+C
+/// or close the window, so a hung `session_shutdown` handler must not keep a
+/// headless process alive.
+pub(super) const TERMINAL_LOST_EXIT_TIMEOUT_MS: u64 = 5000;
+
 /// A driver panic as the run loop sees it: the message, and the report the
 /// panic hook recorded on the panicking thread (message, location and a
 /// backtrace) when a hook is installed — taken right after the catch, so a
@@ -113,6 +119,14 @@ pub(super) fn run_driver_loop(
     crash: &DriverCrashCell,
 ) -> bool {
     while !stop.load(Ordering::Relaxed) {
+        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+            record_terminal_lost_with_timeout(
+                shared,
+                message,
+                Duration::from_millis(TERMINAL_LOST_EXIT_TIMEOUT_MS),
+            );
+            return false;
+        }
         if let Err(payload) = pump_once(ui, shared, next_wait(ui)) {
             *lock(crash) = Some(DriverCrash {
                 message: panic_message(payload.as_ref()),
@@ -120,8 +134,66 @@ pub(super) fn run_driver_loop(
             });
             return true;
         }
+        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+            record_terminal_lost_with_timeout(
+                shared,
+                message,
+                Duration::from_millis(TERMINAL_LOST_EXIT_TIMEOUT_MS),
+            );
+            return false;
+        }
     }
     false
+}
+
+/// Handle a dead-terminal I/O error (interactive-mode.ts:4653-4670 @
+/// 23b38e60): record it once, write `rpi-crash.log`, arm the bounded exit
+/// timer that clears tracked detached children and exits 129, and signal the
+/// run loop's shutdown watch so `session_shutdown` still runs. Writes nothing
+/// to the terminal (it is gone). Returns `true` when this was the first
+/// detection.
+pub(super) fn record_terminal_lost_with_timeout(
+    shared: &InteractiveUi,
+    message: String,
+    timeout: Duration,
+) -> bool {
+    {
+        let mut slot = lock(&shared.terminal_lost);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(message.clone());
+    }
+    let agent_dir = lock(&shared.agent_dir).clone();
+    if let Err(error) = write_terminal_lost_log(&agent_dir, crate::config::VERSION, &message) {
+        tracing::warn!("terminal_lost crash log could not be written: {error}");
+    }
+    let session = shared.session();
+    let exit_hook = lock(&shared.terminal_lost_exit).clone();
+    let spawned = std::thread::Builder::new()
+        .name("rpi-terminal-lost-exit".to_string())
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            session.kill_tracked_shell_children();
+            exit_hook();
+        });
+    if spawned.is_err() {
+        // Without a timer thread the bounded exit is not armed; the run loop
+        // still shuts down and exits 129 through its normal path.
+        tracing::warn!("terminal_lost exit timer could not be spawned");
+    }
+    let _ = shared.shutdown_tx.send(true);
+    true
+}
+
+/// Handle a dead-terminal error detected outside the driver (for example a
+/// failed write during shutdown): first detection records/arms as above.
+pub(super) fn record_terminal_lost(shared: &InteractiveUi, message: String) -> bool {
+    record_terminal_lost_with_timeout(
+        shared,
+        message,
+        Duration::from_millis(TERMINAL_LOST_EXIT_TIMEOUT_MS),
+    )
 }
 
 /// Spawn the `rpi-tui-driver` thread. On a panic the thread records it and
@@ -189,6 +261,37 @@ pub(super) fn write_crash_log(
     if !body.ends_with('\n') {
         body.push('\n');
     }
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(body.as_bytes())?;
+    Ok(path)
+}
+
+/// Write the `terminal_lost` report (interactive-mode.ts:4668 @ 23b38e60):
+/// the terminal went away, so nothing is printed to stderr; the next start
+/// can read the record from the crash log.
+pub(super) fn write_terminal_lost_log(
+    agent_dir: &Path,
+    version: &str,
+    message: &str,
+) -> std::io::Result<PathBuf> {
+    let path = crash_log_path(agent_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let previous = path.with_extension("log.1");
+    match std::fs::rename(&path, &previous) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) if path.exists() => {}
+        Err(error) => return Err(error),
+    }
+    let body = format!(
+        "{app} {version}: terminal_lost at {at}\n\
+         error: {message}\n\
+         terminal: the terminal went away; no restore sequence was written, the session was finalized before the process exited (code 129)\n",
+        app = crate::config::APP_NAME,
+        at = chrono::Utc::now().to_rfc3339(),
+    );
     let mut file = std::fs::File::create(&path)?;
     file.write_all(body.as_bytes())?;
     Ok(path)
@@ -283,5 +386,21 @@ mod tests {
             latest.contains("panic: two") && latest.contains("bt-2"),
             "{latest}"
         );
+    }
+
+    #[test]
+    fn terminal_lost_log_records_kind_and_rotates() {
+        let tmp = crate::modes::interactive::test_support::TempDir::new();
+        let path = write_terminal_lost_log(tmp.path(), "0.1.11", "write EPIPE")
+            .expect("terminal lost log");
+        assert_eq!(path, crash_log_path(tmp.path()));
+        let body = std::fs::read_to_string(&path).expect("read log");
+        assert!(body.contains("terminal_lost"), "{body}");
+        assert!(body.contains("error: write EPIPE"), "{body}");
+        assert!(body.contains("code 129"), "{body}");
+        let second = write_terminal_lost_log(tmp.path(), "0.1.11", "write EIO").expect("rotate");
+        assert_eq!(second, path);
+        let previous = std::fs::read_to_string(path.with_extension("log.1")).expect("previous");
+        assert!(previous.contains("write EPIPE"), "{previous}");
     }
 }

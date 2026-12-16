@@ -27,6 +27,12 @@ pub fn exit_fatal(code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// Exit after the terminal went away (interactive-mode.ts:4663 @ 23b38e60):
+/// 129 = 128 + SIGHUP, the conventional terminal-hangup status.
+pub fn exit_terminal_lost() -> ! {
+    exit(129)
+}
+
 fn on_exit(code: i32, fatal: bool) {
     #[cfg(windows)]
     {

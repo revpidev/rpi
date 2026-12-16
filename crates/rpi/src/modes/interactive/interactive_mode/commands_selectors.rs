@@ -143,11 +143,29 @@ impl<T: Component> Focusable for FocusableShell<T> {
     }
 }
 
+/// Whether the run loop's shutdown watch already fired (KI-30: built-in
+/// dialogs must not hang shutdown while they await a choice).
+pub(crate) fn shutdown_requested(ui: &InteractiveUi) -> bool {
+    *ui.shutdown_tx.subscribe().borrow()
+}
+
+/// Wait until the shutdown watch changes (or return at once when it already
+/// fired) so a mounted dialog can be cancelled by SIGTERM/SIGHUP/terminal_lost
+/// instead of waiting for the user.
+async fn wait_for_shutdown(ui: &InteractiveUi) {
+    let mut rx = ui.shutdown_tx.subscribe();
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
 /// `showExtensionSelector` (interactive-mode.ts:2690-2732) for built-in
 /// callers (#60 branch-summary ask loop, #63 /import confirm): mount the
 /// selector in the editor region and await the choice. `None` = Escape /
-/// countdown expiry. Mirrors the extension bridge's dialog lifecycle (blocked
-/// report + guarded close) without the bridge's weak UI handle.
+/// countdown expiry / shutdown. Mirrors the extension bridge's dialog
+/// lifecycle (blocked report + guarded close) without the bridge's weak UI
+/// handle.
 pub(crate) async fn show_extension_selector(
     ui: &Arc<InteractiveUi>,
     title: &str,
@@ -184,7 +202,11 @@ pub(crate) async fn show_extension_selector(
     }));
     ui.show_selector(entry.clone());
     ui.set_program_status_blocked("extension-dialog", Some(blocked));
-    let result = rx.await.ok().flatten();
+    let result = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(ui) => None,
+        result = rx => result.ok().flatten(),
+    };
     if ui.selector_is_current(&entry) {
         ui.hide_selector_if_current(&entry);
         ui.set_program_status_blocked("extension-dialog", None);
@@ -230,7 +252,11 @@ pub(crate) async fn show_extension_editor(ui: &Arc<InteractiveUi>, title: &str) 
             message: title.to_owned(),
         }),
     );
-    let result = rx.await.ok().flatten();
+    let result = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(ui) => None,
+        result = rx => result.ok().flatten(),
+    };
     if ui.selector_is_current(&entry) {
         ui.hide_selector_if_current(&entry);
         ui.set_program_status_blocked("extension-dialog", None);
@@ -259,13 +285,16 @@ pub(crate) async fn ask_branch_summary(ui: &Arc<InteractiveUi>) -> Option<(bool,
         )
         .await;
         let Some(choice) = choice else {
-            // Escape — re-show the tree selector with the same selection.
+            // Escape — re-show the tree selector with the same selection;
+            // shutdown cancels instead of reopening anything (KI-30).
             return None;
         };
         if choice == "Summarize with custom prompt" {
             match show_extension_editor(ui, "Custom summarization instructions").await {
                 Some(text) => return Some((true, Some(text))),
-                // Cancelled — loop back to the summary selector.
+                // Cancelled — loop back to the summary selector unless the
+                // run loop is shutting down (KI-30: no reopen busy loop).
+                None if shutdown_requested(ui) => return None,
                 None => continue,
             }
         }

@@ -8568,6 +8568,173 @@ async fn oauth_login_and_signed_in_labels_come_from_the_provider() {
     );
 }
 
+/// V111-04 R2-B10 (#12317): a dead-terminal I/O error on the process
+/// terminal ends the run loop through the shutdown path: the crash log
+/// records `terminal_lost`, no restore sequences are written to the dead
+/// terminal, and the exit hook runs (129 in production).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_lost_shuts_down_without_writing_restore_sequences() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FailingWriter(Arc<Mutex<Vec<String>>>);
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "write EPIPE",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let harness = build_test_session().await;
+    let agent_dir = harness.runtime.services().agent_dir.clone();
+    let writes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let terminal = rpi_tui::terminal::ProcessTerminal::with_writer(FailingWriter(writes.clone()));
+    let mut mode = InteractiveMode::with_terminal(
+        harness.runtime,
+        InteractiveModeOptions::default(),
+        Box::new(terminal),
+    );
+    install_noop_product_transports(&mode);
+    let exit_calls = Arc::new(AtomicUsize::new(0));
+    let exit_hook = exit_calls.clone();
+    *lock(&mode.ui_state.terminal_lost_exit) = Arc::new(move || {
+        exit_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let ui_state = Arc::clone(&mode.ui_state);
+
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        rt.block_on(async move {
+            mode.run().await;
+        });
+    });
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        handle.join().expect("run thread");
+    })
+    .await
+    .expect("run loop exits after terminal_lost");
+
+    assert!(
+        lock(&ui_state.terminal_lost).is_some(),
+        "terminal_lost recorded"
+    );
+    let exit_count = exit_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(exit_count, 1, "the exit hook ran once");
+    let log = std::fs::read_to_string(agent_dir.join("logs").join("rpi-crash.log"))
+        .expect("terminal_lost crash log");
+    assert!(log.contains("terminal_lost"), "{log}");
+    assert!(log.contains("EPIPE"), "{log}");
+    let writes = writes.lock().unwrap_or_else(|e| e.into_inner());
+    for restore in ["\x1b[?2004l", "\x1b[?1049l", "\x1b[?25h"] {
+        assert!(
+            !writes.iter().any(|write| write.contains(restore)),
+            "restore sequence {restore:?} must not be written to a lost terminal: {writes:?}"
+        );
+    }
+}
+
+/// V111-04 R2-B10: the 5 s fallback timer runs the exit hook (production:
+/// kill tracked detached children + exit 129) after the configured bound.
+#[tokio::test]
+async fn terminal_lost_fallback_timer_runs_the_exit_hook() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (mode, _terminal, _session) = mode_harness().await;
+    let exit_calls = Arc::new(AtomicUsize::new(0));
+    let exit_hook = exit_calls.clone();
+    *lock(&mode.ui_state.terminal_lost_exit) = Arc::new(move || {
+        exit_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(driver::record_terminal_lost_with_timeout(
+        &mode.ui_state,
+        "write EIO".to_owned(),
+        Duration::from_millis(30),
+    ));
+    assert!(
+        !driver::record_terminal_lost_with_timeout(
+            &mode.ui_state,
+            "write EIO".to_owned(),
+            Duration::from_millis(30),
+        ),
+        "only the first error arms the fallback"
+    );
+    assert_eq!(
+        exit_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "not fired before the bound"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        exit_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the fallback timer fired once"
+    );
+}
+
+/// V111-04 R4.2 (KI-30): the built-in extension selector/editor dialogs
+/// compete with the shutdown watch, so a SIGTERM/SIGHUP/terminal_lost while a
+/// dialog is open cancels it instead of waiting for the user.
+#[tokio::test]
+async fn builtin_extension_dialogs_cancel_on_shutdown() {
+    let (mode, _terminal, _session) = mode_harness().await;
+    let ui = Arc::clone(&mode.ui_state);
+    let selector = tokio::spawn({
+        let ui = ui.clone();
+        async move {
+            commands_selectors::show_extension_selector(
+                &ui,
+                "Pick one",
+                vec!["A".to_owned(), "B".to_owned()],
+                crate::modes::interactive::program_status::BlockedStatus {
+                    kind: rpi_tui::program_status::ProgramStatusKind::Question,
+                    message: "Pick one".to_owned(),
+                },
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = ui.shutdown_tx.send(true);
+    let selected = tokio::time::timeout(Duration::from_secs(1), selector)
+        .await
+        .expect("selector cancelled by shutdown")
+        .expect("join");
+    assert_eq!(selected, None);
+
+    // With shutdown already requested the editor and the branch-summary ask
+    // loop also return immediately (no reopen busy loop).
+    let ui_editor = Arc::clone(&mode.ui_state);
+    let editor = tokio::spawn(async move {
+        commands_selectors::show_extension_editor(&ui_editor, "Custom instructions").await
+    });
+    let text = tokio::time::timeout(Duration::from_secs(1), editor)
+        .await
+        .expect("editor cancelled by shutdown")
+        .expect("join");
+    assert_eq!(text, None);
+
+    let ui_summary = Arc::clone(&mode.ui_state);
+    let summary =
+        tokio::spawn(async move { commands_selectors::ask_branch_summary(&ui_summary).await });
+    let choice = tokio::time::timeout(Duration::from_secs(1), summary)
+        .await
+        .expect("ask_branch_summary exits on shutdown")
+        .expect("join");
+    assert_eq!(choice, None);
+}
+
 /// V111-04 R2-B05 (interactive-mode.ts:3704-3707 @ 23b38e60): any
 /// `SessionEntry::Usage` entry invalidates the footer and re-renders; only
 /// `cache_warm` adds a transcript notice.
