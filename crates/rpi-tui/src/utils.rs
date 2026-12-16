@@ -6560,8 +6560,8 @@ mod tests {
             blocks.push(char::from_u32(code).unwrap());
         }
         corpus.push(blocks.clone());
-        corpus.push(format!("\x1b[31m│ row 0001 │\x1b[0m"));
-        corpus.push(format!("\x1b]8;;https://example.com\x07│link│\x1b]8;;\x07"));
+        corpus.push("\x1b[31m│ row 0001 │\x1b[0m".to_string());
+        corpus.push("\x1b]8;;https://example.com\x07│link│\x1b]8;;\x07".to_string());
         corpus.push("╭─╮\t█░".to_string());
         corpus.push("Ελληνικά κείμενο αβγδεζηθικλμνξοπρστυφχψω".to_string());
         corpus.push("привет мир ивет α".to_string());

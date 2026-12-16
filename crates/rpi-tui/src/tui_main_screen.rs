@@ -1090,9 +1090,9 @@ impl TuiMainScreenInner {
         // markers.
         let cursor_pos = TuiBase::extract_cursor_position(&mut lines, height);
 
-        for i in pure_rows..lines.len() {
-            let line = std::mem::take(&mut lines[i]);
-            lines[i] = self.prepare_line(line, i, &mut kitty_rows);
+        for (i, line) in lines.iter_mut().enumerate().skip(pure_rows) {
+            let taken = std::mem::take(line);
+            *line = self.prepare_line(taken, i, &mut kitty_rows);
         }
         PreparedFrame {
             raw_lines,
