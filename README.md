@@ -11,7 +11,7 @@
 
 Rpi is a terminal AI coding agent written in Rust, derived from the [Pi coding agent](https://github.com/earendil-works/pi). It inherits Pi's architecture, and behavior is continuously verified against a pinned upstream release — the current behavioral baseline is **Pi v1.10.0** (`23b38e60`, see [`UPSTREAM.md`](./UPSTREAM.md)). Rpi is an independent project and may diverge from Pi as both evolve. It compiles to a single self-contained binary with no Node, Python, or other language runtime dependency.
 
-The current release line is **v0.1.10**, the latest stable release (2026-12-08). Install with the script below, or update an existing install with `rpi update` (see [Status](#status)).
+The current release line is **v0.1.10**, the latest stable release (2026-12-08). The **v0.1.11** release candidate (`0.1.11-rc.1`) is in preparation with full parity to Pi v1.10.0 (see [Status](#status)). Install with the script below, or update an existing install with `rpi update`.
 
 ## Highlights
 
@@ -19,7 +19,7 @@ The current release line is **v0.1.10**, the latest stable release (2026-12-08).
 - 🖥️ **A complete terminal experience** — multi-turn conversation, streaming output, syntax highlighting, slash commands, Unicode-aware rendering, inline images, LaTeX and Mermaid, and regular/fullscreen TUI modes.
 - 🛠️ **Gets real work done** — built-in `read` / `bash` / `edit` / `write` tools (plus optional `grep` / `find` / `ls`), long-conversation context compaction, HTML session export, and share links.
 - 🧰 **Built-in agent surfaces** — `codemode` (sandboxed JavaScript that composes tools and non-LLM models), `tool_search` (BM25 tool discovery), and a built-in MCP client for stdio and streamable-HTTP servers with OAuth.
-- ☁️ **43 model providers built in** — OpenAI, Anthropic, Claude Code, OpenAI Codex, Google, Vertex, Bedrock, Azure, Mistral, DeepSeek, Groq, OpenRouter, Qwen Token Plan, Kimi, Meta, MiniMax, xAI, Xiaomi MiMo, Cloudflare, and more, with a remote model catalog served from `revpi.dev`.
+- ☁️ **44 model providers built in** — OpenAI, Anthropic, Claude Code, OpenAI Codex, Google, Google AI Ultra (with your own OAuth client credentials), Vertex, Bedrock, Azure, Mistral, DeepSeek, Groq, OpenRouter, Qwen Token Plan, Kimi, Meta, MiniMax, xAI, Xiaomi MiMo, Cloudflare, and more, with a remote model catalog served from `revpi.dev`.
 - 🔌 **Extensible** — L1 Wasm and L0 native dynamic-library plugins; seven first-party extensions (`rpi-subagents`, `rpi-smart-fetch`, `rpi-statusline`, `rpi-ask-user-question`, `rpi-todo`, `rpi-plan-mode`, `rpi-usage`), plus skills, prompt templates, and themes.
 - 🔒 **Privacy under your control** — everything runs locally; every network endpoint can be disabled (see [Configuration](#configuration)).
 
@@ -305,8 +305,9 @@ The workspace uses edition 2024 and MSRV 1.95. CI builds release artifacts; the 
 | v0.1.8 | 2026-11 | Pi v1.4.0 parity; durable runtime/storage increments; install profiles; seven-plugin lockstep; streaming and statusline hardening |
 | v0.1.9 | 2026-11 | Pi v1.5.2 parity; streaming performance and Linux memory main line; statusline `estimate` mode; Windows startup self-update; `rpi-subagents` v0.88.1 / `rpi-smart-fetch` v0.3.23 rebase |
 | v0.1.10 | 2026-12 | Pi v1.7.0 parity; streaming CPU main line (incremental highlighting, line cache, transcript dirty marks); subagent stop/interrupt fix; one settings-lock protocol for the three settings writers; render-panic crash boundary; `rpi-subagents` v0.90.0 / `rpiv-mono` v2.16.0 rebase |
+| v0.1.11 | 2026-12 (RC) | Pi v1.10.0 parity: 44-provider catalog and OpenRouter image API split; MCP `2026-07-28` stateless protocol and `mcp.schema.json`; codemode `api()` and pending namespaces; `<model>` section, `SessionManager` directory model, `pi.appendUsage()`, llama.cpp upgrades, Windows `RPI_BASH_COMMAND`, `terminal_lost` exit 129; TUI non-ASCII fast paths and off-screen row reuse; durable `flushDir`/SQLite v3/`pi.live` v4/`pi.tool` v5/Codemode v3; plugin zero-diff regression and KI-31 fix |
 
-**Current line: v0.1.10.** The latest published stable release is v0.1.10. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
+**Current line: v0.1.10 (stable) / v0.1.11-rc.1 (candidate).** The latest published stable release is v0.1.10; `0.1.11-rc.1` is prepared on the v0.1.11 baseline branch pending human packaging and release. Use `rpi update` (or `rpi update --all` to also update the seven lockstep extensions); `rpi update --rc` opts into the pre-release channel. Release notes for every version are in [`changes/`](./changes) and [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## License
 

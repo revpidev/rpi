@@ -1,6 +1,6 @@
 # rpi JSON / RPC wire protocol contract
 
-> This document is the user-facing contract for rpi's own stdout wire protocol in `--mode json` (print mode) and `--mode rpc` (RPC mode). rpi is byte-compared against upstream Pi v1.7.0 (`fb0fe823`, ADR-0051; the v1.5.2 pin `b4afdddf` is the V110-00 regression track); the full 33-command RPC table and per-field documentation live in the upstream docs `external/pi/packages/coding-agent/docs/rpc.md` and `docs/json.md` — this document only pins the contract points verified on the rpi side (each has a corresponding test anchor).
+> This document is the user-facing contract for rpi's own stdout wire protocol in `--mode json` (print mode) and `--mode rpc` (RPC mode). rpi is byte-compared against upstream Pi v1.10.0 (`23b38e60`, ADR-0054; the v1.7.0 pin `fb0fe823` is the V111-00 regression track); the full 33-command RPC table and per-field documentation live in the upstream docs `external/pi/packages/coding-agent/docs/rpc.md` and `docs/json.md` — this document only pins the contract points verified on the rpi side (each has a corresponding test anchor). The v0.1.11 (Pi v1.10.0 parity) window changes no JSON/RPC wire method or payload shape: the upstream changes are provider, MCP, codemode, session, extension and TUI behavior covered by the other contracts, so this file remains a verification-only check for V111-07.
 
 ## Both modes share one conversion point
 
