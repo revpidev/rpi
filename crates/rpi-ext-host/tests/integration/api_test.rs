@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::FutureExt as _;
 use rpi_ext_host::ExtError;
 use rpi_ext_host::api::{
     EventBus, ExecOptions, ExecResult, ExtensionApi, ExtensionRuntime, HostActions, InsertionMap,
@@ -1582,6 +1583,148 @@ async fn unregister_tool_on_stale_runtime_errors() {
     host.invalidate(None);
     assert!(matches!(
         api.unregister_tool("stale_tool"),
+        Err(ExtError::Stale(_))
+    ));
+}
+
+fn pending_namespace_entry(name: &str, ready: ext::PendingNamespaceReady) -> ext::PendingNamespace {
+    ext::PendingNamespace {
+        namespace: ext::ToolNamespace {
+            name: name.to_owned(),
+            aliases: Some(vec![name.to_owned()]),
+            description: Some(format!("{name} tools")),
+            instructions: None,
+        },
+        ready,
+    }
+}
+
+/// R3-E02 / R2-K03: the native `PendingNamespace` host surface
+/// (`registerPendingNamespace`/`getPendingNamespaces`, loader.ts:455-470).
+#[tokio::test]
+async fn pending_namespaces_replace_clean_up_by_generation_and_require_an_active_runtime() {
+    let host = host_with(vec![inline_ext("ext-pending", |_api| {})]).await;
+    let api = api_of(&host);
+    let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+    let ready1 = async move {
+        let _ = rx1.await;
+        Ok::<(), String>(())
+    }
+    .boxed()
+    .shared();
+    let ready1_waiter = ready1.clone();
+    api.register_pending_namespace(
+        ext::ToolNamespace {
+            name: "lab".to_owned(),
+            aliases: Some(vec!["lab".to_owned()]),
+            description: Some("lab tools".to_owned()),
+            instructions: None,
+        },
+        ready1,
+    )
+    .expect("register");
+    let entries = api.get_pending_namespaces().expect("list");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].namespace.name, "lab");
+
+    // A later declaration of the same name replaces the earlier one; the old
+    // one settling must not remove the new registration.
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let ready2 = async move {
+        let _ = rx2.await;
+        Err::<(), String>("later failed".to_owned())
+    }
+    .boxed()
+    .shared();
+    api.register_pending_namespace(
+        ext::ToolNamespace {
+            name: "lab".to_owned(),
+            aliases: Some(vec!["lab".to_owned()]),
+            description: Some("lab tools v2".to_owned()),
+            instructions: None,
+        },
+        ready2,
+    )
+    .expect("replace");
+    tx1.send(()).expect("settle old");
+    ready1_waiter.await.expect("old outcome");
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let entries = api.get_pending_namespaces().expect("list");
+    assert_eq!(
+        entries.len(),
+        1,
+        "old generation cleanup must not remove the newer entry"
+    );
+    assert_eq!(
+        entries[0].namespace.description.as_deref(),
+        Some("lab tools v2")
+    );
+
+    tx2.send(()).expect("settle new");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if api.get_pending_namespaces().expect("list").is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new generation cleans up after settling");
+
+    // A failed ready removes the entry too.
+    let failed: ext::PendingNamespaceReady =
+        futures::future::ready(Err::<(), String>("failed".to_owned()))
+            .boxed()
+            .shared();
+    api.register_pending_namespace(
+        ext::ToolNamespace {
+            name: "docs".to_owned(),
+            aliases: None,
+            description: None,
+            instructions: None,
+        },
+        failed,
+    )
+    .expect("register failed");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if api.get_pending_namespaces().expect("list").is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed ready cleans up");
+
+    // The helper entry shape stays usable.
+    let ready: ext::PendingNamespaceReady = futures::future::pending::<Result<(), String>>()
+        .boxed()
+        .shared();
+    let entry = pending_namespace_entry("x", ready);
+    assert_eq!(entry.namespace.name, "x");
+
+    host.invalidate(None);
+    assert!(matches!(
+        api.get_pending_namespaces(),
+        Err(ExtError::Stale(_))
+    ));
+    let ready: ext::PendingNamespaceReady = futures::future::pending::<Result<(), String>>()
+        .boxed()
+        .shared();
+    assert!(matches!(
+        api.register_pending_namespace(
+            ext::ToolNamespace {
+                name: "late".to_owned(),
+                aliases: None,
+                description: None,
+                instructions: None,
+            },
+            ready
+        ),
         Err(ExtError::Stale(_))
     ));
 }

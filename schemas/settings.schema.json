@@ -1036,7 +1036,7 @@
           "default": "on"
         },
         "inlineBudget": {
-          "description": "Estimated tokens (characters / 4) the codemode description may spend\non tool declarations; `None` = unset (the consumer applies the 3000\ndefault).",
+          "description": "Estimated tokens (characters / 4) the codemode section may spend on\ntool declarations; `None` = unset (the consumer applies the 0 default).",
           "type": "number",
           "format": "uint64",
           "minimum": 0,

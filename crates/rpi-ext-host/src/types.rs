@@ -1693,6 +1693,29 @@ pub struct ToolNamespace {
     pub instructions: Option<String>,
 }
 
+/// Settles when a pending namespace stops being pending: resolves once its
+/// tools are registered, rejects with why they will not come (a server that
+/// failed to connect). Shared so every waiter observes the same outcome.
+pub type PendingNamespaceReady = futures::future::Shared<BoxFuture<'static, Result<(), String>>>;
+
+/// A namespace whose tools are still coming, such as the tools of an MCP
+/// server that is still connecting (`PendingNamespace`, types.ts:586-595 at
+/// Pi v1.10.0). Native/L0 host surface only: the future handle cannot cross
+/// the synchronous JSON ABI (ADR-0054 decision 6, extension-abi.md §8.5).
+#[derive(Clone)]
+pub struct PendingNamespace {
+    pub namespace: ToolNamespace,
+    pub ready: PendingNamespaceReady,
+}
+
+impl std::fmt::Debug for PendingNamespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingNamespace")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One tool as [`ToolLoadout`] exposes it (`AgentTool[]` upstream): the
 /// fields a `prepareLoadout` hook reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -34,7 +34,8 @@ use crate::interactive_ui::{
 use crate::types::{
     ArgumentCompletionsFn, CommandHandlerFn, ComponentTree, EntryRenderFn, ExtSourceInfo,
     ExtensionFlag, ExtensionMode, ExtensionShortcut, FlagType, FlagValue, MessageRenderFn,
-    RegisteredCommand, RegisteredTool, ShortcutHandlerFn, ToolDefinition, ToolExposure,
+    PendingNamespace, PendingNamespaceReady, RegisteredCommand, RegisteredTool, ShortcutHandlerFn,
+    ToolDefinition, ToolExposure,
 };
 
 /// Boxed future used throughout the host boundary.
@@ -1615,6 +1616,11 @@ struct RuntimeInner {
     pending_native_provider_registrations: RwLock<Vec<PendingNativeProviderRegistration>>,
     pending_virtual_model_registrations: RwLock<Vec<PendingVirtualModelRegistration>>,
     pending_usage_registrations: RwLock<Vec<PendingUsageRegistration>>,
+    /// Namespaces whose tools are still coming (`runtime.pendingNamespaces`,
+    /// types.ts:2238-2239 at Pi v1.10.0), keyed by namespace name with a
+    /// monotonic generation for race-free cleanup.
+    pending_namespaces: RwLock<HashMap<String, (u64, PendingNamespace)>>,
+    next_pending_namespace_generation: AtomicU64,
     stale_message: RwLock<Option<String>>,
     actions: RwLock<Option<Arc<dyn HostActions>>>,
     context_actions: RwLock<Option<Arc<dyn ContextActions>>>,
@@ -1650,6 +1656,8 @@ impl ExtensionRuntime {
                 pending_native_provider_registrations: RwLock::new(Vec::new()),
                 pending_virtual_model_registrations: RwLock::new(Vec::new()),
                 pending_usage_registrations: RwLock::new(Vec::new()),
+                pending_namespaces: RwLock::new(HashMap::new()),
+                next_pending_namespace_generation: AtomicU64::new(0),
                 stale_message: RwLock::new(None),
                 actions: RwLock::new(None),
                 context_actions: RwLock::new(None),
@@ -1906,6 +1914,57 @@ impl ExtensionRuntime {
     /// Queued usage-provider registrations, drained on bind.
     pub fn take_pending_usage_registrations(&self) -> Vec<PendingUsageRegistration> {
         std::mem::take(&mut *write(&self.inner.pending_usage_registrations))
+    }
+
+    // -- pending namespaces (loader.ts:455-470 at Pi v1.10.0) ---------------
+
+    /// `runtime.pendingNamespaces.set(...)` (loader.ts:455-465): a later
+    /// declaration of the name replaces the earlier one; its end is the later
+    /// one's. Cleanup checks the generation so a slow settle cannot remove a
+    /// newer registration.
+    pub fn register_pending_namespace(
+        &self,
+        namespace: crate::types::ToolNamespace,
+        ready: PendingNamespaceReady,
+    ) {
+        let generation = self
+            .inner
+            .next_pending_namespace_generation
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let name = namespace.name.clone();
+        write(&self.inner.pending_namespaces).insert(
+            name.clone(),
+            (
+                generation,
+                PendingNamespace {
+                    namespace,
+                    ready: ready.clone(),
+                },
+            ),
+        );
+        let inner = self.inner.clone();
+        let cleanup = async move {
+            let _ = ready.await;
+            let mut entries = write(&inner.pending_namespaces);
+            if entries
+                .get(&name)
+                .is_some_and(|(current, _)| *current == generation)
+            {
+                entries.remove(&name);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(cleanup);
+        }
+    }
+
+    /// `runtime.pendingNamespaces.values()` (loader.ts:467-469).
+    pub fn get_pending_namespaces(&self) -> Vec<PendingNamespace> {
+        read(&self.inner.pending_namespaces)
+            .values()
+            .map(|(_, entry)| entry.clone())
+            .collect()
     }
 
     // -- host binding (bindCore / setUIContext slots) ------------------------
@@ -3633,6 +3692,26 @@ impl ExtensionApi {
             .require_actions()?
             .exec(command, args, options)
             .await
+    }
+
+    /// `pi.registerPendingNamespace(namespace, ready)` (loader.ts:455-465 at
+    /// Pi v1.10.0). Native/L0 host surface only (ADR-0054 decision 6).
+    pub fn register_pending_namespace(
+        &self,
+        namespace: crate::types::ToolNamespace,
+        ready: PendingNamespaceReady,
+    ) -> Result<(), ExtError> {
+        self.runtime.assert_active()?;
+        self.runtime.register_pending_namespace(namespace, ready);
+        Ok(())
+    }
+
+    /// `pi.getPendingNamespaces()` (loader.ts:467-469 at Pi v1.10.0): the
+    /// namespaces declared with `registerPendingNamespace` that are still
+    /// pending.
+    pub fn get_pending_namespaces(&self) -> Result<Vec<PendingNamespace>, ExtError> {
+        self.runtime.assert_active()?;
+        Ok(self.runtime.get_pending_namespaces())
     }
 
     /// `pi.getActiveTools()` (loader.ts:339-342).

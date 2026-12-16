@@ -1,579 +1,330 @@
 {
- "cases": [
+ "describeScripts": [
   {
-   "name": "empty-models",
-   "tools": [],
-   "options": {
-    "models": true,
-    "inlineBudget": 3000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first."
+   "models": true,
+   "text": "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script.\nBefore first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call; \"…\" marks text cut short.\nAlso: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.\n`models`: classifiers and image generation, described in the same file. When a script does not work as described: /tmp/rpi-codemode-docs/docs/codemode.md."
   },
   {
-   "name": "empty-no-models",
-   "tools": [],
-   "options": {
-    "models": false
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools."
-  },
-  {
-   "name": "echo-budget-none",
-   "tools": [
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    }
-   ],
-   "options": {
-    "models": true
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `echo`\nEcho text back.\n\nSecond paragraph.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { echo(args: {\n  // Text to echo\n  text: string;\n}): Promise<string>; };\n```"
-  },
-  {
-   "name": "read-stats",
-   "tools": [
-    {
-     "name": "read",
-     "description": "Read a file.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "path": {
-        "type": "string"
-       }
-      },
-      "required": [
-       "path"
-      ],
-      "additionalProperties": false
-     },
-     "outputSchema": {
-      "type": "string"
-     }
-    },
-    {
-     "name": "stats",
-     "description": "Return structured stats",
-     "parameters": {
-      "type": "object",
-      "properties": {},
-      "additionalProperties": false
-     },
-     "outputSchema": {
-      "type": "object",
-      "properties": {
-       "files": {
-        "type": "number"
-       },
-       "names": {
-        "type": "array",
-        "items": {
-         "type": "string"
-        }
-       }
-      },
-      "required": [
-       "files",
-       "names"
-      ]
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 3000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `read`\nRead a file.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { read(args: { path: string; }): Promise<string>; };\n```\n\n### `stats`\nReturn structured stats\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { stats(args: {}): Promise<{ files: number; names: Array<string>; }>; };\n```"
-  },
-  {
-   "name": "deferred-excluded",
-   "tools": [
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    },
-    {
-     "name": "secret",
-     "description": "Deferred tool.",
-     "parameters": {
-      "type": "object",
-      "properties": {}
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "deferred": [
-     "secret"
-    ],
-    "inlineBudget": 3000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `echo`\nEcho text back.\n\nSecond paragraph.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { echo(args: {\n  // Text to echo\n  text: string;\n}): Promise<string>; };\n```"
-  },
-  {
-   "name": "namespace-group",
-   "tools": [
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    },
-    {
-     "name": "mcp__dev__read",
-     "description": "Read a file.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "path": {
-        "type": "string"
-       }
-      },
-      "required": [
-       "path"
-      ],
-      "additionalProperties": false
-     },
-     "outputSchema": {
-      "type": "string"
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "namespaces": [
-     {
-      "tool": "mcp__dev__read",
-      "namespace": {
-       "name": "mcp__dev",
-       "description": "Docs tools",
-       "instructions": "Prefer search."
-      }
-     }
-    ],
-    "inlineBudget": 3000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `echo`\nEcho text back.\n\nSecond paragraph.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { echo(args: {\n  // Text to echo\n  text: string;\n}): Promise<string>; };\n```\n\n## mcp__dev\nDocs tools\n\n### `mcp__dev__read`\nRead a file.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__dev__read(args: { path: string; }): Promise<string>; };\n```"
-  },
-  {
-   "name": "budget-rotation",
-   "tools": [
-    {
-     "name": "long_tool",
-     "description": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-     "parameters": {
-      "type": "object",
-      "properties": {}
-     }
-    },
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    },
-    {
-     "name": "read",
-     "description": "Read a file.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "path": {
-        "type": "string"
-       }
-      },
-      "required": [
-       "path"
-      ],
-      "additionalProperties": false
-     },
-     "outputSchema": {
-      "type": "string"
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 40
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `read`\nRead a file.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { read(args: { path: string; }): Promise<string>; };\n```"
-  },
-  {
-   "name": "budget-zero",
-   "tools": [
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 0
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:"
-  },
-  {
-   "name": "root-ref",
-   "tools": [
-    {
-     "name": "recursive",
-     "description": "A recursively rooted schema.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "child": {
-        "$ref": "#"
-       },
-       "name": {
-        "type": "string"
-       }
-      }
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 3000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `recursive`\nA recursively rooted schema.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { recursive(args: { child?: { child?: unknown; name?: string; }; name?: string; }): Promise<string>; };\n```"
-  },
-  {
-   "name": "mcp-shared-types",
-   "tools": [
-    {
-     "name": "mcp__docs__search",
-     "description": "Search the docs.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "query": {
-        "type": "string"
-       }
-      },
-      "required": [
-       "query"
-      ]
-     },
-     "outputSchema": {
-      "type": "object",
-      "properties": {
-       "content": {
-        "type": "array",
-        "items": {
-         "type": "object"
-        }
-       },
-       "structuredContent": {
-        "type": "object",
-        "properties": {
-         "hit": {
-          "type": "boolean"
-         }
-        },
-        "required": [
-         "hit"
-        ]
-       },
-       "isError": {
-        "type": "boolean"
-       },
-       "_meta": {
-        "type": "object"
-       }
-      },
-      "required": [
-       "content"
-      ]
-     }
-    },
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 2000
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `mcp__docs__search`\nSearch the docs.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__docs__search(args: { query: string; }): Promise<{ _meta?: { [key: string]: unknown; }; content: Array<{ [key: string]: unknown; }>; isError?: boolean; structuredContent?: { hit: boolean; }; }>; };\n```\n\n### `echo`\nEcho text back.\n\nSecond paragraph.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { echo(args: {\n  // Text to echo\n  text: string;\n}): Promise<string>; };\n```"
-  },
-  {
-   "name": "guidelines",
-   "tools": [
-    {
-     "name": "read",
-     "description": "Read a file.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "path": {
-        "type": "string"
-       }
-      },
-      "required": [
-       "path"
-      ],
-      "additionalProperties": false
-     },
-     "outputSchema": {
-      "type": "string"
-     }
-    },
-    {
-     "name": "echo",
-     "description": "Echo text back.\n\nSecond paragraph.",
-     "parameters": {
-      "type": "object",
-      "properties": {
-       "text": {
-        "type": "string",
-        "description": "Text to echo"
-       }
-      },
-      "required": [
-       "text"
-      ],
-      "additionalProperties": false
-     }
-    }
-   ],
-   "options": {
-    "models": true,
-    "inlineBudget": 3000,
-    "guidelines": {
-     "read": [
-      "Use read to examine files instead of cat or sed."
-     ],
-     "echo": [
-      "   ",
-      "Echo exactly once."
-     ]
-    }
-   },
-   "description": "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`\n\nGlobals:\n- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.\n- `store(key, value)` and `load(key)` keep JSON values across codemode calls.\n- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.\n- `models`: classifiers and image generation. Read /tmp/rpi-codemode-docs/docs/codemode.md first.\n\nNested tools:\n\n### `read`\nRead a file.\n\n- Use read to examine files instead of cat or sed.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { read(args: { path: string; }): Promise<string>; };\n```\n\n### `echo`\nEcho text back.\n\nSecond paragraph.\n\n- Echo exactly once.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { echo(args: {\n  // Text to echo\n  text: string;\n}): Promise<string>; };\n```"
+   "models": false,
+   "text": "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script.\nBefore first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call; \"…\" marks text cut short.\nAlso: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.\nWhen a script does not work as described: /tmp/rpi-codemode-docs/docs/codemode.md."
   }
  ],
- "scriptCalls": [
+ "describeScriptCalls": [
   {
-   "name": "echo",
-   "description": "Echo text back.\n\nSecond paragraph.",
-   "parameters": {
-    "type": "object",
-    "properties": {
-     "text": {
-      "type": "string",
-      "description": "Text to echo"
-     }
-    },
-    "required": [
-     "text"
-    ],
-    "additionalProperties": false
-   },
-   "text": "Echo text back.\n\nSecond paragraph.\n\nCodemode: `tools.echo(args)` resolves to a string."
-  },
-  {
-   "name": "read",
-   "description": "Read a file.",
-   "parameters": {
-    "type": "object",
-    "properties": {
-     "path": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "path"
-    ],
-    "additionalProperties": false
-   },
-   "outputSchema": {
-    "type": "string"
-   },
-   "text": "Read a file.\n\nCodemode: `tools.read(args)` resolves to a string."
-  },
-  {
-   "name": "stats",
-   "description": "Return structured stats",
-   "parameters": {
-    "type": "object",
-    "properties": {},
-    "additionalProperties": false
-   },
-   "outputSchema": {
-    "type": "object",
-    "properties": {
-     "files": {
-      "type": "number"
+   "tool": {
+    "name": "echo",
+    "description": "Echo text back.\n\nSecond paragraph.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "Text to echo"
+      }
      },
-     "names": {
-      "type": "array",
-      "items": {
+     "required": [
+      "text"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "text": null
+  },
+  {
+   "tool": {
+    "name": "read",
+    "description": "Read a file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
        "type": "string"
       }
-     }
+     },
+     "required": [
+      "path"
+     ],
+     "additionalProperties": false
     },
-    "required": [
-     "files",
-     "names"
-    ]
+    "outputSchema": {
+     "type": "string"
+    }
+   },
+   "text": null
+  },
+  {
+   "tool": {
+    "name": "stats",
+    "description": "Return structured stats",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "additionalProperties": false
+    },
+    "outputSchema": {
+     "type": "object",
+     "properties": {
+      "files": {
+       "type": "number"
+      },
+      "names": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "files",
+      "names"
+     ]
+    }
    },
    "text": "Return structured stats\n\nCodemode: `tools.stats(args)` resolves to `{ files, names }`."
   },
   {
-   "name": "mcp",
-   "description": "Search the docs.",
-   "parameters": {
-    "type": "object",
-    "properties": {
-     "query": {
-      "type": "string"
-     }
+   "tool": {
+    "name": "process",
+    "description": "process tool",
+    "parameters": {
+     "type": "object",
+     "properties": {}
     },
-    "required": [
-     "query"
-    ]
-   },
-   "outputSchema": {
-    "type": "object",
-    "properties": {
-     "content": {
-      "type": "array",
-      "items": {
-       "type": "object"
+    "outputSchema": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "action": {
+         "const": "start"
+        },
+        "process": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string",
+           "description": "Process id"
+          },
+          "pid": {
+           "type": "integer"
+          }
+         }
+        }
+       },
+       "required": [
+        "action",
+        "process"
+       ]
+      },
+      {
+       "type": "object",
+       "properties": {
+        "action": {
+         "const": "list"
+        },
+        "processes": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "id": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "truncated": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "action",
+        "processes"
+       ]
       }
-     },
-     "structuredContent": {
+     ]
+    }
+   },
+   "text": "process tool\n\nCodemode: `tools.process(args)` resolves to `{ action: \"start\", process } | { action: \"list\", processes, truncated? }`."
+  },
+  {
+   "tool": {
+    "name": "entries",
+    "description": "entries tool",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    },
+    "outputSchema": {
+     "type": "array",
+     "items": {
       "type": "object",
       "properties": {
-       "hit": {
+       "id": {
+        "type": "string"
+       },
+       "size": {
+        "type": "integer"
+       }
+      }
+     }
+    }
+   },
+   "text": "entries tool\n\nCodemode: `tools.entries(args)` resolves to a value; `await api(\"entries\")` shows its type."
+  },
+  {
+   "tool": {
+    "name": "count",
+    "description": "count tool",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    },
+    "outputSchema": {
+     "type": "number"
+    }
+   },
+   "text": "count tool\n\nCodemode: `tools.count(args)` resolves to `number`."
+  },
+  {
+   "tool": {
+    "name": "report",
+    "description": "report tool",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    },
+    "outputSchema": {
+     "$ref": "#/$defs/Report",
+     "$defs": {
+      "Report": {
+       "type": "object",
+       "properties": {
+        "kind": {
+         "$ref": "#/$defs/Kind"
+        },
+        "summary": {
+         "$ref": "#/$defs/Summary"
+        }
+       },
+       "required": [
+        "kind",
+        "summary"
+       ]
+      },
+      "Kind": {
+       "const": "ledger"
+      },
+      "Summary": {
+       "type": "object",
+       "properties": {
+        "total": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "total"
+       ]
+      }
+     }
+    }
+   },
+   "text": "report tool\n\nCodemode: `tools.report(args)` resolves to `{ kind: \"ledger\", summary: { total } }`."
+  }
+ ],
+ "describeToolOutputs": [
+  {
+   "name": "t",
+   "outputSchema": {
+    "type": "string"
+   },
+   "text": null
+  },
+  {
+   "name": "count",
+   "outputSchema": {
+    "type": "number"
+   },
+   "text": "`number`"
+  },
+  {
+   "name": "entries",
+   "outputSchema": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "size": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "text": "a value; `await api(\"entries\")` shows its type"
+  },
+  {
+   "name": "process",
+   "outputSchema": {
+    "anyOf": [
+     {
+      "type": "object",
+      "properties": {
+       "action": {
+        "const": "start"
+       },
+       "process": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string",
+          "description": "Process id"
+         },
+         "pid": {
+          "type": "integer"
+         }
+        }
+       }
+      },
+      "required": [
+       "action",
+       "process"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "action": {
+        "const": "list"
+       },
+       "processes": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "string"
+          }
+         }
+        }
+       },
+       "truncated": {
         "type": "boolean"
        }
       },
       "required": [
-       "hit"
+       "action",
+       "processes"
       ]
-     },
-     "isError": {
-      "type": "boolean"
-     },
-     "_meta": {
-      "type": "object"
-     }
-    },
-    "required": [
-     "content"
-    ]
-   },
-   "text": "Search the docs.\n\nCodemode: `tools.mcp(args)` resolves to `{ content, structuredContent?: { hit }, isError?, _meta? }`."
-  },
-  {
-   "name": "opaque",
-   "description": "Opaque.",
-   "parameters": {},
-   "outputSchema": {
-    "anyOf": [
-     {
-      "type": "string"
-     },
-     {
-      "type": "number"
      }
     ]
    },
-   "text": "Opaque.\n\nCodemode: `tools.opaque(args)` resolves to `string | number`."
-  }
- ],
- "describeOutputs": [
-  {
-   "name": "missing",
-   "outputSchema": null,
-   "text": "`unknown`"
+   "text": "`{ action: \"start\", process } | { action: \"list\", processes, truncated? }`"
   },
   {
-   "name": "string",
-   "outputSchema": {
-    "type": "string"
-   },
-   "text": "a string"
-  },
-  {
-   "name": "object",
+   "name": "stats",
    "outputSchema": {
     "type": "object",
     "properties": {
@@ -630,18 +381,2997 @@
    "text": "`{ content, structuredContent?: { hit }, isError?, _meta? }`"
   },
   {
-   "name": "union",
+   "name": "report",
    "outputSchema": {
-    "anyOf": [
+    "$ref": "#/$defs/Report",
+    "$defs": {
+     "Report": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "$ref": "#/$defs/Kind"
+       },
+       "summary": {
+        "$ref": "#/$defs/Summary"
+       }
+      },
+      "required": [
+       "kind",
+       "summary"
+      ]
+     },
+     "Kind": {
+      "const": "ledger"
+     },
+     "Summary": {
+      "type": "object",
+      "properties": {
+       "total": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "total"
+      ]
+     }
+    }
+   },
+   "text": "`{ kind: \"ledger\", summary: { total } }`"
+  },
+  {
+   "name": "missing",
+   "outputSchema": null,
+   "text": "`unknown`"
+  }
+ ],
+ "apiCases": [
+  {
+   "catalog": {
+    "namespaces": [
      {
-      "type": "string"
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
      },
      {
-      "type": "number"
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
      }
     ]
    },
-   "text": "`string | number`"
+   "args": [
+    "GitHub"
+   ],
+   "text": "type McpContent = { type: \"text\" | \"image\"; text?: string };\n\n// mcp__github\n// Repositories are owner/name.\n// Get the latest release of a repository. Drafts are left out.\ntools.mcp__github__get_release(args: { repo: string /* Repository, e.g. octo/cat */ }): Promise<{ content: McpContent[]; structuredContent?: { tag?: string; author?: { login?: string } } }>;\n// List issues of a repository.\ntools.mcp__github__list_issues(args: { repo?: string; state?: \"open\" | \"closed\" }): Promise<{ content: McpContent[]; structuredContent?: unknown }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    "mcp__github"
+   ],
+   "text": "type McpContent = { type: \"text\" | \"image\"; text?: string };\n\n// mcp__github\n// Repositories are owner/name.\n// Get the latest release of a repository. Drafts are left out.\ntools.mcp__github__get_release(args: { repo: string /* Repository, e.g. octo/cat */ }): Promise<{ content: McpContent[]; structuredContent?: { tag?: string; author?: { login?: string } } }>;\n// List issues of a repository.\ntools.mcp__github__list_issues(args: { repo?: string; state?: \"open\" | \"closed\" }): Promise<{ content: McpContent[]; structuredContent?: unknown }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    "money"
+   ],
+   "text": "// billing\n// List invoices of an account.\n// Pages hold 10; pass next_cursor for the next page.\ntools.list_invoices(args: { account: string /* Account slug */ }): Promise<{ amount?: number /* Cents */ }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "repository issues release invoices file"
+    }
+   ],
+   "text": "// best matches for \"repository issues release invoices file\"\n// mcp__github\n// Repositories are owner/name.\n// List issues of a repository.\ntools.mcp__github__list_issues(args: { repo?: string; state?: \"open\" | \"closed\" }): Promise<{ content: { type: \"text\" | \"image\"; text?: string }[]; structuredContent?: unknown }>;\n// Get the latest release of a repository. Drafts are left out.\ntools.mcp__github__get_release(args: { repo: string /* Repository, e.g. octo/cat */ }): Promise<{ content: { type: \"text\" | \"image\"; text?: string }[]; structuredContent?: { tag?: string; author?: {…} } }>;\nlist_invoices(account) — List invoices of an account.\nread(path?) — Read a file.\n// full signatures: api(\"<name>\")"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "latest release",
+     "limit": 1
+    }
+   ],
+   "text": "// best matches for \"latest release\"\n// mcp__github\n// Repositories are owner/name.\n// Get the latest release of a repository. Drafts are left out.\ntools.mcp__github__get_release(args: { repo: string /* Repository, e.g. octo/cat */ }): Promise<{ content: { type: \"text\" | \"image\"; text?: string }[]; structuredContent?: { tag?: string; author?: {…} } }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "invoices account",
+     "limit": 1
+    }
+   ],
+   "text": "// best matches for \"invoices account\"\n// billing\n// List invoices of an account.\n// Pages hold 10; pass next_cursor for the next page.\ntools.list_invoices(args: { account: string /* Account slug */ }): Promise<{ amount?: number }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "namespace": "billing"
+    }
+   ],
+   "text": "// billing\n// List invoices of an account.\n// Pages hold 10; pass next_cursor for the next page.\ntools.list_invoices(args: { account: string /* Account slug */ }): Promise<{ amount?: number /* Cents */ }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "invoices",
+     "namespace": "billing"
+    }
+   ],
+   "text": "// billing\n// List invoices of an account.\n// Pages hold 10; pass next_cursor for the next page.\ntools.list_invoices(args: { account: string /* Account slug */ }): Promise<{ amount?: number /* Cents */ }>;"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "x",
+     "namespace": "nope"
+    }
+   ],
+   "text": "// no namespace named \"nope\""
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    {
+     "tool": "tool_7"
+    }
+   ],
+   "text": "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }"
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "args": [
+    "latest release"
+   ],
+   "text": "// no namespace or tool named \"latest release\"; searching instead\n\n// best matches for \"latest release\"\n// mcp__github\n// Repositories are owner/name.\n// Get the latest release of a repository. Drafts are left out.\ntools.mcp__github__get_release(args: { repo: string /* Repository, e.g. octo/cat */ }): Promise<{ content: { type: \"text\" | \"image\"; text?: string }[]; structuredContent?: { tag?: string; author?: {…} } }>;"
+  },
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "mcp__docs__search",
+      "description": "Search.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__blender",
+      "description": "Blender",
+      "pending": true
+     },
+     {
+      "name": "mcp__docs",
+      "pending": true
+     }
+    ]
+   },
+   "args": [
+    "mcp__blender"
+   ],
+   "text": "// mcp__blender (connecting: its tools are not listed yet; a call to one by name waits for it)"
+  },
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "mcp__docs__search",
+      "description": "Search.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__blender",
+      "description": "Blender",
+      "pending": true
+     },
+     {
+      "name": "mcp__docs",
+      "pending": true
+     }
+    ]
+   },
+   "args": [
+    {
+     "query": "search"
+    }
+   ],
+   "text": "// best matches for \"search\"\n// mcp__docs\n// Search.\ntools.mcp__docs__search(args: {}): Promise<string>;\n\n// not searched, still connecting: mcp__blender; look again in a later script, or call a tool by name"
+  }
+ ],
+ "sectionCases": [
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "read_notes",
+      "description": "Read notes.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "mcp__github__a",
+      "description": "GitHub a.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__b",
+      "description": "GitHub b.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__c",
+      "description": "GitHub c.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__docs__search",
+      "description": "Search docs.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     },
+     {
+      "name": "mcp__docs__long",
+      "description": "Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long ",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub server",
+      "instructions": "Long usage guide."
+     },
+     {
+      "name": "mcp__docs"
+     }
+    ]
+   },
+   "budget": 0,
+   "inline": [],
+   "text": "Tools scripts can call: read_notes\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__docs\n- mcp__github: GitHub server"
+  },
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "read_notes",
+      "description": "Read notes.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "mcp__github__a",
+      "description": "GitHub a.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__b",
+      "description": "GitHub b.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__c",
+      "description": "GitHub c.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__docs__search",
+      "description": "Search docs.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     },
+     {
+      "name": "mcp__docs__long",
+      "description": "Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long ",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub server",
+      "instructions": "Long usage guide."
+     },
+     {
+      "name": "mcp__docs"
+     }
+    ]
+   },
+   "budget": 170,
+   "inline": [],
+   "text": "\n### `read_notes`\nRead notes.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { read_notes(args: { [key: string]: unknown; }): Promise<string>; };\n```\n\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__docs\n\n### `mcp__docs__search`\nSearch docs.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__docs__search(args: { [key: string]: unknown; }): Promise<string>; };\n```\n\n- mcp__github: GitHub server\n\n### `mcp__github__a`\nGitHub a.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__github__a(args: { [key: string]: unknown; }): Promise<string>; };\n```\n\n\n### `mcp__github__b`\nGitHub b.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__github__b(args: { [key: string]: unknown; }): Promise<string>; };\n```\n"
+  },
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "read_notes",
+      "description": "Read notes.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "mcp__github__a",
+      "description": "GitHub a.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__b",
+      "description": "GitHub b.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__github__c",
+      "description": "GitHub c.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__github"
+     },
+     {
+      "name": "mcp__docs__search",
+      "description": "Search docs.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     },
+     {
+      "name": "mcp__docs__long",
+      "description": "Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long ",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub server",
+      "instructions": "Long usage guide."
+     },
+     {
+      "name": "mcp__docs"
+     }
+    ]
+   },
+   "budget": 0,
+   "inline": [
+    "mcp__docs__long"
+   ],
+   "text": "Tools scripts can call: read_notes\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__docs\n\n### `mcp__docs__long`\nLong Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long Long\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__docs__long(args: { [key: string]: unknown; }): Promise<string>; };\n```\n\n- mcp__github: GitHub server"
+  },
+  {
+   "catalog": {
+    "tools": [
+     {
+      "name": "mcp__docs__search",
+      "description": "Search.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {}
+      },
+      "outputSchema": {
+       "type": "string"
+      },
+      "namespace": "mcp__docs"
+     }
+    ],
+    "namespaces": [
+     {
+      "name": "mcp__blender",
+      "description": "Blender",
+      "pending": true
+     },
+     {
+      "name": "mcp__docs",
+      "pending": true
+     }
+    ]
+   },
+   "budget": 0,
+   "inline": [],
+   "text": "Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__blender (connecting: its tools are not listed yet; a call to one by name waits for it): Blender\n- mcp__docs"
+  },
+  {
+   "catalog": {
+    "tools": [],
+    "namespaces": []
+   },
+   "budget": 1000,
+   "inline": [],
+   "text": null
+  }
+ ],
+ "offeredCases": [
+  {
+   "tools": [
+    {
+     "name": "read",
+     "outputSchema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "bash",
+     "outputSchema": {
+      "type": "object",
+      "properties": {
+       "output": {
+        "type": "string"
+       },
+       "exitCode": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "output",
+       "exitCode"
+      ]
+     }
+    },
+    {
+     "name": "mcp__billing__list_invoices",
+     "outputSchema": {
+      "type": "object",
+      "properties": {
+       "content": {
+        "type": "array",
+        "items": {
+         "title": "McpContent",
+         "type": "object",
+         "properties": {
+          "type": {
+           "enum": [
+            "text",
+            "image"
+           ]
+          },
+          "text": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "type"
+         ]
+        }
+       },
+       "structuredContent": {}
+      },
+      "required": [
+       "content"
+      ]
+     }
+    },
+    {
+     "name": "mcp__dev-radius__search",
+     "outputSchema": {
+      "type": "object",
+      "properties": {
+       "content": {
+        "type": "array",
+        "items": {
+         "title": "McpContent",
+         "type": "object",
+         "properties": {
+          "type": {
+           "enum": [
+            "text",
+            "image"
+           ]
+          },
+          "text": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "type"
+         ]
+        }
+       },
+       "structuredContent": {}
+      },
+      "required": [
+       "content"
+      ]
+     }
+    }
+   ],
+   "text": "In scripts, the tools you are offered resolve to text, except: `tools.bash()` to `{ output, exitCode }`; `tools.mcp__billing__list_invoices()`, `tools.mcp__dev_radius__search()` to `{ content, structuredContent? }`."
+  },
+  {
+   "tools": [
+    {
+     "name": "edit",
+     "outputSchema": {
+      "type": "string"
+     }
+    }
+   ],
+   "text": null
+  },
+  {
+   "tools": [],
+   "text": null
+  }
+ ],
+ "searchCases": [
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "query": "drafts",
+   "limit": 8,
+   "within": [
+    "mcp__github"
+   ],
+   "names": [
+    "mcp__github__get_release"
+   ]
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "query": "owner name",
+   "limit": 8,
+   "within": [
+    "mcp__github"
+   ],
+   "names": []
+  },
+  {
+   "catalog": {
+    "namespaces": [
+     {
+      "name": "mcp__github",
+      "description": "GitHub",
+      "instructions": "Repositories are owner/name."
+     },
+     {
+      "name": "billing",
+      "description": "Invoices",
+      "aliases": [
+       "money"
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "mcp__github__get_release",
+      "namespace": "mcp__github",
+      "description": "Get the latest release of a repository. Drafts are left out.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string",
+         "description": "Repository, e.g. octo/cat."
+        }
+       },
+       "required": [
+        "repo"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {
+         "type": "object",
+         "properties": {
+          "tag": {
+           "type": "string"
+          },
+          "author": {
+           "type": "object",
+           "properties": {
+            "login": {
+             "type": "string"
+            }
+           }
+          }
+         }
+        }
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "mcp__github__list_issues",
+      "namespace": "mcp__github",
+      "description": "List issues of a repository.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "repo": {
+         "type": "string"
+        },
+        "state": {
+         "enum": [
+          "open",
+          "closed"
+         ]
+        }
+       }
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "content": {
+         "type": "array",
+         "items": {
+          "title": "McpContent",
+          "type": "object",
+          "properties": {
+           "type": {
+            "enum": [
+             "text",
+             "image"
+            ]
+           },
+           "text": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "type"
+          ]
+         }
+        },
+        "structuredContent": {}
+       },
+       "required": [
+        "content"
+       ]
+      }
+     },
+     {
+      "name": "list_invoices",
+      "namespace": "billing",
+      "description": "List invoices of an account.\nPages hold 10; pass next_cursor for the next page.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "account": {
+         "type": "string",
+         "description": "Account slug"
+        }
+       },
+       "required": [
+        "account"
+       ]
+      },
+      "outputSchema": {
+       "type": "object",
+       "properties": {
+        "amount": {
+         "type": "integer",
+         "description": "Cents"
+        }
+       }
+      }
+     },
+     {
+      "name": "read",
+      "description": "Read a file.",
+      "inputSchema": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "query": "repository issues release invoices file",
+   "limit": 8,
+   "within": null,
+   "names": [
+    "mcp__github__list_issues",
+    "mcp__github__get_release",
+    "list_invoices",
+    "read"
+   ]
   }
  ]
 }

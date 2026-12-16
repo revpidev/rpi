@@ -107,10 +107,10 @@ crates/rpi-codemode/src/runtime/worker.rs@packages/codemode/src/runtime/vm.ts@vm
 crates/rpi-codemode/src/runtime/worker.rs@packages/codemode/src/runtime/vm.ts@vm.ts:254-296@const bridge = vm.newFunction
 crates/rpi-codemode/src/quickjs.rs@packages/codemode/src/runtime/vm.ts@vm.ts:147-151@function describeException
 # V111-00: ToolSearchMatch was removed in v1.10.0 (tool_search uses searchCatalog; V111-03 takes over)
-crates/rpi/src/extensions/tool_search.rs@packages/codemode/src/ranking.ts@ranking.ts:120-142@const STOP_WORDS
-crates/rpi/src/extensions/tool_search.rs@packages/codemode/src/ranking.ts@ranking.ts:163-168@function stem
-crates/rpi/src/extensions/tool_search.rs@packages/codemode/src/ranking.ts@ranking.ts:145-160@export function tokenize
-crates/rpi/src/extensions/tool_search.rs@packages/codemode/src/ranking.ts@ranking.ts:206-227@function schemaText
+crates/rpi-codemode/src/ranking.rs@packages/codemode/src/ranking.ts@ranking.ts:120-142@const STOP_WORDS
+crates/rpi-codemode/src/ranking.rs@packages/codemode/src/ranking.ts@ranking.ts:163-168@function stem
+crates/rpi-codemode/src/ranking.rs@packages/codemode/src/ranking.ts@ranking.ts:145-160@export function tokenize
+crates/rpi-codemode/src/ranking.rs@packages/codemode/src/ranking.ts@ranking.ts:206-227@function schemaText
 # V111-00: createToolSearchDocument was removed in v1.10.0 (toolSearchText/indexDocument in ranking.ts; V111-03 takes over)
 # V111-00: Bm25Ranker was removed in v1.10.0 (rankDocuments in ranking.ts; V111-03 takes over)
 crates/rpi/src/extensions/tool_search.rs@packages/coding-agent/src/extensions/tool-search/tool.ts@tool.ts:20-25@export const toolSearchSchema
@@ -119,7 +119,7 @@ crates/rpi/src/extensions/tool_search.rs@packages/coding-agent/src/extensions/to
 crates/rpi/src/extensions/tool_search.rs@packages/coding-agent/src/extensions/tool-search/tool.ts@tool.ts:90@export const TOOL_SEARCH_DESCRIPTION
 crates/rpi/src/extensions/tool_search.rs@packages/coding-agent/src/extensions/tool-search/tool.ts@tool.ts:92-118@export function createToolSearchToolDefinition
 crates/rpi/src/extensions/tool_search.rs@packages/coding-agent/src/extensions/tool-search/tool.ts@tool.ts:105@async execute\(_toolCallId
-crates/rpi/src/extensions/codemode/description.rs@packages/codemode/src/discovery.ts@discovery.ts:77@const CHARS_PER_TOKEN = 4
+crates/rpi-codemode/src/discovery.rs@packages/codemode/src/discovery.ts@discovery.ts:77@const CHARS_PER_TOKEN = 4
 crates/rpi/src/extensions/codemode/description.rs@packages/coding-agent/src/extensions/codemode/tool.ts@tool.ts:134@export const CODEMODE_DOCS_PATH
 # V111-00: describeGlobals was removed in v1.10.0 (CODEMODE_DESCRIPTION in discovery.ts; V111-03 takes over)
 # V111-00: CodemodeDescriptionOptions was removed in v1.10.0 (codemodeSection in discovery.ts; V111-03 takes over)

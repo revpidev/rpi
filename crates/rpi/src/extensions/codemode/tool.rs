@@ -1,5 +1,6 @@
 //! The `codemode` tool definition and its `prepareLoadout` hook. Port of
-//! `packages/coding-agent/src/extensions/codemode/tool.ts` @ b4afdddf.
+//! `packages/coding-agent/src/extensions/codemode/tool.ts` @ Pi v1.10.0
+//! (23b38e60).
 //!
 //! The tool is registered inactive (`exposure: model-only`,
 //! `defaultActive: false`); enabling it is the `defaultTools`/`--tools`
@@ -15,9 +16,7 @@ use rpi_ext_host::types::{
 };
 use serde_json::{Value, json};
 
-use crate::extensions::codemode::description::{
-    CodemodeDescriptionOptions, create_codemode_description, describe_script_call,
-};
+use crate::extensions::codemode::description::{describe_script_call, describe_scripts};
 use crate::extensions::codemode::execute::{CodemodeToolOptions, execute_codemode};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
@@ -26,8 +25,9 @@ pub const CODEMODE_TOOL_NAME: &str = "codemode";
 /// (`CODEMODE_STORE_ENTRY_TYPE`).
 pub const CODEMODE_STORE_ENTRY_TYPE: &str = "codemode-store";
 
-/// Default for `inlineBudget`, in estimated tokens.
-pub const DEFAULT_CODEMODE_INLINE_BUDGET: usize = 3000;
+/// Default for `inlineBudget`, in estimated tokens (`SETTINGS_DEFAULTS.codemode.inlineBudget`
+/// at Pi v1.10.0: 0).
+pub const DEFAULT_CODEMODE_INLINE_BUDGET: usize = 0;
 
 /// `codemode.mode` / `codemode.inlineBudget` types (settings-schema.ts:508 at Pi v1.10.0).
 /// The key registration/validation lives in the settings manager (V16-13
@@ -142,7 +142,7 @@ pub fn to_codemode_declaration(
 }
 
 /// Tools a script may call: every given tool except the codemode tool
-/// itself (tool.ts:162-164 at Pi v1.10.0).
+/// itself (`getCodemodeCallableTools`, tool.ts:162-164 at Pi v1.10.0).
 pub fn get_codemode_callable_tools(tools: &[ToolInfo]) -> Vec<ToolInfo> {
     tools
         .iter()
@@ -184,94 +184,54 @@ fn loadout_tool_info(entry: &rpi_ext_host::types::ToolLoadoutEntry) -> ToolInfo 
 }
 
 /// How the codemode tool presents tools that are both declared and callable
-/// from scripts (`prepareCodemodeLoadout`, tool.ts:222-242 at Pi v1.10.0).
+/// from scripts (`prepareCodemodeLoadout`, tool.ts:222-242 at Pi v1.10.0):
+/// - `on`: the descriptions of those that do not resolve to their text say
+///   how scripts call them and what the call resolves to;
+/// - `only`: requests leave out the declarations of active `direct` tools the
+///   last `codemode` section listed.
 fn prepare_codemode_loadout(
     loadout: &ToolLoadout,
     options: &CodemodeToolOptions,
 ) -> ToolLoadoutChanges {
     let mode = (options.get_mode)();
-    let is_direct = |name: &str| loadout.get_exposure(name) == ToolExposure::Direct;
-    let callable: Vec<ToolInfo> = loadout
+    let callable_names: HashSet<&str> = loadout
         .callable
         .iter()
-        .map(loadout_tool_info)
-        .filter(|tool| tool.name != CODEMODE_TOOL_NAME)
+        .map(|tool| tool.name.as_str())
+        .filter(|name| *name != CODEMODE_TOOL_NAME)
         .collect();
-    let callable_names: HashSet<&str> = callable.iter().map(|tool| tool.name.as_str()).collect();
-    let mut descriptions: HashMap<String, String> = HashMap::new();
-    if mode == CodemodeMode::On {
-        for tool in &loadout.declared {
-            if callable_names.contains(tool.name.as_str()) {
-                let info = loadout_tool_info(tool);
-                descriptions.insert(tool.name.clone(), describe_script_call(&info));
-            }
-        }
-    }
-    let listed: Vec<ToolInfo> = if mode == CodemodeMode::Only {
-        callable.clone()
-    } else {
-        callable
-            .iter()
-            .filter(|tool| !is_direct(&tool.name))
-            .cloned()
-            .collect()
-    };
-    let mut namespaces: HashMap<String, ToolNamespace> = HashMap::new();
-    for tool in &listed {
-        if let Some(namespace) = loadout.get_namespace(&tool.name) {
-            namespaces.insert(tool.name.clone(), namespace.clone());
-        }
-    }
-    let deferred: HashSet<String> = listed
-        .iter()
-        .filter(|tool| loadout.get_exposure(&tool.name) == ToolExposure::Deferred)
-        .map(|tool| tool.name.clone())
-        .collect();
-    // Prompt guidelines of each listed tool (`getPromptGuidelines`, #10343):
-    // the system prompt only has them for declared tools.
-    let guidelines: HashMap<String, Vec<String>> = listed
-        .iter()
-        .map(|tool| {
-            (
-                tool.name.clone(),
-                loadout.get_prompt_guidelines(&tool.name).to_vec(),
-            )
-        })
-        .collect();
-    descriptions.insert(
-        CODEMODE_TOOL_NAME.to_owned(),
-        create_codemode_description(
-            &listed,
-            &CodemodeDescriptionOptions {
-                models: options.models,
-                namespaces,
-                deferred,
-                guidelines,
-                inline_budget: Some(
-                    (options.get_inline_budget)()
-                        .map(|budget| budget as usize)
-                        .unwrap_or(DEFAULT_CODEMODE_INLINE_BUDGET),
-                ),
-            },
-        ),
-    );
-    let declared_names: HashSet<&str> = loadout
+    let declared: Vec<&rpi_ext_host::types::ToolLoadoutEntry> = loadout
         .declared
         .iter()
-        .map(|tool| tool.name.as_str())
+        .filter(|tool| callable_names.contains(tool.name.as_str()))
         .collect();
-    let hidden_declarations = if mode == CodemodeMode::Only {
-        callable
+    if mode == CodemodeMode::Only {
+        let listed = (options.get_listed_tools)();
+        let hidden: Vec<String> = declared
             .iter()
-            .filter(|tool| is_direct(&tool.name) && declared_names.contains(tool.name.as_str()))
+            .filter(|tool| {
+                loadout.get_exposure(&tool.name) == ToolExposure::Direct
+                    && listed
+                        .as_ref()
+                        .is_none_or(|listed| listed.contains(&tool.name))
+            })
             .map(|tool| tool.name.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .collect();
+        return ToolLoadoutChanges {
+            descriptions: None,
+            hidden_declarations: Some(hidden),
+        };
+    }
+    let mut descriptions: HashMap<String, String> = HashMap::new();
+    for tool in declared {
+        let info = loadout_tool_info(tool);
+        if let Some(description) = describe_script_call(&info) {
+            descriptions.insert(tool.name.clone(), description);
+        }
+    }
     ToolLoadoutChanges {
         descriptions: Some(descriptions),
-        hidden_declarations: Some(hidden_declarations),
+        hidden_declarations: None,
     }
 }
 
@@ -287,92 +247,21 @@ pub fn codemode_schema() -> Value {
     })
 }
 
-/// Whether `needle` appears as a whole JavaScript identifier (`\b` with the
-/// ASCII `\w` class), so `ALL_TOOLSX` does not count as `ALL_TOOLS`.
-fn contains_identifier_word(code: &str, needle: &str) -> bool {
-    let is_word = |character: char| character.is_ascii_alphanumeric() || character == '_';
-    let mut offset = 0;
-    while let Some(index) = code[offset..].find(needle) {
-        let start = offset + index;
-        let before = code[..start].chars().next_back();
-        let after = code[start + needle.len()..].chars().next();
-        if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
-            return true;
-        }
-        offset = start + needle.len();
-    }
-    false
+/// `reachesTools: () => []` (tool.ts:255 at Pi v1.10.0): a script waits for
+/// the tools it calls through pending namespaces itself, so nothing has to be
+/// registered before it starts. BREAKING from v0.1.10 (word-list reach).
+pub(crate) fn codemode_reaches_tools() -> rpi_ext_host::types::ReachesToolsFn {
+    Arc::new(|_| serde_json::Value::Array(Vec::new()))
 }
 
 /// `createCodemodeToolDefinition` (tool.ts:244-267 at Pi v1.10.0).
-/// `getScriptReach` (codemode/tool.ts:416-419 @ b4afdddf; removed in v1.10.0 —
-/// reachesTools returns [] and V111-03 takes over): a script that
-/// uses a discovery global reaches every tool; otherwise its identifier
-/// words may name tools/namespaces (the MCP wait matches a namespace
-/// contained in a word).
-pub(crate) fn codemode_reaches_tools() -> rpi_ext_host::types::ReachesToolsFn {
-    Arc::new(|input| {
-        let code = input
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if [
-            "searchTools",
-            "describeNamespace",
-            "describeTool",
-            "ALL_TOOLS",
-        ]
-        .iter()
-        .any(|needle| contains_identifier_word(code, needle))
-        {
-            return serde_json::Value::String("all".to_owned());
-        }
-        let mut words: Vec<String> = Vec::new();
-        let mut current = String::new();
-        for ch in code.chars() {
-            // `code.match(/\w+/g)` upstream: ASCII word characters only.
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                current.push(ch);
-            } else if !current.is_empty() {
-                if !words.contains(&current) {
-                    words.push(current.clone());
-                }
-                current.clear();
-            }
-        }
-        if !current.is_empty() && !words.contains(&current) {
-            words.push(current);
-        }
-        serde_json::Value::Array(words.into_iter().map(serde_json::Value::String).collect())
-    })
-}
-
-pub fn create_codemode_tool_definition(
-    api: ExtensionApi,
-    model_runtime: Arc<crate::core::model_runtime::ModelRuntime>,
-    settings: CodemodeSettingsFn,
-) -> ToolDefinition {
-    let options = CodemodeToolOptions {
-        api,
-        model_runtime,
-        models: true,
-        get_mode: Arc::new({
-            let settings = settings.clone();
-            move || settings().mode
-        }),
-        get_inline_budget: Arc::new(move || settings().inline_budget),
-    };
+pub fn create_codemode_tool_definition(options: CodemodeToolOptions) -> ToolDefinition {
     let prepare = options.clone();
     let execute = options.clone();
     ToolDefinition {
         name: CODEMODE_TOOL_NAME.to_owned(),
         label: CODEMODE_TOOL_NAME.to_owned(),
-        // Replaced with the declarations of the callable tools when the tool
-        // is activated.
-        description: create_codemode_description(&[], &CodemodeDescriptionOptions {
-            models: true,
-            ..Default::default()
-        }),
+        description: describe_scripts(options.models),
         prompt_snippet: Some("Run JavaScript that calls other tools".to_owned()),
         prompt_guidelines: Some(vec![
             "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.".to_owned(),
@@ -394,10 +283,12 @@ pub fn create_codemode_tool_definition(
         render_shell: None,
         prepare_arguments: None,
         execution_mode: None,
-        execute: Arc::new(move |request: ToolExecuteRequest, ctx: rpi_ext_host::api::ExtensionContext| {
-            let options = execute.clone();
-            Box::pin(async move { execute_codemode(request, ctx, options).await })
-        }),
+        execute: Arc::new(
+            move |request: ToolExecuteRequest, ctx: rpi_ext_host::api::ExtensionContext| {
+                let options = execute.clone();
+                Box::pin(async move { execute_codemode(request, ctx, options).await })
+            },
+        ),
         render_call: None,
         render_result: None,
     }
@@ -433,60 +324,17 @@ mod tests {
             other => panic!("expected grammar config, got {other:?}"),
         }
     }
-}
-
-#[cfg(test)]
-mod reachability_tests {
-    use super::*;
 
     #[test]
-    fn discovery_scripts_reach_every_tool_and_plain_scripts_return_words() {
+    fn reaches_tools_returns_an_empty_array() {
         let reaches = codemode_reaches_tools();
         assert_eq!(
-            reaches(&json!({"code": "return tools.searchTools('x')"})),
-            json!("all")
-        );
-        assert_eq!(
-            reaches(&json!({"code": "return tools.describeNamespace('docs')"})),
-            json!("all")
-        );
-        assert_eq!(
             reaches(&json!({"code": "return ALL_TOOLS.length"})),
-            json!("all")
+            json!([])
         );
-        // Only whole identifiers count, and `listTools` is not a discovery
-        // global upstream.
-        assert_ne!(
-            reaches(&json!({"code": "const ALL_TOOLSX = 1; return listTools"})),
-            json!("all")
-        );
-        // The fallback splitter is `\w+`: a hyphen and non-ASCII letters do
-        // not join an identifier.
-        let words = reaches(&json!({"code": "return tools.mcp__docs-server.get"}));
-        let words = words.as_array().expect("word list");
-        assert!(
-            !words
-                .iter()
-                .any(|word| word.as_str() == Some("mcp__docs-server")),
-            "{words:?}"
-        );
-        let words = reaches(&json!({"code": "const café = 1"}));
-        assert!(
-            !words
-                .as_array()
-                .expect("word list")
-                .iter()
-                .any(|word| word.as_str() == Some("café")),
-            "{words}"
-        );
-        let words = reaches(&json!({"code": "await tools.mcp__docs__search({})"}));
-        assert!(
-            words
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|word| word.as_str() == Some("mcp__docs__search")),
-            "{words}"
+        assert_eq!(
+            reaches(&json!({"code": "await tools.mcp__docs__search({})"})),
+            json!([])
         );
     }
 }

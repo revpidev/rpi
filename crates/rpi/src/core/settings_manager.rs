@@ -378,9 +378,8 @@ pub enum CodemodeMode {
 #[serde(rename_all = "camelCase", default)]
 pub struct CodemodeSettings {
     pub mode: CodemodeMode,
-    /// Estimated tokens (characters / 4) the codemode description may spend
-    /// on tool declarations; `None` = unset (the consumer applies the 3000
-    /// default).
+    /// Estimated tokens (characters / 4) the codemode section may spend on
+    /// tool declarations; `None` = unset (the consumer applies the 0 default).
     #[serde(deserialize_with = "deserialize_u64_option")]
     pub inline_budget: Option<u64>,
 }
@@ -3790,18 +3789,18 @@ mod tests {
         let mut manager = create(&dirs);
         manager.set_codemode_settings(&CodemodeSettings {
             mode: CodemodeMode::Only,
-            inline_budget: Some(3000),
+            inline_budget: Some(100),
         });
         assert_eq!(read_json(&global_path(&dirs))["codemode"]["mode"], "only");
         assert_eq!(
             read_json(&global_path(&dirs))["codemode"]["inlineBudget"],
-            3000
+            100
         );
         assert_eq!(
             manager.get_codemode_settings(),
             CodemodeSettings {
                 mode: CodemodeMode::Only,
-                inline_budget: Some(3000)
+                inline_budget: Some(100)
             }
         );
     }

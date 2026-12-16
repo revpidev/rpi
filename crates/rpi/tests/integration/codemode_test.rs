@@ -3,6 +3,7 @@
 //! @ b4afdddf.
 
 use base64::Engine as _;
+use futures::FutureExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -177,6 +178,14 @@ async fn session_fixture(initial_mode: CodemodeMode) -> Fixture {
 /// Fixture with the built-in `read` tool registered (FR-B: codemode's
 /// `tools.read()` resolves image files to image blocks).
 async fn session_fixture_with(initial_mode: CodemodeMode, include_read: bool) -> Fixture {
+    session_fixture_with_extensions(initial_mode, include_read, Vec::new()).await
+}
+
+async fn session_fixture_with_extensions(
+    initial_mode: CodemodeMode,
+    include_read: bool,
+    extra_extensions: Vec<InlineExtension>,
+) -> Fixture {
     let tmp = TempDir::new();
     let cwd = tmp.path().join("cwd");
     let agent_dir = tmp.path().join("agent");
@@ -246,11 +255,15 @@ async fn session_fixture_with(initial_mode: CodemodeMode, include_read: bool) ->
                 "builtin:codemode".to_owned(),
                 "builtin:tool-search".to_owned(),
             ],
-            vec![
-                rpi::extensions::codemode::inline_extension(settings_fn, model_runtime.clone()),
-                rpi::extensions::tool_search::inline_extension(),
-                tools_extension(),
-            ],
+            {
+                let mut extensions = vec![
+                    rpi::extensions::codemode::inline_extension(settings_fn, model_runtime.clone()),
+                    rpi::extensions::tool_search::inline_extension(),
+                    tools_extension(),
+                ];
+                extensions.extend(extra_extensions);
+                extensions
+            },
             false,
             false,
         )
@@ -415,10 +428,15 @@ async fn runs_nested_calls_in_parallel_and_returns_only_the_script_result() {
 async fn presents_callable_tools_per_codemode_mode() {
     let fixture = session_fixture(CodemodeMode::On).await;
     let requests: Arc<Mutex<CapturedTools>> = Arc::new(Mutex::new(Vec::new()));
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let requests_for_first = requests.clone();
+    let prompts_for_first = prompts.clone();
     fixture.provider.set_responses(vec![
         FauxResponseStep::Factory(Box::new(move |context, _options, _state, _model| {
             let tools = rpi_ai::utils::transcript::get_current_tools(&context.messages);
+            prompts_for_first.lock().unwrap().push(
+                rpi_ai::utils::transcript::get_current_system_prompt(&context.messages),
+            );
             requests_for_first.lock().unwrap().push(
                 tools
                     .iter()
@@ -445,13 +463,20 @@ async fn presents_callable_tools_per_codemode_mode() {
             .map(|(_, description)| description.clone())
             .unwrap_or_default()
     };
+    // on: declared tools that resolve to a value say how scripts call them,
+    // those that resolve to their text say nothing.
     let echo = description("echo");
+    assert_eq!(echo, "Echo text back.\n\nSecond paragraph.");
+    let stats = description("stats");
     assert!(
-        echo.contains("Codemode: `tools.echo(args)` resolves to a string."),
-        "{echo}"
+        stats.contains("Codemode: `tools.stats(args)` resolves to `{ files, names }`."),
+        "{stats}"
     );
-    assert!(!echo.contains("codemode tool declaration:"), "{echo}");
     let codemode = description("codemode");
+    assert!(
+        codemode.starts_with("Run JavaScript in a sandbox:"),
+        "{codemode}"
+    );
     assert!(!codemode.contains("### `echo`"), "{codemode}");
 
     // only: codemode lists echo, which stays active but is left out of requests.
@@ -462,9 +487,13 @@ async fn presents_callable_tools_per_codemode_mode() {
         "stats".to_owned(),
     ]);
     let requests_for_second = requests.clone();
+    let prompts_for_second = prompts.clone();
     fixture.provider.set_responses(vec![
         FauxResponseStep::Factory(Box::new(move |context, _options, _state, _model| {
             let tools = rpi_ai::utils::transcript::get_current_tools(&context.messages);
+            prompts_for_second.lock().unwrap().push(
+                rpi_ai::utils::transcript::get_current_system_prompt(&context.messages),
+            );
             requests_for_second.lock().unwrap().push(
                 tools
                     .iter()
@@ -492,7 +521,14 @@ async fn presents_callable_tools_per_codemode_mode() {
         .find(|(name, _)| name == "codemode")
         .map(|(_, description)| description.clone())
         .expect("codemode description");
-    assert!(codemode.contains("### `echo`"), "{codemode}");
+    assert!(
+        codemode.starts_with("Run JavaScript in a sandbox:"),
+        "{codemode}"
+    );
+    let only_prompt = prompts.lock().unwrap()[1].clone();
+    assert!(only_prompt.contains("<codemode>"), "{only_prompt}");
+    assert!(only_prompt.contains("### `echo`"), "{only_prompt}");
+    assert!(only_prompt.contains("### `stats`"), "{only_prompt}");
 }
 
 #[tokio::test]
@@ -913,23 +949,26 @@ async fn hidden_tool_guidelines_move_into_the_codemode_description() {
         !tools.iter().any(|(name, _)| name == "read"),
         "hidden declaration left out: {tools:?}"
     );
-    // The snippet and guideline leave the system prompt.
-    assert!(!prompt.contains("- read: "), "{prompt}");
+    // The snippet and guideline leave the tools list and the rules; the
+    // `codemode` system prompt section carries the guideline with the
+    // declaration instead.
+    assert!(!prompt.contains("\n- read: "), "{prompt}");
+    assert!(prompt.contains("<codemode>"), "{prompt}");
+    assert!(prompt.contains("### `read`"), "{prompt}");
     assert!(
-        !prompt.contains("Use read to examine files instead of cat or sed."),
+        prompt.contains("- Use read to examine files instead of cat or sed."),
         "{prompt}"
     );
-    // The codemode description carries the guideline with the declaration.
     let codemode = tools
         .iter()
         .find(|(name, _)| name == "codemode")
         .map(|(_, description)| description)
         .expect("codemode declaration");
-    assert!(codemode.contains("### `read`"), "{codemode}");
     assert!(
-        codemode.contains("- Use read to examine files instead of cat or sed."),
+        codemode.starts_with("Run JavaScript in a sandbox:"),
         "{codemode}"
     );
+    assert!(!codemode.contains("### `read`"), "{codemode}");
 }
 
 /// #10343: `describeTool()` (and `ALL_TOOLS`) show each tool's prompt
@@ -941,6 +980,285 @@ async fn describe_tool_shows_prompt_guidelines() {
     assert_eq!(result.is_error, None, "{}", result_text(&result));
     assert!(
         result_text(&result).contains("- Echo exactly once."),
+        "{}",
+        result_text(&result)
+    );
+}
+
+/// A pending namespace whose `ready` settles when the `release_lab` tool runs,
+/// so tests can gate the wait deterministically.
+fn gated_pending_extension(
+    namespace: ext::ToolNamespace,
+    outcome: Result<(), String>,
+    tools: Vec<ext::ToolDefinition>,
+) -> InlineExtension {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let outcome = Arc::new(outcome);
+    InlineExtension::Anonymous(Arc::new(move |api: ExtensionApi| {
+        let namespace = namespace.clone();
+        let tx = tx.clone();
+        let rx = rx.clone();
+        let outcome = outcome.clone();
+        let tools = tools.clone();
+        Box::pin(async move {
+            let ready = async move {
+                let receiver = rx.lock().unwrap().take();
+                if let Some(rx) = receiver {
+                    let _ = rx.await;
+                }
+                (*outcome).clone()
+            }
+            .boxed()
+            .shared();
+            api.register_pending_namespace(namespace, ready)
+                .map_err(|error| error.to_string())?;
+            for tool in tools {
+                api.register_tool(tool).map_err(|error| error.to_string())?;
+            }
+            let mut release = extension_tool(
+                "release_lab",
+                "Settle the pending namespace.",
+                None,
+                Arc::new(move |_request, _ctx| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(text_result("released"))
+                    })
+                }),
+            );
+            release.exposure = ext::ToolExposure::Codemode;
+            api.register_tool(release)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        }) as _
+    }))
+}
+
+fn lab_namespace() -> ext::ToolNamespace {
+    ext::ToolNamespace {
+        name: "lab".to_owned(),
+        aliases: None,
+        description: Some("Lab tools".to_owned()),
+        instructions: None,
+    }
+}
+
+/// R2-K03 / R3-E02: a pending namespace lists as connecting in the `codemode`
+/// section, and a script call to its tool waits for it (`executePending`).
+#[tokio::test]
+async fn lists_a_pending_namespace_as_connecting_and_waits_for_its_tool() {
+    let (open_tx, open_rx) = tokio::sync::oneshot::channel::<()>();
+    let open_tx = Arc::new(Mutex::new(Some(open_tx)));
+    let open_rx = Arc::new(Mutex::new(Some(open_rx)));
+    let extension: InlineExtension =
+        InlineExtension::Anonymous(Arc::new(move |api: ExtensionApi| {
+            let lab = lab_namespace();
+            let open_tx = open_tx.clone();
+            let open_rx = open_rx.clone();
+            Box::pin(async move {
+                let ready = async move {
+                    let receiver = open_rx.lock().unwrap().take();
+                    if let Some(rx) = receiver {
+                        let _ = rx.await;
+                    }
+                    Ok(())
+                }
+                .boxed()
+                .shared();
+                api.register_pending_namespace(lab.clone(), ready)
+                    .map_err(|error| error.to_string())?;
+                let api_for_open = api.clone();
+                let lab_for_open = lab.clone();
+                let mut open_lab = extension_tool(
+                    "open_lab",
+                    "Register the lab's tools.",
+                    None,
+                    Arc::new(move |_request, _ctx| {
+                        let api = api_for_open.clone();
+                        let lab = lab_for_open.clone();
+                        let open_tx = open_tx.clone();
+                        Box::pin(async move {
+                            let mut echo = extension_tool(
+                                "lab__echo",
+                                "Echo from the lab.",
+                                None,
+                                Arc::new(|request, _ctx| {
+                                    Box::pin(async move {
+                                        let text = request
+                                            .params
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        Ok(text_result(&format!("echo: {text}")))
+                                    })
+                                }),
+                            );
+                            echo.exposure = ext::ToolExposure::Codemode;
+                            echo.namespace = Some(lab);
+                            api.register_tool(echo).map_err(|error| error.to_string())?;
+                            if let Some(tx) = open_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok(text_result("opened"))
+                        })
+                    }),
+                );
+                open_lab.exposure = ext::ToolExposure::Codemode;
+                api.register_tool(open_lab)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            }) as _
+        }));
+    let fixture = session_fixture_with_extensions(CodemodeMode::On, false, vec![extension]).await;
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prompts_for_factory = prompts.clone();
+    fixture.provider.set_responses(vec![
+        FauxResponseStep::Factory(Box::new(move |context, _options, _state, _model| {
+            prompts_for_factory
+                .lock()
+                .unwrap()
+                .push(rpi_ai::utils::transcript::get_current_system_prompt(
+                    &context.messages,
+                ));
+            let mut arguments = serde_json::Map::new();
+            arguments.insert(
+                "code".to_owned(),
+                Value::String(
+                    "const echoed = tools.lab.echo({ text: \"hi\" }); await tools.open_lab({}); return await echoed;"
+                        .to_owned(),
+                ),
+            );
+            faux_assistant_message(
+                FauxContent(vec![faux_tool_call("codemode", arguments, None)]),
+                FauxAssistantOptions {
+                    stop_reason: Some(rpi_ai::types::StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )
+        })),
+        FauxResponseStep::Message(Box::new(faux_assistant_message(
+            faux_text("done"),
+            FauxAssistantOptions::default(),
+        ))),
+    ]);
+    fixture
+        .session
+        .prompt("go", Default::default())
+        .await
+        .expect("prompt");
+    let prompt = prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("<codemode>"), "{prompt}");
+    assert!(
+        prompt.contains(
+            "- lab (connecting: its tools are not listed yet; a call to one by name waits for it): Lab tools"
+        ),
+        "{prompt}"
+    );
+    let result = codemode_result(&fixture.session);
+    assert_eq!(result.is_error, None, "{}", result_text(&result));
+    assert_eq!(
+        result_text(&result)
+            .split_once("Output:\n")
+            .expect("header")
+            .1
+            .trim_start_matches('\n'),
+        "echo: hi"
+    );
+    let calls = result.details["calls"].as_array().expect("calls");
+    let statuses: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|call| {
+            (
+                call["name"].as_str().unwrap_or_default(),
+                call["status"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(statuses, vec![("lab__echo", "ok"), ("open_lab", "ok")]);
+}
+
+#[tokio::test]
+async fn a_pending_namespaces_failed_connection_is_reported_by_the_call() {
+    let fixture = session_fixture_with_extensions(
+        CodemodeMode::On,
+        false,
+        vec![gated_pending_extension(
+            lab_namespace(),
+            Err("boom".to_owned()),
+            Vec::new(),
+        )],
+    )
+    .await;
+    let result = run(
+        &fixture,
+        "const pending = tools.lab.echo({}); await tools.release_lab({}); return await pending;",
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        result_text(&result)
+            .contains("Tool \"lab__echo\" is not available: lab failed to connect: boom"),
+        "{}",
+        result_text(&result)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_namespace_without_tools_says_so() {
+    let fixture = session_fixture_with_extensions(
+        CodemodeMode::On,
+        false,
+        vec![gated_pending_extension(lab_namespace(), Ok(()), Vec::new())],
+    )
+    .await;
+    let result = run(
+        &fixture,
+        "const pending = tools.lab.echo({}); await tools.release_lab({}); return await pending;",
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        result_text(&result).contains("Tool \"lab__echo\" is not available: lab has no tools"),
+        "{}",
+        result_text(&result)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_namespace_lists_its_tools_when_the_name_is_missing() {
+    let mut other = extension_tool(
+        "lab__other",
+        "Another lab tool.",
+        None,
+        Arc::new(|_request, _ctx| Box::pin(async move { Ok(text_result("other")) })),
+    );
+    other.exposure = ext::ToolExposure::Codemode;
+    other.namespace = Some(lab_namespace());
+    let fixture = session_fixture_with_extensions(
+        CodemodeMode::On,
+        false,
+        vec![gated_pending_extension(
+            lab_namespace(),
+            Ok(()),
+            vec![other],
+        )],
+    )
+    .await;
+    let result = run(
+        &fixture,
+        "const pending = tools.lab.missing({}); await tools.release_lab({}); return await pending;",
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(
+        result_text(&result).contains(
+            "Tool \"lab__missing\" is not available: lab has no such tool. Its tools: lab__other"
+        ),
         "{}",
         result_text(&result)
     );

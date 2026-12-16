@@ -1,15 +1,16 @@
-//! Byte-parity tests for the model-visible codemode description
-//! (V16-07 FR-H R1 hard-parity surface). The expected strings are generated
-//! from the pinned upstream (`external/pi` @ 4a080252f) — see
-//! `tests/fixtures/README.md`.
+//! Byte-parity tests for the model-visible codemode description, prompt
+//! section and discovery answers (R2-K02/K03 hard-parity surface). The
+//! expected strings are generated from the pinned upstream (`external/pi` @
+//! Pi v1.10.0, 23b38e60) — see `tests/fixtures/README.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use rpi::extensions::codemode::description::{
-    CodemodeDescriptionOptions, create_codemode_description, describe_script_call,
-};
+use rpi::extensions::codemode::description::{describe_script_call, describe_scripts};
 use rpi::extensions::codemode::tool::ToolInfo;
-use rpi_ext_host::types::ToolNamespace;
+use rpi_codemode::discovery::{
+    DiscoveryCatalog, DiscoveryTool, codemode_section, discover, offered_tools_line, search_catalog,
+};
+use rpi_ext_host::types::ToolExposure;
 use serde_json::Value;
 
 fn tool_info(value: &Value) -> ToolInfo {
@@ -29,7 +30,7 @@ fn tool_info(value: &Value) -> ToolInfo {
             .get("outputSchema")
             .filter(|value| !value.is_null())
             .cloned(),
-        exposure: rpi_ext_host::types::ToolExposure::Direct,
+        exposure: ToolExposure::Direct,
         namespace: None,
         prompt_guidelines: Vec::new(),
     }
@@ -58,8 +59,12 @@ impl Drop for PackageDirGuard {
     }
 }
 
+fn catalog_from(value: &Value) -> DiscoveryCatalog {
+    serde_json::from_value(value.clone()).expect("catalog parses")
+}
+
 #[test]
-fn description_and_script_call_text_match_upstream_byte_for_byte() {
+fn codemode_description_and_script_call_text_match_upstream_byte_for_byte() {
     // Both sides render `<packageDir>/docs/codemode.md`; the fixture was
     // generated with this directory.
     let _pkg_dir = PackageDirGuard::set("/tmp/rpi-codemode-docs");
@@ -67,104 +72,127 @@ fn description_and_script_call_text_match_upstream_byte_for_byte() {
         serde_json::from_str(include_str!("../fixtures/codemode-description.json"))
             .expect("fixture parses");
 
-    for case in fixture["cases"].as_array().expect("cases") {
-        let name = case["name"].as_str().expect("case name");
-        let tools: Vec<ToolInfo> = case["tools"]
+    for case in fixture["describeScripts"]
+        .as_array()
+        .expect("describeScripts")
+    {
+        let models = case["models"].as_bool().expect("models");
+        assert_eq!(
+            describe_scripts(models),
+            case["text"].as_str().expect("text"),
+            "describeScripts models={models}"
+        );
+    }
+
+    for case in fixture["describeScriptCalls"]
+        .as_array()
+        .expect("describeScriptCalls")
+    {
+        let tool = tool_info(&case["tool"]);
+        let expected = case["text"].as_str().map(str::to_owned);
+        assert_eq!(
+            describe_script_call(&tool),
+            expected,
+            "describeScriptCall {}",
+            tool.name
+        );
+    }
+
+    for case in fixture["describeToolOutputs"]
+        .as_array()
+        .expect("describeToolOutputs")
+    {
+        let name = case["name"].as_str().expect("name");
+        let schema = case.get("outputSchema").filter(|value| !value.is_null());
+        let expected = case["text"].as_str().map(str::to_owned);
+        assert_eq!(
+            rpi_codemode::describe_tool_output(name, schema),
+            expected,
+            "describeToolOutput {name}"
+        );
+    }
+}
+
+#[test]
+fn discovery_answers_and_sections_match_upstream_byte_for_byte() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/codemode-description.json"))
+            .expect("fixture parses");
+
+    for case in fixture["apiCases"].as_array().expect("apiCases") {
+        let catalog = catalog_from(&case["catalog"]);
+        let args: Vec<Value> = serde_json::from_value(case["args"].clone()).expect("api args");
+        let actual = discover(&catalog, "api", &args).expect("api answer");
+        assert_eq!(
+            actual.as_str().expect("api returns a string"),
+            case["text"].as_str().expect("text"),
+            "api args {}",
+            case["args"]
+        );
+    }
+
+    for case in fixture["sectionCases"].as_array().expect("sectionCases") {
+        let catalog = catalog_from(&case["catalog"]);
+        let budget = case["budget"].as_i64().expect("budget");
+        let inline: HashSet<String> = case["inline"]
             .as_array()
-            .map(|tools| tools.iter().map(tool_info).collect())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
-        let options_value = &case["options"];
-        let mut options = CodemodeDescriptionOptions {
-            models: options_value
-                .get("models")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            ..Default::default()
-        };
-        if let Some(budget) = options_value.get("inlineBudget").and_then(Value::as_u64) {
-            options.inline_budget = Some(budget as usize);
-        }
-        if let Some(deferred) = options_value.get("deferred").and_then(Value::as_array) {
-            options.deferred = deferred
+        let expected = case["text"].as_str().map(str::to_owned);
+        assert_eq!(
+            codemode_section(&catalog, budget, &inline),
+            expected,
+            "codemodeSection budget={budget}"
+        );
+    }
+
+    for case in fixture["offeredCases"].as_array().expect("offeredCases") {
+        let tools: Vec<DiscoveryTool> =
+            serde_json::from_value(case["tools"].clone()).expect("offered tools");
+        let expected = case["text"].as_str().map(str::to_owned);
+        assert_eq!(offered_tools_line(&tools), expected, "offeredToolsLine");
+    }
+
+    for case in fixture["searchCases"].as_array().expect("searchCases") {
+        let catalog = catalog_from(&case["catalog"]);
+        let query = case["query"].as_str().expect("query");
+        let limit = case["limit"].as_u64().expect("limit") as usize;
+        let within: Option<Vec<String>> = case["within"].as_array().map(|values| {
+            values
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
-                .collect::<HashSet<_>>();
-        }
-        if let Some(guidelines) = options_value.get("guidelines").and_then(Value::as_object) {
-            for (name, lines) in guidelines {
-                options.guidelines.insert(
-                    name.clone(),
-                    lines
-                        .as_array()
-                        .map(|lines| {
-                            lines
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        if let Some(namespaces) = options_value.get("namespaces").and_then(Value::as_array) {
-            let mut map: HashMap<String, ToolNamespace> = HashMap::new();
-            for entry in namespaces {
-                let tool = entry
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let namespace = entry.get("namespace").expect("namespace");
-                map.insert(
-                    tool.to_owned(),
-                    ToolNamespace {
-                        name: namespace
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        aliases: None,
-                        description: namespace
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        instructions: namespace
-                            .get("instructions")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    },
-                );
-            }
-            options.namespaces = map;
-        }
-        let actual = create_codemode_description(&tools, &options);
-        let expected = case["description"].as_str().expect("description");
-        assert_eq!(actual, expected, "case {name}");
-    }
-
-    for case in fixture["scriptCalls"].as_array().expect("scriptCalls") {
-        let tool = tool_info(case);
-        let actual = describe_script_call(&tool);
-        assert_eq!(
-            actual,
-            case["text"].as_str().expect("script call text"),
-            "scriptCall {}",
-            case["name"]
-        );
-    }
-
-    for case in fixture["describeOutputs"]
-        .as_array()
-        .expect("describeOutputs")
-    {
-        let schema = case.get("outputSchema");
-        let actual = rpi::extensions::codemode::description::describe_output(schema);
-        assert_eq!(
-            actual,
-            case["text"].as_str().expect("describe output text"),
-            "describeOutput {}",
-            case["name"]
-        );
+                .collect()
+        });
+        let within_namespaces: Option<Vec<_>> = within.as_ref().map(|names| {
+            catalog
+                .namespaces
+                .iter()
+                .filter(|namespace| names.contains(&namespace.name))
+                .cloned()
+                .collect()
+        });
+        let actual: Vec<String> =
+            search_catalog(&catalog, query, limit, within_namespaces.as_deref())
+                .into_iter()
+                .map(|tool| tool.name.clone())
+                .collect();
+        let expected: Vec<String> = case["names"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "searchCatalog {query} within={within:?}");
     }
 }

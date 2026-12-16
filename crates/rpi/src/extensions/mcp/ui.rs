@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use rpi_ext_host::api::{ExtensionApi, ExtensionCommandContext, ExtensionContext, NotifyType};
 use rpi_ext_host::types::{EVENT_MCP_SERVERS_CHANGE, ToolDefinition, ToolExposure, ToolNamespace};
 use serde_json::{Value, json};
@@ -131,7 +132,11 @@ fn demoted_tools_warning(entry: &McpServerEntry, tools: &[rpi_mcp::types::Tool])
 /// Namespaces of the registered tools the `codemode` section lists, taken
 /// from `pi.getAllTools()` JSON. Only computed when the event carries a
 /// `codemode` section (`index.ts:1262-1272`).
-fn codemode_listed_namespaces(event: &Value, tools: &[Value]) -> HashSet<String> {
+fn codemode_listed_namespaces(
+    event: &Value,
+    tools: &[Value],
+    pending: &[rpi_ext_host::types::PendingNamespace],
+) -> HashSet<String> {
     let present = event
         .get("systemPromptOptions")
         .and_then(|options| options.get("sections"))
@@ -144,7 +149,7 @@ fn codemode_listed_namespaces(event: &Value, tools: &[Value]) -> HashSet<String>
     if !present {
         return HashSet::new();
     }
-    tools
+    let mut listed: HashSet<String> = tools
         .iter()
         .filter_map(|tool| {
             let object = tool.as_object()?;
@@ -160,7 +165,9 @@ fn codemode_listed_namespaces(event: &Value, tools: &[Value]) -> HashSet<String>
                 .and_then(|value| serde_json::from_value::<ToolNamespace>(value.clone()).ok())?;
             Some(namespace.name)
         })
-        .collect()
+        .collect();
+    listed.extend(pending.iter().map(|entry| entry.namespace.name.clone()));
+    listed
 }
 
 /// `serversSectionIntro` (index.ts:165).
@@ -243,7 +250,7 @@ pub fn render_servers_section(servers: &[McpServerListing]) -> Option<String> {
             Vec::new()
         } else {
             vec![format!(
-                "- … {count} more server{}; find their tools with searchTools()",
+                "- … {count} more server{}; find their tools with api()",
                 if count == 1 { "" } else { "s" }
             )]
         }
@@ -1047,8 +1054,13 @@ impl McpBuiltinState {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone()
             {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                self.declare_pending_reconnect(&server, async move {
+                    let _ = done_rx.await;
+                });
                 reconnects.push(tokio::spawn(async move {
                     let _ = connection.reconnect().await;
+                    let _ = done_tx.send(());
                 }));
             }
         }
@@ -1150,9 +1162,11 @@ impl McpBuiltinState {
         after: Option<watch::Receiver<bool>>,
     ) -> watch::Receiver<bool> {
         let (sender, receiver) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let state = self.clone();
         let session = self.session_signal();
         let attempt = server.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+        let pending_server = server.clone();
         tokio::spawn(async move {
             if let Some(mut after) = after {
                 let _ = after.wait_for(|ready| *ready).await;
@@ -1161,16 +1175,17 @@ impl McpBuiltinState {
                 let server = server.clone();
                 move || !session.is_cancelled() && server.attempt.load(Ordering::SeqCst) == attempt
             };
-            if !is_current() {
-                let _ = sender.send(true);
-                return;
-            }
-            if let Ok(connection) = state.create_connection(server).await
+            if is_current()
+                && let Ok(connection) = state.create_connection(server).await
                 && is_current()
             {
                 let _ = connection.get_client().await;
             }
             let _ = sender.send(true);
+            let _ = done_tx.send(());
+        });
+        self.declare_pending(&pending_server, async move {
+            let _ = done_rx.await;
         });
         receiver
     }
@@ -1582,7 +1597,13 @@ impl McpBuiltinState {
             return Some(format!("Sign-in failed: {error}"));
         }
         connection.set_challenge(None);
-        if let Err(error) = connection.reconnect().await {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.declare_pending_reconnect(server, async move {
+            let _ = done_rx.await;
+        });
+        let result = connection.reconnect().await;
+        let _ = done_tx.send(());
+        if let Err(error) = result {
             return Some(format!("Signed in, but {error}"));
         }
         None
@@ -2068,8 +2089,11 @@ impl McpBuiltinState {
         event: Value,
         ctx: &ExtensionContext,
     ) -> Result<Value, String> {
-        let listed =
-            codemode_listed_namespaces(&event, &self.api.get_all_tools().unwrap_or_default());
+        let listed = codemode_listed_namespaces(
+            &event,
+            &self.api.get_all_tools().unwrap_or_default(),
+            &self.api.get_pending_namespaces().unwrap_or_default(),
+        );
         self.wait_for_direct_servers(ctx).await;
         // A connected server's demoted tools need codemode.
         self.ensure_discovery_active(ctx);
@@ -2161,13 +2185,95 @@ impl McpBuiltinState {
         match reach {
             Value::String(value) if value == "all" => true,
             Value::Array(words) => {
-                let namespace = format!("mcp__{}", server.replace('-', "_"));
+                let namespace = rpi_codemode::comparable_name(&mcp_namespace(server));
                 words
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|word| word.contains(&namespace))
+                    .any(|word| rpi_codemode::comparable_name(word).contains(&namespace))
             }
             _ => false,
+        }
+    }
+
+    /// `serverNamespace` (mcp/index.ts:258-268 at Pi v1.10.0): the namespace of
+    /// a server's tools, with its summary from the config's description or the
+    /// server's instructions.
+    fn server_namespace(entry: &McpServerEntry, instructions: Option<&str>) -> ToolNamespace {
+        let description = truncate_text(
+            &rpi_mcp::mcp_server_summary(
+                entry.config.common().description.as_deref(),
+                instructions,
+            ),
+            MAX_SERVER_DESCRIPTION_CHARS,
+        );
+        ToolNamespace {
+            name: mcp_namespace(&entry.name),
+            aliases: Some(vec![entry.name.clone()]),
+            description: (!description.is_empty()).then_some(description),
+            instructions: instructions
+                .filter(|instructions| !instructions.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    /// `declarePending` (mcp/index.ts:577-587 at Pi v1.10.0): make the
+    /// server's namespace pending while `attempt` connects it, when some of
+    /// its tools are not declared to the model.
+    fn declare_pending<F>(self: &Arc<Self>, server: &Arc<McpServer>, attempt: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let entry = lock(&server.entry).clone();
+        if !has_indirect_tools(&entry) {
+            return;
+        }
+        let server = server.clone();
+        let ready = async move {
+            attempt.await;
+            let connection = server
+                .connection
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some(connection) = connection {
+                match connection.state() {
+                    ServerState::Failed => {
+                        let error = connection
+                            .error()
+                            .unwrap_or_else(|| "unknown error".to_owned());
+                        return Err(first_line(&error).to_owned());
+                    }
+                    ServerState::NeedsAuth => {
+                        let name = lock(&server.entry).name.clone();
+                        return Err(format!("it needs a sign-in (/mcp login {name})"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        .boxed()
+        .shared();
+        let _ = self
+            .api
+            .register_pending_namespace(Self::server_namespace(&entry, None), ready);
+    }
+
+    /// `declarePendingReconnect` (mcp/index.ts:589-591 at Pi v1.10.0): a
+    /// reconnect is pending like a first connect while the server has no tools
+    /// registered, such as after a failure.
+    fn declare_pending_reconnect<F>(self: &Arc<Self>, server: &Arc<McpServer>, attempt: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let name = lock(&server.entry).name.clone();
+        let count = lock(&self.tools)
+            .server_tools
+            .get(&name)
+            .map(HashSet::len)
+            .unwrap_or(0);
+        if count == 0 {
+            self.declare_pending(server, attempt);
         }
     }
 
@@ -2335,25 +2441,33 @@ impl McpBuiltinState {
                         .unwrap_or_else(|error| error.into_inner())
                         .clone();
                     match connection {
-                        Some(connection) => match connection.reconnect().await {
-                            Ok(()) => {
-                                self.ensure_discovery_active(&base);
-                                if let Ok(ui) = base.ui() {
-                                    ui.notify(
-                                        &format!(
-                                            "Reconnected to MCP server \"{name}\" ({}).",
-                                            describe_state(&server).unwrap_or_default()
-                                        ),
-                                        NotifyType::Info,
-                                    );
+                        Some(connection) => {
+                            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                            self.declare_pending_reconnect(&server, async move {
+                                let _ = done_rx.await;
+                            });
+                            let result = connection.reconnect().await;
+                            let _ = done_tx.send(());
+                            match result {
+                                Ok(()) => {
+                                    self.ensure_discovery_active(&base);
+                                    if let Ok(ui) = base.ui() {
+                                        ui.notify(
+                                            &format!(
+                                                "Reconnected to MCP server \"{name}\" ({}).",
+                                                describe_state(&server).unwrap_or_default()
+                                            ),
+                                            NotifyType::Info,
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Ok(ui) = base.ui() {
+                                        ui.notify(&error.to_string(), NotifyType::Error);
+                                    }
                                 }
                             }
-                            Err(error) => {
-                                if let Ok(ui) = base.ui() {
-                                    ui.notify(&error.to_string(), NotifyType::Error);
-                                }
-                            }
-                        },
+                        }
                         None => {
                             if let Ok(ui) = base.ui() {
                                 ui.notify(
@@ -2587,6 +2701,10 @@ impl McpBuiltinState {
                     if let Some(connection) = connection {
                         ui.notify(&format!("Reconnecting to {name}…"), NotifyType::Info);
                         let server_for_ready = server.clone();
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                        self.declare_pending_reconnect(&server, async move {
+                            let _ = done_rx.await;
+                        });
                         self.run_in_background(&base, &server, async move {
                             // Reconnect after a pending readiness settles
                             // (index.ts:723-731).
@@ -2594,11 +2712,9 @@ impl McpBuiltinState {
                             if let Some(mut ready) = ready {
                                 let _ = ready.wait_for(|ready| *ready).await;
                             }
-                            connection
-                                .reconnect()
-                                .await
-                                .err()
-                                .map(|error| error.to_string())
+                            let result = connection.reconnect().await;
+                            let _ = done_tx.send(());
+                            result.err().map(|error| error.to_string())
                         });
                     }
                 }
@@ -3211,6 +3327,52 @@ mod tests {
         assert!(lock(&server.entry).config.enabled());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// R2-K03: `startConnection` registers a pending namespace for servers with
+    /// indirect tools, and settles it as failed when the server cannot connect.
+    #[tokio::test]
+    async fn start_connection_registers_a_pending_namespace_for_indirect_servers_only() {
+        let (state, dir) = test_state("pending-namespace").await;
+        state.start_session();
+        let direct = test_server(
+            "direct",
+            json!({"url": "http://127.0.0.1:1/mcp", "exposure": "direct"}),
+            "test",
+        );
+        let _direct_ready = state.start_connection(direct, None);
+        assert!(
+            state.api.get_pending_namespaces().unwrap().is_empty(),
+            "a direct server has no pending namespace"
+        );
+        let indirect = test_server(
+            "docs",
+            json!({"url": "http://127.0.0.1:1/mcp", "exposure": "codemode"}),
+            "test",
+        );
+        let _ready = state.start_connection(indirect, None);
+        let pending = state.api.get_pending_namespaces().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].namespace.name, "mcp__docs");
+        assert_eq!(pending[0].namespace.aliases, Some(vec!["docs".to_owned()]));
+        let outcome = tokio::time::timeout(Duration::from_secs(15), pending[0].ready.clone())
+            .await
+            .expect("the attempt settles");
+        assert!(
+            outcome.is_err(),
+            "an unreachable server reports why its tools will not come"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if state.api.get_pending_namespaces().unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the settled pending entry is cleaned up");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -3353,16 +3515,32 @@ mod v111_mcp_ui_tests {
         let with_section = json!({
             "systemPromptOptions": {"sections": {"codemode": "MCP namespaces"}}
         });
-        let listed = codemode_listed_namespaces(&with_section, &tools);
+        let listed = codemode_listed_namespaces(&with_section, &tools, &[]);
         assert!(listed.contains("mcp__docs"));
         assert!(listed.contains("mcp__pending"));
         assert!(!listed.contains("mcp__direct"));
         assert_eq!(listed.len(), 2);
+        // Pending namespaces listed by the codemode section hide their
+        // servers from `mcp_servers` too.
+        let connecting = rpi_ext_host::types::PendingNamespace {
+            namespace: ToolNamespace {
+                name: "mcp__connecting".to_owned(),
+                aliases: None,
+                description: None,
+                instructions: None,
+            },
+            ready: futures::future::pending::<Result<(), String>>()
+                .boxed()
+                .shared(),
+        };
+        let listed = codemode_listed_namespaces(&with_section, &tools, &[connecting]);
+        assert!(listed.contains("mcp__connecting"));
+        assert_eq!(listed.len(), 3);
         let without_section = json!({
             "systemPromptOptions": {"sections": {"codemode": null}}
         });
-        assert!(codemode_listed_namespaces(&without_section, &tools).is_empty());
-        assert!(codemode_listed_namespaces(&json!({}), &tools).is_empty());
+        assert!(codemode_listed_namespaces(&without_section, &tools, &[]).is_empty());
+        assert!(codemode_listed_namespaces(&json!({}), &tools, &[]).is_empty());
     }
 }
 #[cfg(test)]
@@ -3387,18 +3565,24 @@ mod reachability_tests {
         assert_eq!(reachable, ["tool_search"]);
     }
 
-    /// A script that uses `ALL_TOOLS` (or any discovery global) reaches every
-    /// server, so MCP waits for every pending server before it runs.
+    /// R2-K03 (BREAKING): codemode's `reachesTools` returns `[]`; a script's
+    /// calls wait for connecting servers through pending namespaces instead.
     #[test]
-    fn codemode_discovery_scripts_reach_every_server() {
+    fn codemode_reaches_no_server_ahead() {
         let reaches = crate::extensions::codemode::tool::codemode_reaches_tools();
         let reach = reaches(&json!({"code": "return ALL_TOOLS.length"}));
-        assert_eq!(reach, json!("all"));
-        assert!(McpBuiltinState::reaches_server(&reach, "docs-server"));
-        let reach = reaches(&json!({"code": "await tools.mcp__docs_server__search({})"}));
-        assert!(McpBuiltinState::reaches_server(&reach, "docs-server"));
-        let reach = reaches(&json!({"code": "return tools.other()"}));
+        assert_eq!(reach, json!([]));
         assert!(!McpBuiltinState::reaches_server(&reach, "docs-server"));
+        // tool_search still declares `all`.
+        assert!(McpBuiltinState::reaches_server(
+            &json!("all"),
+            "docs-server"
+        ));
+        // Names compare without case and punctuation (comparableName).
+        assert!(McpBuiltinState::reaches_server(
+            &json!(["MCP__Docs_Server__Search"]),
+            "docs-server"
+        ));
     }
 
     #[test]

@@ -28,13 +28,14 @@ The result starts with `Script completed` or `Script failed`, the wall time, and
 | `return value` | A top-level `return` adds the value like `text()`. |
 | `exit()` | End the script successfully. |
 | `store(key, value)` / `load(key)` | Keep small JSON values across `codemode` calls. See [Store values](#store-values). |
-| `ALL_TOOLS` | Every callable tool as `{ name, description }`, including tools the description does not list. |
+| `ALL_TOOLS` | Every callable tool as `{ name, description }`, including tools the codemode section does not list. |
+| `api(...)` | Show APIs: a namespace (its signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query, namespace?, limit? }` to search. Names may be written in any spelling (`github.get_me` for `mcp__github__get_me`). Ask for everything you need in one call. |
 | `searchTools(query, { limit?, namespace? })` | Rank callable tools by relevance (BM25, default limit 8). `namespace` accepts a `ToolNamespace` name or one of its `aliases` (for example the MCP server name without `mcp__`). Resolves to `{ name, description }[]`. |
 | `describeTool(name)` | Resolves to a tool's description and TypeScript declaration, or `undefined`. |
 | `describeNamespace(name)` | Resolves to `{ name, description?, instructions?, tools }` for a namespace such as an MCP server, or `undefined`. Accepts a canonical namespace name or one of its `aliases`. |
 | `models` | List and run non-LLM models. See [Models](#models). |
 
-`searchTools` ranks name and full-name matches above namespace instructions, uses NFC-aware Unicode tokenization, and does not penalize long descriptions. Local `$ref` resolution expands only referenced definitions and stops on cycles; malformed percent escapes and unresolved references return `unknown`. These are not claims of every `Intl.Segmenter` dictionary behavior.
+`api()` and `searchTools()` share one Okapi BM25 ranker: name and full-name matches rank above namespace instructions, queries and documents use NFC-aware Unicode tokenization (UAX#29 word boundaries, English stop words, naive singular forms), and long descriptions are not penalized. Within a namespace search the namespace's own description and instructions are left out, so they cannot dilute its tools. Local `$ref` resolution expands only referenced definitions and stops on cycles; malformed percent escapes and unresolved references return `unknown`. These are not claims of every `Intl.Segmenter` dictionary behavior.
 
 ## Call tools
 
@@ -49,9 +50,11 @@ What a call resolves to depends on the tool:
 
 A call that fails, is blocked, or gets invalid arguments rejects with an `Error` that carries the tool's error text. Use `Promise.allSettled()` to keep the results of the calls that succeed.
 
-The `codemode` description lists tools with their TypeScript declarations, grouped by namespace (for example one MCP server). Tools with `deferred` exposure, which includes MCP tools with the default `codemode` exposure, are not listed, so the description stays the same while MCP servers connect. Listed declarations share a budget of 3000 estimated tokens (`codemode.inlineBudget` in `settings.json`). Scripts find the other tools with `searchTools()`, `describeTool()`, `describeNamespace()`, or by filtering `ALL_TOOLS`.
+A member spelled like exactly one member but for case and punctuation is that member, so `tools.Bash`, `models.Classify`, and `tools.MCP.Docs.Search` work; a dotted namespace reads the flat tool names below it (`tools.mcp.docs.search` calls `mcp__docs__search`). A call under a pending namespace (an MCP server still connecting) waits for the namespace's tools, up to a minute, and then runs the tool the name matches or reports why it is unavailable.
 
-While `codemode` is active, `codemode.mode` in `settings.json` decides how the other tools are presented. With `on` (default) declared tools stay declared, and their descriptions say how to call them from scripts. With `only` they are hidden from the model and listed in the `codemode` description instead, so the model calls them through scripts. Tool declarations in the `codemode` description, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
+The `codemode` tool description is fixed: it describes the script environment and points to this file. While `codemode` is active, every prompt gets a `codemode` system prompt section listing the tools and namespaces scripts can call, as they are when the prompt starts. Tools with `deferred` exposure (including MCP tools with the default `codemode` exposure) are not named, but their namespaces are listed; pending namespaces are marked as connecting until their first tool is registered. Listed declarations share a budget of `codemode.inlineBudget` estimated tokens (default `0`). Scripts find other tools with `api()`, `searchTools()`, `describeTool()`, `describeNamespace()`, or `ALL_TOOLS`.
+
+`codemode.mode` in `settings.json` decides how the other tools are presented. With `on` (default) declared tools stay declared, and their descriptions say how to call them from scripts and what the call resolves to when it is not text. With `only` active `direct` tools are hidden from the model and listed in the `codemode` section instead, with their declarations whatever the budget, so the model calls them through scripts. Tool declarations in the `codemode` section, `describeTool()`, and `ALL_TOOLS` carry the tools' prompt guidelines, since the system prompt rules only cover declared tools.
 
 ## Store values
 

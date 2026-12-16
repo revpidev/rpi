@@ -1475,3 +1475,68 @@ async fn w3_hidden_tools_are_invisible_to_tool_search() {
         "hidden tools must be invisible to tool_search"
     );
 }
+
+/// R2-K05: `tool_search` uses the shared `rpi_codemode::discovery::search_catalog`
+/// ranker and filters tools whose MCP input schema is not declarable (parameter
+/// names providers reject, such as `$vectorSearch`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_tool_search_filters_undeclarable_mcp_tools() {
+    let (host, slot) = host_with_api(Vec::new()).await;
+    let _fixture = session_fixture(Vec::new(), host, FauxProviderOptions::default()).await;
+    let api = slot_api(&slot);
+    let deferred = |name: &str, description: &str, parameters: Value| ext::ToolDefinition {
+        name: name.to_owned(),
+        label: name.to_owned(),
+        description: description.to_owned(),
+        prompt_snippet: None,
+        prompt_guidelines: None,
+        parameters,
+        constrained_sampling: None,
+        output_schema: None,
+        exposure: ext::ToolExposure::Deferred,
+        namespace: None,
+        annotations: None,
+        default_active: None,
+        prepare_loadout: None,
+        render_shell: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        execute: Arc::new(|_req, _ctx| {
+            Box::pin(async { Ok(rpi_agent::types::AgentToolResult::default()) })
+        }),
+        render_call: None,
+        render_result: None,
+        reaches_tools: None,
+    };
+    api.register_tool(deferred(
+        "v111_undeclarable",
+        "hidden vector search tool",
+        json!({
+            "type": "object",
+            "properties": { "$vectorSearch": { "type": "object" } }
+        }),
+    ))
+    .expect("register undeclarable");
+    api.register_tool(deferred(
+        "v111_declarable",
+        "visible vector search tool",
+        json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" } }
+        }),
+    ))
+    .expect("register declarable");
+
+    assert!(
+        rpi::extensions::tool_search::search_and_load(&api, "hidden", 8).is_empty(),
+        "a tool with provider-rejected parameter names must not be loaded"
+    );
+    let found = rpi::extensions::tool_search::search_and_load(&api, "visible", 8);
+    assert_eq!(
+        found
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["v111_declarable"]
+    );
+}
