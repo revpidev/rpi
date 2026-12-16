@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the four configuration schemas from rpi's typed configuration models.
+"""Generate the five configuration schemas from rpi's typed configuration models.
 
 The Rust generator and the runtime loaders share the same document definitions.
 This wrapper preserves the existing command-line interface and forwards to the

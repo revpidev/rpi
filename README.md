@@ -234,7 +234,7 @@ Add `$schema` to a configuration file for editor completion and validation. The 
 {"$schema": "https://revpi.dev/schemas/settings.schema.json"}
 ```
 
-`settings.schema.json`, `models.schema.json`, `keybindings.schema.json` and `theme.schema.json` are published under `https://revpi.dev/schemas/`; built-in themes already point at the theme schema.
+`settings.schema.json`, `models.schema.json`, `keybindings.schema.json`, `theme.schema.json` and `mcp.schema.json` are published under `https://revpi.dev/schemas/`; built-in themes already point at the theme schema.
 
 ## Product endpoints (`revpi.dev`)
 
@@ -242,7 +242,7 @@ Add `$schema` to a configuration file for editor completion and validation. The 
 |---|---|
 | `GET /api/models/providers/{id}` | Per-provider model catalog overlay (`{"models":[...]}`); 404 means "no overlay, use built-in data" |
 | `GET /api/latest-version` / `GET /api/latest-rc-version.json` | Stable / RC version check (`{"version","packageName","note"}`) — powers the update banner and `--rc` |
-| `GET /schemas/{settings,models,keybindings,theme}.schema.json` | Configuration JSON Schemas referenced by `$schema` (served as `application/json`) |
+| `GET /schemas/{settings,models,keybindings,theme,mcp}.schema.json` | Configuration JSON Schemas referenced by `$schema` (served as `application/json`) |
 | `GET /api/extensions/index.json` | Extension index used by the directory page and `rpi install` |
 | `GET /api/extensions/{name}.json` | Per-extension version matrix used by `rpi install` |
 | `GET /api/extensions/allowlist.json` | Repository allowlist for the extension download proxy |

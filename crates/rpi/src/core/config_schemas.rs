@@ -443,18 +443,355 @@ pub fn theme_schema() -> Value {
     schema
 }
 
+/// `mcp.schema.json` (R2-M04): the published `mcp.json` JSON Schema. Built
+/// from the same fields the MCP config loader validates (upstream
+/// `packages/coding-agent/schemas/mcp.schema.json` @ 23b38e60), branded to
+/// revpi.dev and closed with `additionalProperties: false`.
+pub fn mcp_schema() -> Value {
+    let protocol = serde_json::json!({
+        "anyOf": [
+            {
+                "const": "auto",
+                "description": "initialize, and the stateless revision only for servers that reject it (default)."
+            },
+            {
+                "const": "2026-07-28",
+                "description": "Only the stateless revision, also for servers that speak both."
+            }
+        ],
+        "description": "MCP protocol revision to use.",
+        "default": "auto"
+    });
+    let exposure = serde_json::json!({
+        "$ref": "#/$defs/McpExposure",
+        "description": "How the server's tools reach the model.",
+        "default": "codemode"
+    });
+    let tool_exposure = serde_json::json!({
+        "type": "object",
+        "additionalProperties": {
+            "$ref": "#/$defs/McpExposure",
+            "description": "How tools reach the model."
+        },
+        "description": "Exposure of single tools, overriding `exposure`. Keys are tool names as the server offers them, or patterns where `*` matches any characters. An exact name wins over patterns; among patterns, the first match wins. hidden removes tools, so \"exposure\": \"hidden\" with overrides for a few tools exposes only those."
+    });
+    let direct_tools = serde_json::json!({
+        "anyOf": [
+            {"type": "boolean"},
+            {"const": "search"},
+            {"type": "array", "items": {"type": "string"}}
+        ],
+        "deprecated": true,
+        "description": "Deprecated rpi compatibility alias for exposure/toolExposure: true is direct, \"search\" is deferred, and an array marks those tools direct."
+    });
+    let shared = |extra: Map<String, Value>| {
+        let mut properties = Map::new();
+        properties.insert("description".to_owned(), serde_json::json!({
+            "type": "string",
+            "description": "What the server offers, in a sentence. Lists the server in the system prompt, ranks its tools in tool search, and is returned by codemode's describeNamespace()."
+        }));
+        properties.insert(
+            "enabled".to_owned(),
+            serde_json::json!({
+                "type": "boolean",
+                "description": "Set to false to keep the entry without connecting.",
+                "default": true
+            }),
+        );
+        properties.insert("timeout".to_owned(), serde_json::json!({
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Per-request timeout in seconds. Progress notifications from the server reset it.",
+            "default": 60
+        }));
+        properties.insert("protocol".to_owned(), protocol.clone());
+        properties.insert("exposure".to_owned(), exposure.clone());
+        properties.insert("toolExposure".to_owned(), tool_exposure.clone());
+        properties.insert("directTools".to_owned(), direct_tools.clone());
+        for (key, value) in extra {
+            properties.insert(key, value);
+        }
+        properties
+    };
+    let stdio_properties = shared(Map::from_iter([
+        ("type".to_owned(), serde_json::json!({"const": "stdio"})),
+        (
+            "command".to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "description": "One executable, not a shell command string; its arguments go in args. A leading ~/ names the home directory."
+            }),
+        ),
+        (
+            "args".to_owned(),
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Arguments passed to command."
+            }),
+        ),
+        (
+            "env".to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Added to the server's environment. Values may reference environment variables (${NAME}) or run a command (!cmd)."
+            }),
+        ),
+        (
+            "cwd".to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Relative paths resolve against the session working directory."
+            }),
+        ),
+    ]));
+    let http_properties = shared(Map::from_iter([
+        (
+            "type".to_owned(),
+            serde_json::json!({
+                "anyOf": [{"const": "http"}, {"const": "streamable-http"}]
+            }),
+        ),
+        (
+            "url".to_owned(),
+            serde_json::json!({
+                "type": "string",
+                "pattern": "^https?://\\S",
+                "description": "Streamable HTTP endpoint. The legacy SSE transport is not supported."
+            }),
+        ),
+        (
+            "headers".to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Sent with every request. Values may reference environment variables (${NAME}) or run a command (!cmd)."
+            }),
+        ),
+        (
+            "oauth".to_owned(),
+            serde_json::json!({
+                "$ref": "#/$defs/McpOAuth",
+                "description": "OAuth client settings for servers that do not support dynamic client registration."
+            }),
+        ),
+        (
+            "auth".to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "A provider name, as used with /login."
+                    }
+                },
+                "required": ["provider"],
+                "additionalProperties": false,
+                "description": "Send the credential of an rpi provider instead of using OAuth. Allowed only in the user-level mcp.json, and requires an https url except on loopback hosts, since the credential is sent to url."
+            }),
+        ),
+    ]));
+    let override_properties = serde_json::json!({
+        "enabled": {
+            "type": "boolean",
+            "description": "Overrides the user-level server's enabled state."
+        },
+        "exposure": {
+            "$ref": "#/$defs/McpExposure",
+            "description": "Overrides the user-level server's exposure."
+        },
+        "toolExposure": {
+            "type": "object",
+            "additionalProperties": {
+                "$ref": "#/$defs/McpExposure",
+                "description": "How tools reach the model."
+            },
+            "description": "Exposure of single tools, overriding `exposure`. Keys are tool names as the server offers them, or patterns where `*` matches any characters. An exact name wins over patterns; among patterns, the first match wins. hidden removes tools, so \"exposure\": \"hidden\" with overrides for a few tools exposes only those."
+        }
+    });
+    let mcp_exposure = serde_json::json!({
+        "anyOf": [
+            {"const": "codemode", "description": "Callable from codemode scripts, but not declared to the model (default)."},
+            {"const": "deferred", "description": "Not declared to the model until tool_search loads it; then called directly."},
+            {"const": "direct", "description": "Declared to the model like a built-in tool."},
+            {"const": "hidden", "description": "Registered but unreachable."},
+            {"const": "codemode-deferred", "deprecated": true, "description": "Alias for \"codemode\"."}
+        ]
+    });
+    let loopback = "(localhost|127\\.0\\.0\\.1|\\[::1\\])";
+    let mcp_oauth = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "clientId": {
+                "type": "string",
+                "description": "Pre-registered client id. Without it, the application registers a client with the authorization server."
+            },
+            "clientSecret": {
+                "type": "string",
+                "description": "May reference environment variables (${NAME}) or run a command (!cmd)."
+            },
+            "callbackPort": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "Port of the loopback callback server, for clients registered with a fixed redirect URI. Without callbackUrl, the redirect URI is http://127.0.0.1:<port>/callback."
+            },
+            "callbackUrl": {
+                "type": "string",
+                "pattern": format!("^http://{loopback}(:[0-9]+)?(/[^?#]*)?$"),
+                "description": "Redirect URI registered for clientId: an http URI on localhost, 127.0.0.1, or [::1] without query or fragment. Without a port, the callback server listens on callbackPort or a free port, which is added to the URI; when both name a port, they must match."
+            },
+            "scope": {
+                "type": "string",
+                "description": "Scopes to request, separated by spaces. Default: the scopes the server advertises."
+            },
+            "clientName": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "client_name sent with dynamic client registration, for servers that only accept known clients. Default: rpi."
+            },
+            "clientRegistration": {
+                "anyOf": [
+                    {
+                        "const": "auto",
+                        "description": "The application's Client ID Metadata Document when the authorization server supports them for public clients, otherwise dynamic client registration (default)."
+                    },
+                    {"const": "dcr", "description": "Always dynamic client registration."},
+                    {
+                        "const": "cimd",
+                        "description": "Always the Client ID Metadata Document; sign-in fails without support. Cannot be combined with clientId or clientName."
+                    }
+                ],
+                "description": "How rpi identifies itself without clientId. auto (default): rpi's Client ID Metadata Document on revpi.dev when the authorization server supports it, otherwise dynamic client registration; with clientName or a callbackUrl other than /callback on localhost or 127.0.0.1, always dynamic client registration. dcr: always dynamic client registration. cimd: always the document; cannot be combined with clientId or clientName, and callbackUrl must be /callback on localhost or 127.0.0.1."
+            },
+            "authServerMetadataUrl": {
+                "type": "string",
+                "pattern": format!("^(https://\\S|http://{loopback}([:/]|$))"),
+                "description": "Authorization server metadata document (RFC 8414 or OpenID Connect discovery) to use instead of discovery through the server, for servers that advertise a wrong authorization server or none. The document is trusted as configured. Must use https, except on loopback hosts."
+            }
+        },
+        "additionalProperties": false
+    });
+    let schema = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "$schema": {"type": "string"},
+            "mcpServers": {
+                "type": "object",
+                "patternProperties": {
+                    "^[A-Za-z0-9_-]+$": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": Value::Object(stdio_properties),
+                                "required": ["command"],
+                                "additionalProperties": false,
+                                "description": "A server started as a local program that speaks MCP over stdin and stdout."
+                            },
+                            {
+                                "type": "object",
+                                "properties": Value::Object(http_properties),
+                                "required": ["url"],
+                                "additionalProperties": false,
+                                "description": "A server reached over streamable HTTP."
+                            },
+                            {
+                                "type": "object",
+                                "properties": override_properties,
+                                "additionalProperties": false,
+                                "description": "A project entry without command, url, or type: overrides only enabled, exposure, and toolExposure of the user-level server with the same name and keeps the rest. Only valid in a project mcp.json."
+                            }
+                        ]
+                    }
+                },
+                "additionalProperties": false,
+                "description": "Servers by name. Names may contain only letters, digits, _, and -; names that differ only in - and _ count as the same server."
+            },
+            "autoEnableCodemode": {
+                "type": "boolean",
+                "default": true,
+                "description": "Activate the codemode tool when a server with codemode exposure connects. A project value overrides the user-level one."
+            }
+        },
+        "additionalProperties": false,
+        "title": "Rpi MCP Servers",
+        "description": "MCP server configuration for the rpi coding agent (mcp.json).",
+        "$defs": {
+            "McpExposure": mcp_exposure,
+            "McpOAuth": mcp_oauth
+        }
+    });
+    with_public_metadata(schema, "mcp.schema.json")
+}
+
 pub fn config_schemas() -> HashMap<&'static str, Value> {
     HashMap::from([
         ("settings.schema.json", settings_schema()),
         ("models.schema.json", models_schema()),
         ("keybindings.schema.json", keybindings_schema()),
         ("theme.schema.json", theme_schema()),
+        ("mcp.schema.json", mcp_schema()),
     ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_schema_covers_the_published_config_fields() {
+        let schema = mcp_schema();
+        assert_eq!(schema["$id"], "https://revpi.dev/schemas/mcp.schema.json");
+        assert_eq!(schema["additionalProperties"], false);
+        let entries =
+            &schema["properties"]["mcpServers"]["patternProperties"]["^[A-Za-z0-9_-]+$"]["anyOf"];
+        assert_eq!(entries.as_array().map(Vec::len), Some(3));
+        assert_eq!(entries[0]["properties"]["protocol"]["default"], "auto");
+        assert_eq!(
+            entries[1]["properties"]["type"]["anyOf"][1]["const"],
+            "streamable-http"
+        );
+        assert_eq!(
+            entries[1]["properties"]["exposure"]["$ref"],
+            "#/$defs/McpExposure"
+        );
+        assert!(entries[0]["properties"]["toolExposure"].is_object());
+        assert_eq!(schema["$defs"]["McpOAuth"]["additionalProperties"], false);
+        assert!(
+            schema["$defs"]["McpExposure"]["anyOf"]
+                .as_array()
+                .is_some_and(|variants| variants
+                    .iter()
+                    .any(|variant| variant["const"] == "codemode-deferred"))
+        );
+        let validator = Validator::new(&schema).expect("mcp schema validator");
+        assert!(
+            validator
+                .validate(&serde_json::json!({
+                    "mcpServers": {
+                        "docs": {
+                            "type": "streamable-http",
+                            "url": "https://example.com/mcp",
+                            "protocol": "2026-07-28",
+                            "exposure": "direct",
+                            "toolExposure": {"search": "codemode"}
+                        }
+                    },
+                    "autoEnableCodemode": false
+                }))
+                .is_ok()
+        );
+        assert!(
+            validator
+                .validate(&serde_json::json!({
+                    "mcpServers": {"docs": {"command": "server", "unknown": true}}
+                }))
+                .is_err()
+        );
+    }
 
     #[test]
     fn settings_schema_contains_rpi_own_typed_keys() {
