@@ -133,6 +133,34 @@ mod tests {
     }
 
     #[test]
+    fn declared_namespaces_sorts_case_insensitively_with_code_point_ties() {
+        let extension = Arc::new(Extension {
+            name: "mixed".to_string(),
+            namespace: Some(namespace("mcp__B", false)),
+            namespaces: vec![
+                namespace("mcp__a", false),
+                namespace("Mcp__A", false),
+                namespace("mcp__b", false),
+            ],
+            tools: Vec::new(),
+            ..Extension::default()
+        });
+        let names: Vec<String> = declared_namespaces(&[extension])
+            .into_iter()
+            .map(|namespace| namespace.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Mcp__A".to_string(),
+                "mcp__a".to_string(),
+                "mcp__B".to_string(),
+                "mcp__b".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn pending_namespaces_returns_the_pending_declarations_in_name_order() {
         let extension = Arc::new(Extension {
             name: "ext".to_string(),
