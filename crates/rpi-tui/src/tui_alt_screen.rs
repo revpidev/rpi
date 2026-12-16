@@ -4139,7 +4139,7 @@ impl TuiAltScreenInner {
         let mut screen = self.resolve_fake_cursors(screen);
         screen = self.apply_search_highlights(screen, &next_layout);
         screen = self.composite_scroll_to_end_indicator(screen, &next_layout, width);
-        screen = self.composite_overlays(screen, width as i32, height as i32);
+        screen = self.composite_overlays(&screen, width as i32, height as i32);
         if screen.len() > height {
             screen.drain(..screen.len() - height);
         }

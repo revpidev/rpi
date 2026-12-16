@@ -22,7 +22,7 @@
 //! (`tui-alt-screen.ts`) uses the same three upstream functions; call sites
 //! here are unchanged behavior.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -33,9 +33,9 @@ use tokio::sync::oneshot;
 
 use crate::terminal::{InputHandler, ResizeHandler, Terminal};
 use crate::terminal_colors::TerminalColors;
-use crate::terminal_image::{delete_kitty_image, is_image_line};
+use crate::terminal_image::{delete_kitty_image, get_max_kitty_image_rows, is_image_line};
 use crate::tui::{
-    OverlayHandle, OverlayOptions, RenderHandle, SharedComponent, SharedTerminal,
+    OverlayHandle, OverlayOptions, RenderHandle, SEGMENT_RESET, SharedComponent, SharedTerminal,
     TerminalColorQueryOptions, TerminalColorSchemeListener, Tui, TuiInputListener, TuiMode,
     TuiStopOptions, lock_component, lock_shared, same_component,
 };
@@ -44,7 +44,9 @@ use crate::tui_base::{
     promote_pending_render, record_frame_cost, render_schedule_stats, schedule_render,
     take_render_synchronous,
 };
-use crate::utils::{slice_by_column, visible_width, width_divergence_extra};
+use crate::utils::{
+    slice_by_column, strip_osc133_zone_prefix, visible_width, width_divergence_extra,
+};
 
 // =============================================================================
 // Kitty image line helpers (tui.ts:21-58)
@@ -169,6 +171,25 @@ fn compute_line_diff(
     target_screen_row - current_screen_row
 }
 
+// Stands for a row whose terminal content is unknown: no rendered line equals
+// it, so the next frame redraws the row (tui-main-screen.ts:116 @ 23b38e60).
+const REDRAW_LINE: &str = "\x1b_pi:redraw\x07";
+
+/// The lines of a frame, ready for the terminal except for the
+/// [`SEGMENT_RESET`] written after each text line (`PreparedFrame`,
+/// tui-main-screen.ts:119-131 @ 23b38e60).
+struct PreparedFrame {
+    /// Component output the lines were made from.
+    raw_lines: Vec<String>,
+    lines: Vec<String>,
+    /// Rows below this index were made from their component line alone;
+    /// [`TuiMainScreenInner::prepare_frame`] may reuse them.
+    pure_rows: usize,
+    /// Rows whose line may hold a Kitty image.
+    kitty_rows: HashSet<usize>,
+    cursor_pos: Option<CursorPos>,
+}
+
 /// Raw terminal events queued by the `Terminal::start` callbacks and drained
 /// by [`TuiMainScreen::tick`] (see header note on input delivery).
 enum InboxEvent {
@@ -215,6 +236,11 @@ type PendingOp = Box<dyn FnOnce(&mut TuiMainScreenInner) + Send>;
 pub(crate) struct TuiMainScreenInner {
     base: TuiBase,
     previous_lines: Vec<String>,
+    /// The frame `previous_lines` was made from; `prepare_frame` reuses its
+    /// rows.
+    previous_raw_lines: Vec<String>,
+    previous_pure_rows: usize,
+    previous_kitty_rows: HashSet<usize>,
     /// JS `Set<number>`: deduplicated, first-seen insertion order.
     previous_kitty_image_ids: Vec<u32>,
     /// 0 = no previous render; -1 after `requestRender(true)` (tui.ts:719).
@@ -228,6 +254,10 @@ pub(crate) struct TuiMainScreenInner {
     /// deduplicates the diagnostic snapshot while a persistent overwide line
     /// streams (render no longer stops on the first offense).
     last_overwide_log_line: Option<String>,
+    /// V111-05 test instrumentation: lines made ready for the terminal this
+    /// frame (the Rust counterpart of upstream's `CountingTuiMainScreen`).
+    #[cfg(test)]
+    prepared_text_lines: usize,
 }
 
 impl Deref for TuiMainScreenInner {
@@ -317,6 +347,9 @@ impl TuiMainScreen {
         let inner = TuiMainScreenInner {
             base,
             previous_lines: Vec::new(),
+            previous_raw_lines: Vec::new(),
+            previous_pure_rows: 0,
+            previous_kitty_rows: HashSet::new(),
             previous_kitty_image_ids: Vec::new(),
             previous_width: 0,
             previous_height: 0,
@@ -325,6 +358,8 @@ impl TuiMainScreen {
             max_lines_rendered: 0,
             previous_viewport_top: 0,
             last_overwide_log_line: None,
+            #[cfg(test)]
+            prepared_text_lines: 0,
         };
         TuiMainScreen {
             inner: Arc::new(Mutex::new(inner)),
@@ -941,6 +976,9 @@ impl TuiMainScreenInner {
     /// trigger `widthChanged` / `heightChanged`, forcing a full clear.
     fn reset_render_state(&mut self) {
         self.previous_lines = Vec::new();
+        self.previous_raw_lines = Vec::new();
+        self.previous_pure_rows = 0;
+        self.previous_kitty_rows = HashSet::new();
         self.previous_width = -1;
         self.previous_height = -1;
         self.cursor_row = 0;
@@ -980,11 +1018,145 @@ impl TuiMainScreenInner {
         self.terminal().write("\r\n");
     }
 
-    /// `collectKittyImageIds` (tui.ts:1110-1118); Vec keeps the JS Set's
-    /// first-seen insertion order.
-    fn collect_kitty_image_ids(lines: &[String]) -> Vec<u32> {
+    /// Render the components and make their lines ready for the terminal
+    /// (`prepareFrame`, tui-main-screen.ts:210-265 @ 23b38e60).
+    ///
+    /// Rows above the bottom screen depend only on their component line:
+    /// overlays and the hardware cursor work on the bottom screen. The
+    /// exceptions, images an overlay hides and a change of the hardware
+    /// cursor setting, are handled below and in
+    /// [`Self::set_show_hardware_cursor`]. Components return the same string
+    /// values while their output is unchanged, so a row above the screen
+    /// whose line equals last frame's takes last frame's result (ADR-0054
+    /// decision 5: rpi compares by value because `Component::render` returns
+    /// owned `Vec<String>`). A frame of a long transcript then does real work
+    /// only for changed lines and the bottom screen.
+    ///
+    /// The [`SEGMENT_RESET`] ending each text line is written with it, not
+    /// stored: most lines then need no change and are kept without a second
+    /// copy.
+    fn prepare_frame(&mut self, width: i32, height: i32) -> PreparedFrame {
+        let raw_lines = self.render_children(width);
+        crate::benchmark::mark_layout();
+        let mut pure_rows = raw_lines.len().saturating_sub(height.max(0) as usize);
+        let reuse_end = self.previous_pure_rows.min(pure_rows);
+        let mut lines: Vec<String> = vec![String::new(); raw_lines.len()];
+        let mut kitty_rows: HashSet<usize> = HashSet::new();
+        for i in 0..raw_lines.len() {
+            let raw = &raw_lines[i];
+            if i < reuse_end && *raw == self.previous_raw_lines[i] {
+                lines[i] = self.previous_lines[i].clone();
+                if self.previous_kitty_rows.contains(&i) {
+                    kitty_rows.insert(i);
+                }
+                continue;
+            }
+            // Resolve fake cursors before compositing so overlays and line
+            // slicing see plain SGR codes. Drop OSC 133 markers: the terminal
+            // reads 133;A as a new shell prompt, which ends program status
+            // (OSC 7501).
+            let stripped = strip_osc133_zone_prefix(raw);
+            lines[i] = self.base.resolve_fake_cursor(stripped);
+            if i < pure_rows {
+                let line = std::mem::take(&mut lines[i]);
+                lines[i] = self.prepare_line(line, i, &mut kitty_rows);
+            }
+        }
+
+        // Composite overlays into the rendered lines (before differential
+        // compare). An overlay hides the images that reach into it, also
+        // those whose line is above the screen. Such a row is not pure this
+        // frame: prepare it again below (preparing is idempotent), so it is
+        // not reused.
+        if self.has_overlay_entries() {
+            let composited = self.base.composite_overlays(&lines, width, height);
+            // An overlay hides the images that reach into it, also those
+            // whose line is above the screen. Such a row is not pure this
+            // frame: prepare it again below (preparing is idempotent), so it
+            // is not reused. `get_max_kitty_image_rows()` is read after
+            // compositing because rendering an overlay can register a taller
+            // image (tui-main-screen.ts:245-253 @ 23b38e60).
+            let scan_start = pure_rows.saturating_sub(get_max_kitty_image_rows());
+            for i in scan_start..pure_rows {
+                if composited.get(i) != lines.get(i) {
+                    pure_rows = i;
+                    break;
+                }
+            }
+            lines = composited;
+        }
+
+        // Extract cursor position before preparing the lines, which drops the
+        // markers.
+        let cursor_pos = TuiBase::extract_cursor_position(&mut lines, height);
+
+        for i in pure_rows..lines.len() {
+            let line = std::mem::take(&mut lines[i]);
+            lines[i] = self.prepare_line(line, i, &mut kitty_rows);
+        }
+        PreparedFrame {
+            raw_lines,
+            lines,
+            pure_rows,
+            kitty_rows,
+            cursor_pos,
+        }
+    }
+
+    /// Prepare one line and note its row in `kitty_rows` if it may hold a
+    /// Kitty image (`prepareLine`, tui-main-screen.ts:267-273 @ 23b38e60).
+    fn prepare_line(
+        &mut self,
+        line: String,
+        row: usize,
+        kitty_rows: &mut HashSet<usize>,
+    ) -> String {
+        if !is_image_line(&line) {
+            #[cfg(test)]
+            {
+                self.prepared_text_lines += 1;
+            }
+            return TuiBase::prepare_text_line(&line);
+        }
+        if line.contains(KITTY_SEQUENCE_PREFIX) {
+            kitty_rows.insert(row);
+        }
+        line
+    }
+
+    /// The hardware cursor setting changes how fake cursors resolve, so no
+    /// row's last result stays valid (`setShowHardwareCursor`,
+    /// tui-main-screen.ts:275-279 @ 23b38e60).
+    fn set_show_hardware_cursor(&mut self, enabled: bool) {
+        if enabled != self.base.show_hardware_cursor {
+            self.previous_pure_rows = 0;
+        }
+        self.base.set_show_hardware_cursor(enabled);
+    }
+
+    /// Keep a frame's lines as the terminal's content, for the next frame's
+    /// diff and reuse (`commitFrame`, tui-main-screen.ts:281-288 @ 23b38e60).
+    fn commit_frame(&mut self, frame: PreparedFrame) {
+        self.previous_kitty_image_ids =
+            Self::collect_kitty_image_ids(&frame.lines, &frame.kitty_rows);
+        self.previous_lines = frame.lines;
+        self.previous_raw_lines = frame.raw_lines;
+        self.previous_pure_rows = frame.pure_rows;
+        self.previous_kitty_rows = frame.kitty_rows;
+    }
+
+    /// `collectKittyImageIds` (tui-main-screen.ts:281-290 @ 23b38e60);
+    /// iterates `kittyRows` instead of scanning every line. Rows are visited
+    /// in ascending order so deletion order stays deterministic; Vec keeps
+    /// the JS Set's first-seen insertion order.
+    fn collect_kitty_image_ids(lines: &[String], kitty_rows: &HashSet<usize>) -> Vec<u32> {
+        let mut rows: Vec<usize> = kitty_rows.iter().copied().collect();
+        rows.sort_unstable();
         let mut ids = Vec::new();
-        for line in lines {
+        for row in rows {
+            let Some(line) = lines.get(row) else {
+                continue;
+            };
             for id in extract_kitty_image_ids(line) {
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -1022,17 +1194,22 @@ impl TuiMainScreenInner {
         reserved_rows
     }
 
-    /// `expandChangedRangeForKittyImages` (tui.ts:1142-1163).
+    /// `expandChangedRangeForKittyImages` (tui-main-screen.ts:314-337
+    /// @ 23b38e60): only the `kittyRows` sets are scanned.
     fn expand_changed_range_for_kitty_images(
         &self,
         first_changed: i32,
         last_changed: i32,
         new_lines: &[String],
+        new_kitty_rows: &HashSet<usize>,
     ) -> (i32, i32) {
         let mut expanded_first = first_changed;
         let mut expanded_last = last_changed;
-        let mut expand_for_lines = |lines: &[String]| {
-            for (i, line) in lines.iter().enumerate() {
+        let mut expand_for_lines = |lines: &[String], kitty_rows: &HashSet<usize>| {
+            for &i in kitty_rows {
+                let Some(line) = lines.get(i) else {
+                    continue;
+                };
                 if extract_kitty_image_ids(line).is_empty() {
                     continue;
                 }
@@ -1047,8 +1224,8 @@ impl TuiMainScreenInner {
             }
         };
 
-        expand_for_lines(&self.previous_lines);
-        expand_for_lines(new_lines);
+        expand_for_lines(&self.previous_lines, &self.previous_kitty_rows);
+        expand_for_lines(new_lines, new_kitty_rows);
         (expanded_first, expanded_last)
     }
 
@@ -1072,68 +1249,69 @@ impl TuiMainScreenInner {
         Self::delete_kitty_images(&ids)
     }
 
-    /// Full render helper (upstream `fullRender` closure, tui.ts:1288-1329):
-    /// optionally clear scrollback and viewport, then render all new lines
-    /// wrapped in synchronized output.
-    fn full_render(
-        &mut self,
-        clear: bool,
-        new_lines: Vec<String>,
-        cursor_pos: Option<CursorPos>,
-        width: i32,
-        height: i32,
-    ) {
+    /// Full render helper (upstream `fullRender` closure, tui-main-screen.ts:364-420
+    /// @ 23b38e60): optionally clear scrollback and viewport, then render all
+    /// new lines wrapped in synchronized output. Text lines get their
+    /// [`SEGMENT_RESET`] only when written to the terminal.
+    fn full_render(&mut self, clear: bool, frame: PreparedFrame, width: i32, height: i32) {
         crate::benchmark::mark_paint();
         self.full_redraw_count += 1;
-        let mut buffer = String::from("\x1b[?2026h"); // begin synchronized output
-        if clear {
-            buffer.push_str(&Self::delete_kitty_images(&self.previous_kitty_image_ids));
-            // Clear screen, home, then clear scrollback.
-            buffer.push_str("\x1b[2J\x1b[H\x1b[3J");
-        }
-        let mut i = 0;
-        while i < new_lines.len() {
-            if i > 0 {
-                buffer.push_str("\r\n");
+        let cursor_pos = frame.cursor_pos;
+        let new_lines_len = frame.lines.len();
+        {
+            let new_lines = &frame.lines;
+            let mut buffer = String::from("\x1b[?2026h"); // begin synchronized output
+            if clear {
+                buffer.push_str(&Self::delete_kitty_images(&self.previous_kitty_image_ids));
+                // Clear screen, home, then clear scrollback.
+                buffer.push_str("\x1b[2J\x1b[H\x1b[3J");
             }
-            let line = &new_lines[i];
-            let is_image = is_image_line(line);
-            let image_reserved_rows = if is_image {
-                Self::get_kitty_image_reserved_rows(&new_lines, i, new_lines.len() - 1)
-            } else {
-                1
-            };
-            if image_reserved_rows > 1 && image_reserved_rows as i32 <= height {
-                for _ in 1..image_reserved_rows {
+            let mut i = 0;
+            while i < new_lines.len() {
+                if i > 0 {
                     buffer.push_str("\r\n");
                 }
-                buffer.push_str(&format!("\x1b[{}A", image_reserved_rows - 1));
-                buffer.push_str(line);
-                buffer.push_str(&format!("\x1b[{}B", image_reserved_rows - 1));
-                i += image_reserved_rows;
-                continue;
+                let line = &new_lines[i];
+                let is_image = is_image_line(line);
+                let image_reserved_rows = if is_image {
+                    Self::get_kitty_image_reserved_rows(new_lines, i, new_lines.len() - 1)
+                } else {
+                    1
+                };
+                if image_reserved_rows > 1 && image_reserved_rows as i32 <= height {
+                    for _ in 1..image_reserved_rows {
+                        buffer.push_str("\r\n");
+                    }
+                    buffer.push_str(&format!("\x1b[{}A", image_reserved_rows - 1));
+                    buffer.push_str(line);
+                    buffer.push_str(&format!("\x1b[{}B", image_reserved_rows - 1));
+                    i += image_reserved_rows;
+                    continue;
+                }
+                let guarded = self.guard_line_width(line, i, width, new_lines);
+                buffer.push_str(&guarded);
+                if !is_image {
+                    buffer.push_str(SEGMENT_RESET);
+                }
+                i += 1;
             }
-            let guarded = self.guard_line_width(line, i, width, &new_lines);
-            buffer.push_str(&guarded);
-            i += 1;
+            buffer.push_str("\x1b[?2026l"); // end synchronized output
+            crate::benchmark::terminal_write(&buffer, || self.terminal().write(&buffer));
         }
-        buffer.push_str("\x1b[?2026l"); // end synchronized output
-        crate::benchmark::terminal_write(&buffer, || self.terminal().write(&buffer));
-        self.cursor_row = 0.max(new_lines.len() as i32 - 1);
+        self.cursor_row = 0.max(new_lines_len as i32 - 1);
         self.hardware_cursor_row = self.cursor_row;
         // Reset max lines when clearing, otherwise track growth.
         if clear {
-            self.max_lines_rendered = new_lines.len();
+            self.max_lines_rendered = new_lines_len;
         } else {
-            self.max_lines_rendered = self.max_lines_rendered.max(new_lines.len());
+            self.max_lines_rendered = self.max_lines_rendered.max(new_lines_len);
         }
-        let buffer_length = height.max(new_lines.len() as i32);
+        let buffer_length = height.max(new_lines_len as i32);
         self.previous_viewport_top = 0.max(buffer_length - height);
-        self.position_hardware_cursor(cursor_pos, new_lines.len() as i32);
-        self.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
-        self.previous_lines = new_lines;
+        self.position_hardware_cursor(cursor_pos, new_lines_len as i32);
         self.previous_width = width;
         self.previous_height = height;
+        self.commit_frame(frame);
     }
 
     /// Width guard applied to every line before it is written to the terminal
@@ -1253,7 +1431,7 @@ impl TuiMainScreenInner {
             });
     }
 
-    /// `doRender` (tui.ts:1258-1625).
+    /// `doRender` (tui-main-screen.ts:340-715 @ 23b38e60).
     fn do_render(&mut self) {
         if self.stopped {
             return;
@@ -1295,34 +1473,17 @@ impl TuiMainScreenInner {
         let mut viewport_top = prev_viewport_top;
         let mut hardware_cursor_row = self.hardware_cursor_row;
 
-        // Render all components to get new lines. Resolve fake cursors before
-        // compositing so overlays and line slicing see plain SGR codes
-        // (tui-main-screen.ts:265).
-        let rendered_children = self.render_children(width);
-        crate::benchmark::mark_layout();
-        let mut new_lines = self.resolve_fake_cursors(
-            rendered_children
-                .into_iter()
-                .map(|line| crate::utils::strip_osc133_zone_prefix(&line))
-                .collect(),
-        );
-
-        // Composite overlays into the rendered lines (before differential compare).
-        if !self.overlay_stack.is_empty() {
-            new_lines = self.composite_overlays(new_lines, width, height);
-        }
-
-        // Extract cursor position before applying line resets (marker must be
-        // found first).
-        let cursor_pos = TuiBase::extract_cursor_position(&mut new_lines, height);
-
-        TuiBase::apply_line_resets(&mut new_lines);
+        // Render the components and make the lines ready for the terminal
+        // (tui-main-screen.ts:265-345).
+        let frame = self.prepare_frame(width, height);
+        let cursor_pos = frame.cursor_pos;
+        let new_lines_len = frame.lines.len();
 
         // First render - just output everything without clearing (assumes a
         // clean screen).
         if self.previous_lines.is_empty() && !width_changed && !height_changed {
-            self.log_redraw("first render", new_lines.len(), height);
-            self.full_render(false, new_lines, cursor_pos, width, height);
+            self.log_redraw("first render", new_lines_len, height);
+            self.full_render(false, frame, width, height);
             return;
         }
 
@@ -1333,10 +1494,10 @@ impl TuiMainScreenInner {
                     "terminal width changed ({} -> {})",
                     self.previous_width, width
                 ),
-                new_lines.len(),
+                new_lines_len,
                 height,
             );
-            self.full_render(true, new_lines, cursor_pos, width, height);
+            self.full_render(true, frame, width, height);
             return;
         }
 
@@ -1350,10 +1511,10 @@ impl TuiMainScreenInner {
                     "terminal height changed ({} -> {})",
                     self.previous_height, height
                 ),
-                new_lines.len(),
+                new_lines_len,
                 height,
             );
-            self.full_render(true, new_lines, cursor_pos, width, height);
+            self.full_render(true, frame, width, height);
             return;
         }
 
@@ -1361,7 +1522,7 @@ impl TuiMainScreenInner {
         // clear empty rows (overlays need the padding, so only do this when no
         // overlays are active).
         if self.clear_on_shrink
-            && new_lines.len() < self.max_lines_rendered
+            && new_lines_len < self.max_lines_rendered
             && self.overlay_stack.is_empty()
         {
             self.log_redraw(
@@ -1369,20 +1530,22 @@ impl TuiMainScreenInner {
                     "clearOnShrink (maxLinesRendered={})",
                     self.max_lines_rendered
                 ),
-                new_lines.len(),
+                new_lines_len,
                 height,
             );
-            self.full_render(true, new_lines, cursor_pos, width, height);
+            self.full_render(true, frame, width, height);
             return;
         }
 
-        // Find first and last changed lines.
+        // Find first and last changed lines. A missing row differs from every
+        // line, also from an empty one, so added and removed rows count as
+        // changed (tui-main-screen.ts:458-466 @ 23b38e60).
         let mut first_changed: i32 = -1;
         let mut last_changed: i32 = -1;
-        let max_lines = new_lines.len().max(self.previous_lines.len());
+        let max_lines = new_lines_len.max(self.previous_lines.len());
         for i in 0..max_lines {
-            let old_line = self.previous_lines.get(i).map_or("", String::as_str);
-            let new_line = new_lines.get(i).map_or("", String::as_str);
+            let old_line = self.previous_lines.get(i).map(String::as_str);
+            let new_line = frame.lines.get(i).map(String::as_str);
             if old_line != new_line {
                 if first_changed == -1 {
                     first_changed = i as i32;
@@ -1390,16 +1553,14 @@ impl TuiMainScreenInner {
                 last_changed = i as i32;
             }
         }
-        let appended_lines = new_lines.len() > self.previous_lines.len();
-        if appended_lines {
-            if first_changed == -1 {
-                first_changed = self.previous_lines.len() as i32;
-            }
-            last_changed = new_lines.len() as i32 - 1;
-        }
+        let appended_lines = new_lines_len > self.previous_lines.len();
         if first_changed != -1 {
-            let (expanded_first, expanded_last) =
-                self.expand_changed_range_for_kitty_images(first_changed, last_changed, &new_lines);
+            let (expanded_first, expanded_last) = self.expand_changed_range_for_kitty_images(
+                first_changed,
+                last_changed,
+                &frame.lines,
+                &frame.kitty_rows,
+            );
             first_changed = expanded_first;
             last_changed = expanded_last;
         }
@@ -1411,29 +1572,30 @@ impl TuiMainScreenInner {
         // if it moved.
         if first_changed == -1 {
             crate::benchmark::mark_paint();
-            self.position_hardware_cursor(cursor_pos, new_lines.len() as i32);
+            self.position_hardware_cursor(cursor_pos, new_lines_len as i32);
+            self.commit_frame(frame);
             self.previous_viewport_top = prev_viewport_top;
             self.previous_height = height;
             return;
         }
 
         // All changes are in deleted lines (nothing to render, just clear).
-        if first_changed >= new_lines.len() as i32 {
-            if self.previous_lines.len() > new_lines.len() {
+        if first_changed >= new_lines_len as i32 {
+            if self.previous_lines.len() > new_lines_len {
                 crate::benchmark::mark_paint();
                 let mut buffer = String::from("\x1b[?2026h");
                 buffer.push_str(&self.delete_changed_kitty_images(first_changed, last_changed));
                 // Move to the end of new content (clamp to 0 for empty content).
-                let target_row = 0.max(new_lines.len() as i32 - 1);
+                let target_row = 0.max(new_lines_len as i32 - 1);
                 if target_row < prev_viewport_top {
                     self.log_redraw(
                         &format!(
                             "deleted lines moved viewport up ({target_row} < {prev_viewport_top})"
                         ),
-                        new_lines.len(),
+                        new_lines_len,
                         height,
                     );
-                    self.full_render(true, new_lines, cursor_pos, width, height);
+                    self.full_render(true, frame, width, height);
                     return;
                 }
                 let line_diff = compute_line_diff(
@@ -1449,17 +1611,17 @@ impl TuiMainScreenInner {
                 }
                 buffer.push('\r');
                 // Clear extra lines without scrolling.
-                let extra_lines = self.previous_lines.len() - new_lines.len();
+                let extra_lines = self.previous_lines.len() - new_lines_len;
                 if extra_lines > height.max(0) as usize {
                     self.log_redraw(
                         &format!("extraLines > height ({extra_lines} > {height})"),
-                        new_lines.len(),
+                        new_lines_len,
                         height,
                     );
-                    self.full_render(true, new_lines, cursor_pos, width, height);
+                    self.full_render(true, frame, width, height);
                     return;
                 }
-                let clear_start_offset: i32 = if new_lines.is_empty() { 0 } else { 1 };
+                let clear_start_offset: i32 = if new_lines_len == 0 { 0 } else { 1 };
                 if extra_lines > 0 && clear_start_offset > 0 {
                     buffer.push_str(&format!("\x1b[{clear_start_offset}B"));
                 }
@@ -1478,12 +1640,11 @@ impl TuiMainScreenInner {
                 self.cursor_row = target_row;
                 self.hardware_cursor_row = target_row;
             }
-            self.position_hardware_cursor(cursor_pos, new_lines.len() as i32);
-            self.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
-            self.previous_lines = new_lines;
+            self.position_hardware_cursor(cursor_pos, new_lines_len as i32);
             self.previous_width = width;
             self.previous_height = height;
             self.previous_viewport_top = prev_viewport_top;
+            self.commit_frame(frame);
             return;
         }
 
@@ -1493,10 +1654,10 @@ impl TuiMainScreenInner {
         if first_changed < prev_viewport_top {
             self.log_redraw(
                 &format!("firstChanged < viewportTop ({first_changed} < {prev_viewport_top})"),
-                new_lines.len(),
+                new_lines_len,
                 height,
             );
-            self.full_render(true, new_lines, cursor_pos, width, height);
+            self.full_render(true, frame, width, height);
             return;
         }
 
@@ -1547,17 +1708,18 @@ impl TuiMainScreenInner {
         // Only render changed lines (firstChanged to lastChanged), not all
         // lines to end. This reduces flicker when only a single line changes
         // (e.g., spinner animation).
-        let render_end = last_changed.min(new_lines.len() as i32 - 1);
+        let render_end = last_changed.min(new_lines_len as i32 - 1);
         let mut i = first_changed;
+        let mut fallback_full_render = false;
         while i <= render_end {
             if i > first_changed {
                 buffer.push_str("\r\n");
             }
-            let line = new_lines[i as usize].clone();
+            let line = frame.lines[i as usize].clone();
             let is_image = is_image_line(&line);
             let image_reserved_rows = if is_image {
                 Self::get_kitty_image_reserved_rows(
-                    &new_lines,
+                    &frame.lines,
                     i as usize,
                     render_end.max(0) as usize,
                 )
@@ -1578,11 +1740,11 @@ impl TuiMainScreenInner {
                         &format!(
                             "kitty image taller than screen ({image_reserved_rows} > {height})"
                         ),
-                        new_lines.len(),
+                        new_lines_len,
                         height,
                     );
-                    self.full_render(true, new_lines, cursor_pos, width, height);
-                    return;
+                    fallback_full_render = true;
+                    break;
                 }
 
                 buffer.push_str("\x1b[2K");
@@ -1602,24 +1764,31 @@ impl TuiMainScreenInner {
             buffer.push_str("\x1b[2K"); // clear current line
             let line = match is_image {
                 true => line,
-                false => self.guard_line_width(&line, i as usize, width, &new_lines),
+                false => self.guard_line_width(&line, i as usize, width, &frame.lines),
             };
             buffer.push_str(&line);
+            if !is_image {
+                buffer.push_str(SEGMENT_RESET);
+            }
             i += 1;
+        }
+        if fallback_full_render {
+            self.full_render(true, frame, width, height);
+            return;
         }
 
         // Track where the cursor ended up after rendering.
         let mut final_cursor_row = render_end;
 
         // If we had more lines before, clear them and move the cursor back.
-        if self.previous_lines.len() > new_lines.len() {
+        if self.previous_lines.len() > new_lines_len {
             // Move to the end of new content first if we stopped before it.
-            if render_end < new_lines.len() as i32 - 1 {
-                let move_down = new_lines.len() as i32 - 1 - render_end;
+            if render_end < new_lines_len as i32 - 1 {
+                let move_down = new_lines_len as i32 - 1 - render_end;
                 buffer.push_str(&format!("\x1b[{move_down}B"));
-                final_cursor_row = new_lines.len() as i32 - 1;
+                final_cursor_row = new_lines_len as i32 - 1;
             }
-            let extra_lines = self.previous_lines.len() - new_lines.len();
+            let extra_lines = self.previous_lines.len() - new_lines_len;
             for _ in 0..extra_lines {
                 buffer.push_str("\r\n\x1b[2K");
             }
@@ -1645,9 +1814,9 @@ impl TuiMainScreenInner {
             let mut debug_data = format!(
                 "firstChanged: {first_changed}\nviewportTop: {viewport_top}\ncursorRow: {}\nheight: {height}\nlineDiff: {line_diff}\nhardwareCursorRow: {hardware_cursor_row}\nrenderEnd: {render_end}\nfinalCursorRow: {final_cursor_row}\ncursorPos: {cursor_pos:?}\nnewLines.length: {}\npreviousLines.length: {}\n\n=== newLines ===\n{:#?}\n\n=== previousLines ===\n{:#?}\n\n=== buffer ===\n{:?}\n",
                 self.cursor_row,
-                new_lines.len(),
+                new_lines_len,
                 self.previous_lines.len(),
-                new_lines,
+                frame.lines,
                 self.previous_lines,
                 buffer
             );
@@ -1661,19 +1830,18 @@ impl TuiMainScreenInner {
         // Track cursor position for the next render. cursorRow tracks the end
         // of content (for viewport calculation); hardwareCursorRow tracks the
         // actual terminal cursor position (for movement).
-        self.cursor_row = 0.max(new_lines.len() as i32 - 1);
+        self.cursor_row = 0.max(new_lines_len as i32 - 1);
         self.hardware_cursor_row = final_cursor_row;
         // Track the terminal's working area (grows but doesn't shrink unless cleared).
-        self.max_lines_rendered = self.max_lines_rendered.max(new_lines.len());
+        self.max_lines_rendered = self.max_lines_rendered.max(new_lines_len);
         self.previous_viewport_top = prev_viewport_top.max(final_cursor_row - height + 1);
 
         // Position the hardware cursor for IME.
-        self.position_hardware_cursor(cursor_pos, new_lines.len() as i32);
+        self.position_hardware_cursor(cursor_pos, new_lines_len as i32);
 
-        self.previous_kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
-        self.previous_lines = new_lines;
         self.previous_width = width;
         self.previous_height = height;
+        self.commit_frame(frame);
     }
 
     /// Render all children (upstream `Container.render` on the TUI itself,
@@ -1733,21 +1901,26 @@ impl TuiMainScreenInner {
         self.fire_expired_queries(now);
     }
 
-    /// `restoreRenderState` body (tui-main-screen.ts:80-89): image lines are
-    /// filtered to `""` (their pixels do not survive a renderer swap) and the
-    /// kitty image id set is cleared.
+    /// `restoreRenderState` body (tui-main-screen.ts:169-177 @ 23b38e60):
+    /// image lines are replaced with [`REDRAW_LINE`] (their pixels do not
+    /// survive a renderer swap, and the unknown sentinel differs from every
+    /// next line so the row is redrawn) and the reuse caches plus the kitty
+    /// image id set are cleared.
     fn restore_render_state(&mut self, state: TuiMainScreenRenderState) {
         self.previous_lines = state
             .previous_lines
             .into_iter()
             .map(|line| {
                 if is_image_line(&line) {
-                    String::new()
+                    REDRAW_LINE.to_string()
                 } else {
                     line
                 }
             })
             .collect();
+        self.previous_raw_lines = Vec::new();
+        self.previous_pure_rows = 0;
+        self.previous_kitty_rows = HashSet::new();
         self.previous_kitty_image_ids = Vec::new();
         self.previous_width = state.previous_width;
         self.previous_height = state.previous_height;
@@ -3139,6 +3312,342 @@ mod tests {
                 "Editor 1", "Editor 2",
             ]
         );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    // -------------------------------------------------------------------------
+    // tui-render.test.ts: "TUI line reuse" (#6665 / #12991, V111-05 R2-C02)
+    // -------------------------------------------------------------------------
+
+    fn prepared_text_lines(tui: &TuiMainScreen) -> usize {
+        lock_shared(&tui.inner).prepared_text_lines
+    }
+
+    #[test]
+    fn v111_prepares_only_changed_rows_and_the_bottom_screen() {
+        let terminal = VirtualTerminal::new(20, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&[]);
+        tui.add_child(component);
+        *lock_shared(&lines) = (0..30).map(|i| format!("Line {i}")).collect();
+        tui.start();
+        settle(&tui);
+
+        lock_shared(&tui.inner).prepared_text_lines = 0;
+        let mut updated: Vec<String> = (0..29).map(|i| format!("Line {i}")).collect();
+        updated.push("Status".to_string());
+        *lock_shared(&lines) = updated;
+        tui.request_render(false);
+        settle(&tui);
+        assert_eq!(prepared_text_lines(&tui), 5);
+        assert_eq!(
+            terminal.get_viewport(),
+            vec!["Line 25", "Line 26", "Line 27", "Line 28", "Status"]
+        );
+
+        // A changed line above the screen is prepared again and redrawn.
+        lock_shared(&tui.inner).prepared_text_lines = 0;
+        terminal.clear_writes();
+        let mut changed = vec!["Changed 0".to_string()];
+        changed.extend((1..29).map(|i| format!("Line {i}")));
+        changed.push("Status".to_string());
+        *lock_shared(&lines) = changed;
+        tui.request_render(false);
+        settle(&tui);
+        assert_eq!(prepared_text_lines(&tui), 6);
+        assert!(
+            terminal.get_writes().contains("Changed 0"),
+            "changed top row redrawn: {:?}",
+            terminal.get_writes()
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_clears_a_removed_trailing_empty_line_and_appends_after_it() {
+        let terminal = VirtualTerminal::new(20, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&["top", "a", ""]);
+        tui.add_child(component);
+        tui.start();
+        settle(&tui);
+
+        // The removed row stores "" (lines are kept without their reset), so
+        // it must still count as changed.
+        terminal.clear_writes();
+        set_lines(&lines, &["top", "a"]);
+        tui.request_render(false);
+        settle(&tui);
+        assert!(
+            terminal.get_writes().contains("\x1b[2K"),
+            "the removed row is cleared: {:?}",
+            terminal.get_writes()
+        );
+
+        set_lines(&lines, &["top", "a", "b"]);
+        tui.request_render(false);
+        settle(&tui);
+        assert_eq!(terminal.get_viewport(), vec!["top", "a", "b", "", ""]);
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_resolves_fake_cursors_above_the_screen_when_hardware_cursor_changes() {
+        let terminal = VirtualTerminal::new(20, 5);
+        let tui = new_tui(&terminal);
+        let mut input = crate::components::input::Input::new();
+        input.set_value("abc");
+        input.handle_input("\x01"); // Ctrl+A: the cursor on "a"
+        let input_component = shared_component(input);
+        let (filler, filler_lines) = test_component(&[]);
+        *lock_shared(&filler_lines) = (0..10).map(|i| format!("Line {i}")).collect();
+        tui.add_child(input_component.clone());
+        tui.add_child(filler);
+        tui.set_focus(Some(input_component));
+        tui.start();
+        settle(&tui);
+        tui.request_render(false);
+        settle(&tui);
+
+        terminal.clear_writes();
+        tui.set_show_hardware_cursor(true);
+        settle(&tui);
+        let writes = terminal.get_writes();
+        assert!(
+            writes.contains("> abc"),
+            "the input row is drawn again without its fake cursor: {writes:?}"
+        );
+        assert!(
+            !writes.contains("\x1b[7m"),
+            "no reverse-video cursor with the hardware cursor: {writes:?}"
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_restores_the_rows_an_overlay_covered_once_it_closes() {
+        let terminal = VirtualTerminal::new(20, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&[]);
+        tui.add_child(component);
+        *lock_shared(&lines) = (0..30).map(|i| format!("Line {i}")).collect();
+        tui.start();
+        settle(&tui);
+
+        let (overlay, _) = test_component(&["OVERLAY"]);
+        let handle = tui.show_overlay(
+            overlay,
+            Some(OverlayOptions {
+                width: Some(SizeValue::Absolute(10)),
+                anchor: Some(OverlayAnchor::TopLeft),
+                ..Default::default()
+            }),
+        );
+        settle(&tui);
+        assert!(terminal.get_viewport()[0].starts_with("OVERLAY"));
+
+        handle.hide();
+        settle(&tui);
+        assert_eq!(
+            terminal.get_viewport(),
+            vec!["Line 25", "Line 26", "Line 27", "Line 28", "Line 29"]
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_draws_an_image_above_the_screen_again_after_an_overlay_hid_it() {
+        let _lock = state_lock();
+        let _caps = CapsGuard::kitty(10.0);
+        let terminal = VirtualTerminal::new(40, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&[]);
+        tui.add_child(component);
+        // The image starts above the screen and reaches its first row. Its
+        // rows are not registered yet, so the tallest registered image does
+        // not yet cover the distance from its line to the screen.
+        let reach = crate::terminal_image::get_max_kitty_image_rows() + 3;
+        let image = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(2),
+                rows: Some(reach as u32),
+                image_id: Some(93),
+                move_cursor: Some(false),
+            },
+        );
+        let filler_len = 30usize.max(reach + 10);
+        let filler: Vec<String> = (0..filler_len).map(|i| format!("Line {i}")).collect();
+        let image_row = filler_len - 5 - (reach - 1);
+        let mut content = filler.clone();
+        content[image_row] = image.clone();
+        *lock_shared(&lines) = content;
+        tui.start();
+        settle(&tui);
+
+        // Rendering the overlay registers an image as tall as the reach, so
+        // the overlay hides the image.
+        struct RegisteringOverlay {
+            reach: u32,
+        }
+        impl Component for RegisteringOverlay {
+            fn render(&self, _width: usize) -> Vec<String> {
+                crate::terminal_image::register_kitty_image_metadata(
+                    crate::terminal_image::KittyImageMetadata {
+                        image_id: 94,
+                        columns: 2,
+                        rows: self.reach,
+                        width_px: 20.0,
+                        height_px: 20.0,
+                    },
+                );
+                vec!["OVERLAY".to_string()]
+            }
+        }
+        let handle = tui.show_overlay(
+            shared_component(RegisteringOverlay {
+                reach: reach as u32,
+            }),
+            Some(OverlayOptions {
+                width: Some(SizeValue::Absolute(10)),
+                anchor: Some(OverlayAnchor::TopLeft),
+                ..Default::default()
+            }),
+        );
+        settle(&tui);
+
+        terminal.clear_writes();
+        handle.hide();
+        settle(&tui);
+        assert!(
+            terminal.get_writes().contains(&image),
+            "the image line is drawn again once the overlay closes: {:?}",
+            terminal.get_writes()
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_redraws_former_image_rows_after_restoring_render_state() {
+        let terminal = VirtualTerminal::new(40, 5);
+        let (component, lines) = test_component(&[]);
+        *lock_shared(&lines) = vec![
+            "top".to_string(),
+            encode_kitty(
+                "AAAA",
+                &KittyEncodeOptions {
+                    columns: Some(2),
+                    rows: Some(1),
+                    image_id: Some(95),
+                    move_cursor: Some(false),
+                },
+            ),
+        ];
+        let first = new_tui(&terminal);
+        first.add_child(component.clone());
+        first.start();
+        settle(&first);
+        let state = first.capture_render_state();
+        first.stop(TuiStopOptions {
+            preserve_screen: true,
+        });
+
+        let second = new_tui(&terminal);
+        second.add_child(component);
+        second.restore_render_state(state);
+        set_lines(&lines, &["top", ""]);
+        terminal.clear_writes();
+        second.start();
+        settle(&second);
+        assert!(
+            terminal.get_writes().contains("\x1b[2K"),
+            "the former image row is cleared: {:?}",
+            terminal.get_writes()
+        );
+        second.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_deletes_images_of_reused_rows_above_the_screen_during_full_redraws() {
+        let terminal = VirtualTerminal::new(40, 5);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&[]);
+        tui.add_child(component);
+        let image = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(2),
+                rows: Some(1),
+                image_id: Some(91),
+                move_cursor: Some(false),
+            },
+        );
+        let mut content = vec![image];
+        content.extend((0..10).map(|i| format!("Line {i}")));
+        *lock_shared(&lines) = content.clone();
+        tui.start();
+        settle(&tui);
+
+        let mut updated: Vec<String> = content[..10].to_vec();
+        updated.push("Status".to_string());
+        *lock_shared(&lines) = updated;
+        tui.request_render(false);
+        settle(&tui);
+
+        terminal.clear_writes();
+        terminal.resize(50, 5);
+        settle(&tui);
+        assert!(
+            terminal.get_writes().contains(&delete_kitty_image(91)),
+            "reused row image id deleted on full redraw: {:?}",
+            terminal.get_writes()
+        );
+        tui.stop(TuiStopOptions::default());
+    }
+
+    #[test]
+    fn v111_keeps_lines_without_segment_reset_and_strips_cursor_markers() {
+        let terminal = VirtualTerminal::new(20, 2);
+        let tui = new_tui(&terminal);
+        let (component, lines) = test_component(&[]);
+        tui.add_child(component);
+        *lock_shared(&lines) = vec![
+            format!("offscreen{CURSOR_MARKER}"),
+            format!("a{CURSOR_MARKER}"),
+            format!("visible-b{CURSOR_MARKER}"),
+        ];
+        tui.start();
+        settle(&tui);
+
+        let writes = terminal.get_writes();
+        assert!(
+            !writes.contains(CURSOR_MARKER),
+            "internal cursor markers must not reach the terminal: {writes:?}"
+        );
+        assert!(
+            writes.contains(SEGMENT_RESET),
+            "text lines are reset on output"
+        );
+        let inner = lock_shared(&tui.inner);
+        assert!(
+            inner
+                .previous_lines
+                .iter()
+                .all(|line| !line.ends_with(SEGMENT_RESET)),
+            "previous_lines must not accumulate trailing resets: {:?}",
+            inner.previous_lines
+        );
+        assert_eq!(inner.previous_lines.len(), 3);
+        assert_eq!(inner.previous_lines[0], "offscreen");
+        drop(inner);
+        let state = tui.capture_render_state();
+        assert!(
+            state
+                .previous_lines
+                .iter()
+                .all(|line| !line.ends_with(SEGMENT_RESET))
+        );
+        assert_eq!(terminal.get_cursor_position(), (9, 1));
         tui.stop(TuiStopOptions::default());
     }
 
@@ -6656,9 +7165,14 @@ mod tests {
         let restored = tui.capture_render_state();
         assert_eq!(
             restored.previous_lines,
-            vec![String::new(), "plain".to_string()]
+            vec![REDRAW_LINE.to_string(), "plain".to_string()]
         );
-        assert!(lock_shared(&tui.inner).previous_kitty_image_ids.is_empty());
+        let inner = lock_shared(&tui.inner);
+        assert!(inner.previous_kitty_image_ids.is_empty());
+        assert!(inner.previous_raw_lines.is_empty());
+        assert_eq!(inner.previous_pure_rows, 0);
+        assert!(inner.previous_kitty_rows.is_empty());
+        drop(inner);
         tui.stop(TuiStopOptions::default());
     }
 

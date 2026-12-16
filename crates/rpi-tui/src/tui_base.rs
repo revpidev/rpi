@@ -1274,16 +1274,16 @@ impl TuiBase {
     /// (`doRender`, tui-alt-screen.ts:990) renderers (T31).
     pub(crate) fn composite_overlays(
         &self,
-        lines: Vec<String>,
+        lines: &[String],
         term_width: i32,
         term_height: i32,
     ) -> Vec<String> {
         if self.overlay_stack.is_empty() {
             // `this.renderedOverlayLayouts = []` (tui.ts:1281 @ 9841914).
             self.rendered_overlay_layouts.borrow_mut().clear();
-            return lines;
+            return lines.to_vec();
         }
-        let mut result = lines;
+        let mut result = lines.to_vec();
 
         // Pre-render all visible overlays and calculate positions.
         struct Rendered {
@@ -1407,15 +1407,34 @@ impl TuiBase {
         result
     }
 
-    /// `applyLineResets` (tui.ts:1099-1108): normalize terminal output and
-    /// append SGR + OSC 8 reset to every non-image line. Shared by both
-    /// renderers (T31).
+    /// Make a text line ready for the terminal, except for the
+    /// [`SEGMENT_RESET`] that ends it: drop cursor markers and normalize it
+    /// (`prepareTextLine`, tui.ts:1587-1597 @ 23b38e60).
+    pub(crate) fn prepare_text_line(line: &str) -> String {
+        // Cursor markers are internal render metadata and must never reach
+        // terminal output.
+        if line.contains(CURSOR_MARKER) {
+            normalize_terminal_output(&line.replace(CURSOR_MARKER, ""))
+        } else {
+            normalize_terminal_output(line)
+        }
+    }
+
+    /// `applyLineResets` (tui.ts:1581-1588 @ 23b38e60): normalize terminal
+    /// output and append SGR + OSC 8 reset to every non-image line. Shared by
+    /// both renderers (T31).
     pub(crate) fn apply_line_resets(lines: &mut [String]) {
         for line in lines {
             if !is_image_line(line) {
-                *line = normalize_terminal_output(line) + SEGMENT_RESET;
+                *line = Self::prepare_text_line(line) + SEGMENT_RESET;
             }
         }
+    }
+
+    /// `resolveFakeCursor` (tui.ts:1643-1647 @ 23b38e60): resolve the fake
+    /// cursor markers of one line.
+    pub(crate) fn resolve_fake_cursor(&self, line: String) -> String {
+        resolve_fake_cursor_line(line, self.show_hardware_cursor)
     }
 
     /// `resolveFakeCursors` (tui.ts:1504-1510): turn fake-cursor markers into
@@ -1426,7 +1445,7 @@ impl TuiBase {
     pub(crate) fn resolve_fake_cursors(&self, lines: Vec<String>) -> Vec<String> {
         lines
             .into_iter()
-            .map(|line| resolve_fake_cursor_line(line, self.show_hardware_cursor))
+            .map(|line| self.resolve_fake_cursor(line))
             .collect()
     }
 

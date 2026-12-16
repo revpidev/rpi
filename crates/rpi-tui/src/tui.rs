@@ -1323,7 +1323,9 @@ pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `TUI.SEGMENT_RESET` (tui.ts:1097): SGR reset + OSC 8 hyperlink terminator.
-pub(crate) const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
+/// Ends every text line written to the terminal, so styles and hyperlinks
+/// never carry into the next line.
+pub const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
 
 /// Upstream `compositeTuiLine` (tui.ts:253-282 @ 4181f66): composite overlay
 /// content into a terminal line at a fixed column. Module-level public
