@@ -475,5 +475,24 @@ mod tests {
             parsed,
             "CHANGELOG.md top section must match VERSION {version} (base {base})"
         );
+        // Version sections must use `###` for their subsections: a `## `
+        // heading resets the parser section (upstream changelog.ts), which
+        // would silently drop the Breaking changes and Known boundaries
+        // from `/changelog` and the post-upgrade What's New block.
+        assert!(
+            entries[0].content.contains("Breaking changes"),
+            "CHANGELOG.md top section lost its Breaking changes subsection: {}",
+            entries[0].content
+        );
+        assert!(
+            entries[0].content.contains("Known boundaries"),
+            "CHANGELOG.md top section lost its Known boundaries subsection: {}",
+            entries[0].content
+        );
+        let display = changelog_for_display(Some("0.1.10"), "0.1.11").expect("new changelog");
+        assert!(
+            display.contains("Breaking changes") && display.contains("Known boundaries"),
+            "What's New for 0.1.11 lost its subsections: {display}"
+        );
     }
 }
