@@ -156,6 +156,13 @@ fn next_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `pi.appendUsage(record)` (extensions/types.ts:2162, 1830 @ 23b38e60):
+/// append model-attributed usage without participating in the LLM context.
+/// The record shape is `{kind, provider, model, usage, note?}`.
+pub fn append_usage(record: &Value) -> Result<(), String> {
+    host_call("appendUsage", record.clone()).map(|_| ())
+}
+
 // ============================================================================
 // Extension builder + dispatch table
 // ============================================================================

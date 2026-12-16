@@ -5232,6 +5232,32 @@ impl AgentSession {
         }
     }
 
+    /// `appendUsage` (agent-session.ts:3656-3659 @ 23b38e60): append
+    /// model-attributed usage to the session and emit `entry_appended`.
+    pub fn append_usage(
+        &self,
+        kind: &str,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        note: Option<&str>,
+    ) {
+        let entry = {
+            let result =
+                lock(&self.inner.session_manager).append_usage(kind, provider, model, usage, note);
+            match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!("session append failed: {error}");
+                    return;
+                }
+            }
+        };
+        self.emit(AgentSessionEvent::Session(SessionEvent::EntryAppended {
+            entry: Box::new(SessionEntry::Usage(entry)),
+        }));
+    }
+
     /// `clearQueue` (agent-session.ts:1510-1518).
     pub fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
         let steering = std::mem::take(&mut *lock(&self.inner.steering_messages));

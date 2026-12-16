@@ -8537,6 +8537,55 @@ async fn program_resume_command_derives_from_the_persisted_session() {
     assert!(get_program_resume_command(&session, &[]).is_some());
 }
 
+/// V111-04 R2-B05 (interactive-mode.ts:3704-3707 @ 23b38e60): any
+/// `SessionEntry::Usage` entry invalidates the footer and re-renders; only
+/// `cache_warm` adds a transcript notice.
+#[tokio::test]
+async fn entry_appended_usage_refreshes_the_footer_for_any_kind() {
+    let (mode, _terminal, session, _tmp) = mode_harness_file_backed().await;
+    let ui = &mode.ui_state;
+    let before_chat = lock(&ui.chat_container).render(120).join("\n");
+    let usage = rpi_ai::types::Usage {
+        input: 100,
+        output: 20,
+        cache_read: 0,
+        cache_write: 0,
+        cache_write1h: None,
+        reasoning: None,
+        image_output: None,
+        total_tokens: 120,
+        cost: rpi_ai::types::UsageCost {
+            input: 0.01,
+            output: 0.02,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            total: 0.03,
+            total_from_provider: None,
+        },
+    };
+    let entry = {
+        let manager = session.session_manager();
+        let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        manager
+            .append_usage("subagent", "faux", "faux-1", usage, None)
+            .expect("usage entry")
+    };
+    ui.push(UiCommand::EntryAppended(
+        rpi_agent::session::SessionEntry::Usage(entry),
+    ));
+    ui.drain_events();
+    let footer = lock(&ui.footer).render(120).join("\n");
+    assert!(
+        footer.contains("0.03"),
+        "footer shows the new cost: {footer}"
+    );
+    let after_chat = lock(&ui.chat_container).render(120).join("\n");
+    assert_eq!(
+        before_chat, after_chat,
+        "non-cache_warm usage adds no transcript notice"
+    );
+}
+
 /// V111-04 R2-B03 (`getResumeArgs`, interactive-mode.ts:367-385 @
 /// 23b38e60): `--session-dir` is emitted only for a custom session dir, and
 /// a session file outside the session directory resumes by its path instead

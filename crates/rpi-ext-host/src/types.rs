@@ -1018,6 +1018,21 @@ pub struct SessionFileInfo {
     pub id: String,
 }
 
+/// Usage recorded with `pi.appendUsage()` (extensions/types.ts:2162 @
+/// 23b38e60): `kind` names its source (e.g. "subagent"), `note` qualifies it.
+/// `usage` stays raw JSON at the host boundary and is validated into
+/// `rpi_ai::types::Usage` by the session adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub kind: String,
+    pub provider: String,
+    pub model: String,
+    pub usage: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// `ctx.sessionStats()` result (rpi additive host-call, ADR-0040 / V18-02):
 /// the host's absolute, consistent snapshot of the current session. All
 /// fields come from one `SessionManager` lock; `sessionFile` is omitted for

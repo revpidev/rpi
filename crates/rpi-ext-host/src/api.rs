@@ -615,6 +615,13 @@ pub trait HostActions: Send + Sync {
     /// `appendEntry` (types.ts:1295).
     fn append_entry(&self, custom_type: &str, data: Option<Value>);
 
+    /// `appendUsage` (types.ts:1830 @ 23b38e60): record model-attributed
+    /// usage that does not participate in the LLM context. Default no-op so
+    /// legacy/mock action sets keep compiling.
+    fn append_usage(&self, _record: crate::types::UsageRecord) -> Result<(), ExtError> {
+        Ok(())
+    }
+
     /// `setSessionName` / `getSessionName` (types.ts:1302-1305).
     fn set_session_name(&self, name: &str);
     fn get_session_name(&self) -> Option<String>;
@@ -3658,6 +3665,14 @@ impl ExtensionApi {
             .require_actions()?
             .append_entry(custom_type, data);
         Ok(())
+    }
+
+    /// `pi.appendUsage(record)` (loader.ts:420-423 @ 23b38e60). The
+    /// capability check lives at the host-call boundary
+    /// (`Capability::Session`); unbound action sets use the default no-op.
+    pub fn append_usage(&self, record: crate::types::UsageRecord) -> Result<(), ExtError> {
+        self.runtime.assert_active()?;
+        self.runtime.require_actions()?.append_usage(record)
     }
 
     /// `pi.setSessionName(name)` (loader.ts:319-322).

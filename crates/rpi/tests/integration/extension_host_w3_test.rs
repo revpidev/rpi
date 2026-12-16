@@ -1148,6 +1148,97 @@ async fn w3_exec_runs_command_and_reports_timeout() {
 }
 
 // ---------------------------------------------------------------------------
+// V111-04 R2-B05: pi.appendUsage() (native carrier)
+// ---------------------------------------------------------------------------
+
+/// `pi.appendUsage(record)` writes a `SessionEntry::Usage` entry, emits
+/// `entry_appended` with the entry and makes the usage visible to
+/// `ctx.sessionStats()` (the footer/statusline aggregation source).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_append_usage_writes_entry_emits_event_and_updates_stats() {
+    let (host, slot) = host_with_api(Vec::new()).await;
+    let fixture = session_fixture(Vec::new(), host, FauxProviderOptions::default()).await;
+    let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let collected = events.clone();
+    let _unsubscribe = fixture.session.subscribe(Arc::new(move |event| {
+        collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(serde_json::to_value(event).expect("event serializes"));
+    }));
+
+    let api = slot_api(&slot);
+    api.append_usage(rpi_ext_host::types::UsageRecord {
+        kind: "subagent".to_owned(),
+        provider: "faux".to_owned(),
+        model: "faux-1".to_owned(),
+        usage: json!({
+            "input": 100,
+            "output": 20,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 120,
+            "cost": {"input": 0.01, "output": 0.02, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.03}
+        }),
+        note: Some("subagent run".to_owned()),
+    })
+    .expect("append usage");
+
+    let entry = {
+        let manager = fixture.session.session_manager();
+        let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        manager
+            .get_entries()
+            .into_iter()
+            .find_map(|stored| match stored.known() {
+                Some(rpi_agent::session::SessionEntry::Usage(entry)) => Some(entry.clone()),
+                _ => None,
+            })
+            .expect("usage entry persisted")
+    };
+    assert_eq!(entry.kind, "subagent");
+    assert_eq!(entry.provider, "faux");
+    assert_eq!(entry.model, "faux-1");
+    assert_eq!(entry.usage.input, 100);
+    assert_eq!(entry.usage.output, 20);
+    assert_eq!(entry.note.as_deref(), Some("subagent run"));
+
+    let appended = events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|event| event["type"] == "entry_appended")
+        .cloned()
+        .expect("entry_appended event");
+    assert_eq!(appended["entry"]["type"], json!("usage"));
+    assert_eq!(appended["entry"]["kind"], json!("subagent"));
+
+    let stats = api
+        .context()
+        .session_stats()
+        .expect("session stats")
+        .expect("bound stats");
+    assert_eq!(stats.tokens.input, 100);
+    assert_eq!(stats.tokens.output, 20);
+    assert!((stats.cost - 0.03).abs() < 1e-9, "cost: {}", stats.cost);
+
+    // Malformed usage JSON is rejected before touching the session.
+    let error = api
+        .append_usage(rpi_ext_host::types::UsageRecord {
+            kind: "subagent".to_owned(),
+            provider: "faux".to_owned(),
+            model: "faux-1".to_owned(),
+            usage: json!({"input": "not-a-number"}),
+            note: None,
+        })
+        .expect_err("invalid usage rejected");
+    assert!(
+        matches!(error, rpi_ext_host::error::ExtError::InvalidInput(_)),
+        "unexpected error: {error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // V111-04 R2-B01: `<model>` section follows model switches
 // ---------------------------------------------------------------------------
 

@@ -306,6 +306,27 @@ impl HostActions for SessionHostActions {
         }
     }
 
+    /// `appendUsage` (agent-session.ts:3656-3659 @ 23b38e60): validate the
+    /// raw usage JSON into `Usage` and append the entry (emits
+    /// `entry_appended` inside the session).
+    fn append_usage(
+        &self,
+        record: rpi_ext_host::types::UsageRecord,
+    ) -> Result<(), rpi_ext_host::error::ExtError> {
+        let usage: rpi_ai::types::Usage = serde_json::from_value(record.usage)
+            .map_err(|error| rpi_ext_host::error::ExtError::InvalidInput(error.to_string()))?;
+        if let Some(session) = self.session() {
+            session.append_usage(
+                &record.kind,
+                &record.provider,
+                &record.model,
+                usage,
+                record.note.as_deref(),
+            );
+        }
+        Ok(())
+    }
+
     /// `setSessionName` (agent-session.ts:2383-2385) — fires
     /// `session_info_changed` inside.
     fn set_session_name(&self, name: &str) {

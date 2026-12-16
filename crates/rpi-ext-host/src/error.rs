@@ -10,6 +10,10 @@ pub enum ExtError {
     #[error("extension call failed: {0}")]
     Call(String),
 
+    /// A host-call argument failed validation (malformed record shape).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("capability denied: {0}")]
     CapabilityDenied(String),
 

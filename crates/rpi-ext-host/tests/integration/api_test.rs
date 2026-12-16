@@ -33,6 +33,7 @@ struct MockActions {
     refresh_count: Mutex<usize>,
     registered_providers: Mutex<Vec<(String, Value)>>,
     appended_entries: Mutex<Vec<(String, Option<Value>)>>,
+    appended_usage: Mutex<Vec<ext::UsageRecord>>,
     labels: Mutex<Vec<(String, Option<String>)>>,
     fail_provider_registration: bool,
 }
@@ -53,6 +54,14 @@ impl HostActions for MockActions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((custom_type.to_owned(), data));
+    }
+
+    fn append_usage(&self, record: ext::UsageRecord) -> Result<(), ExtError> {
+        self.appended_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record);
+        Ok(())
     }
 
     fn set_session_name(&self, name: &str) {
@@ -375,6 +384,14 @@ async fn api_actions_forward_after_bind() {
     assert!(api.set_model(json!({"id": "m"})).await.unwrap());
     assert_eq!(api.exec("ls", &[], None).await.unwrap().stdout, "out");
     api.append_entry("note", Some(json!({"n": 1}))).unwrap();
+    api.append_usage(ext::UsageRecord {
+        kind: "subagent".to_owned(),
+        provider: "acme".to_owned(),
+        model: "m1".to_owned(),
+        usage: json!({"input": 1}),
+        note: Some("note".to_owned()),
+    })
+    .unwrap();
     api.set_label("entry-1", Some("pinned")).unwrap();
 
     assert_eq!(
@@ -389,6 +406,17 @@ async fn api_actions_forward_after_bind() {
         api.get_session_name().unwrap().as_deref(),
         Some("session-1")
     );
+    {
+        let records = actions
+            .appended_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, "subagent");
+        assert_eq!(records[0].provider, "acme");
+        assert_eq!(records[0].model, "m1");
+        assert_eq!(records[0].note.as_deref(), Some("note"));
+    }
     assert_eq!(api.get_active_tools().unwrap(), ["bash"]);
     assert_eq!(api.get_thinking_level().unwrap(), "high");
     assert_eq!(

@@ -2921,8 +2921,14 @@ impl InteractiveUi {
                         self.add_custom_entry_to_chat(&entry);
                         self.render_handle.request_render();
                     }
-                    SessionEntry::Usage(usage_entry) if usage_entry.kind == "cache_warm" => {
-                        self.add_cache_warming_usage(&usage_entry);
+                    SessionEntry::Usage(usage_entry) => {
+                        // Every usage entry changes the footer's totals; only
+                        // cache warming has a transcript notice
+                        // (interactive-mode.ts:3704-3707 @ 23b38e60).
+                        if usage_entry.kind == "cache_warm" {
+                            self.add_cache_warming_usage(&usage_entry);
+                        }
+                        Component::invalidate(&mut *lock(&self.footer));
                         self.render_handle.request_render();
                     }
                     _ => {}

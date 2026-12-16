@@ -308,6 +308,66 @@ const COMPACT_GUEST_WAT: &str = r#"
 )
 "#;
 
+/// Wasm guest calling `pi.appendUsage` when `ui_prompt_start` reaches it;
+/// the resulting `SessionEntry::Usage` is the observable side effect.
+const USAGE_GUEST_WAT: &str = r#"
+(module
+  (import "rpi" "rpi_host_call" (func $host_call (param i32 i32) (result i64)))
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 8192))
+  (func (export "rpi_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $len)))
+    (local.get $ptr))
+  (func (export "rpi_dealloc") (param $p i32) (param $l i32) nop)
+  (func $strlen (param $ptr i32) (result i32)
+    (local $n i32)
+    (block $done
+      (loop $scan
+        (br_if $done (i32.eqz (i32.load8_u (i32.add (local.get $ptr) (local.get $n)))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (br $scan)))
+    (local.get $n))
+  (func $pack (param $ptr i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (call $strlen (local.get $ptr)))))
+  (func $contains (param $hay i32) (param $haylen i32) (param $needle i32) (param $needlelen i32) (result i32)
+    (local $i i32) (local $j i32) (local $match i32)
+    (block $outer_done
+      (loop $outer
+        (br_if $outer_done (i32.gt_u (i32.add (local.get $i) (local.get $needlelen)) (local.get $haylen)))
+        (local.set $j (i32.const 0))
+        (local.set $match (i32.const 1))
+        (block $inner_done
+          (loop $inner
+            (br_if $inner_done (i32.ge_u (local.get $j) (local.get $needlelen)))
+            (if (i32.ne
+                  (i32.load8_u (i32.add (i32.add (local.get $hay) (local.get $i)) (local.get $j)))
+                  (i32.load8_u (i32.add (local.get $needle) (local.get $j))))
+              (then (local.set $match (i32.const 0)) (br $inner_done)))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br $inner)))
+        (if (local.get $match) (then (return (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $outer)))
+    (i32.const 0))
+  (func (export "rpi_extension_init") (result i64)
+    (drop (call $host_call (i32.const 16) (call $strlen (i32.const 16))))
+    (return (call $pack (i32.const 176))))
+  (func (export "rpi_dispatch") (param $ptr i32) (param $len i32) (result i64)
+    (if (call $contains (local.get $ptr) (local.get $len) (i32.const 512) (i32.const 15))
+      (then (drop (call $host_call (i32.const 640) (call $strlen (i32.const 640))))))
+    (return (call $pack (i32.const 2048))))
+  (data (i32.const 16) "{\"call\":\"on\",\"args\":{\"event\":\"ui_prompt_start\"}}\00")
+  (data (i32.const 176) "{\"ok\":true}\00")
+  (data (i32.const 512) "ui_prompt_start")
+  (data (i32.const 640) "{\"call\":\"appendUsage\",\"args\":{\"kind\":\"subagent\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":15,\"cost\":{\"input\":0.01,\"output\":0.02,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.03}},\"note\":\"wasm note\"}}\00")
+  (data (i32.const 2048) "null\00")
+)
+"#;
+
 struct Fixture {
     session: rpi::core::agent_session::AgentSession,
     host: Arc<NativeExtensionHost>,
@@ -560,6 +620,62 @@ async fn ui_prompt_events_reach_wasm_guest() {
         .map(|(index, _)| index)
         .collect();
     assert_eq!(positions.len(), 2, "entries: {entries:?}");
+}
+
+/// V111-04 R2-B05: a wasm guest with the `session` capability calls
+/// `pi.appendUsage`; the host persists the usage entry and updates the
+/// session stats snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn append_usage_reaches_the_session_from_a_wasm_guest() {
+    let fixture = fixture(
+        Vec::new(),
+        Some(USAGE_GUEST_WAT),
+        Vec::new(),
+        200_000,
+        None,
+        "wasm-usage",
+    )
+    .await;
+    fixture.host.set_ui(
+        Some(Arc::new(ConfirmBridge)),
+        rpi_ext_host::types::ExtensionMode::Tui,
+    );
+    let bridge = fixture.host.runtime().ui_bridge().expect("bound bridge");
+    let confirmed = bridge.confirm("Proceed?", "continue?", None).await;
+    assert!(confirmed);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let entry = loop {
+        let found = {
+            let manager = fixture.session.session_manager();
+            let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager
+                .get_entries()
+                .into_iter()
+                .find_map(|stored| match stored.known() {
+                    Some(rpi_agent::session::SessionEntry::Usage(entry)) => Some(entry.clone()),
+                    _ => None,
+                })
+        };
+        if let Some(entry) = found {
+            break entry;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wasm appendUsage never wrote a usage entry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(entry.kind, "subagent");
+    assert_eq!(entry.provider, "faux");
+    assert_eq!(entry.model, "faux-1");
+    assert_eq!(entry.usage.input, 10);
+    assert_eq!(entry.usage.output, 5);
+    assert_eq!(entry.note.as_deref(), Some("wasm note"));
+    let stats = fixture.session.get_session_stats();
+    assert_eq!(stats.tokens.input, 10);
+    assert_eq!(stats.tokens.output, 5);
+    assert!((stats.cost - 0.03).abs() < 1e-9, "cost: {}", stats.cost);
 }
 
 // ---------------------------------------------------------------------------

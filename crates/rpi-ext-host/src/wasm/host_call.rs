@@ -85,6 +85,7 @@ pub fn required_capability(method: &str) -> CapabilityRequirement {
         "sendMessage"
         | "sendUserMessage"
         | "appendEntry"
+        | "appendUsage"
         | "setSessionName"
         | "getSessionName"
         | "setLabel"
@@ -987,6 +988,15 @@ pub(crate) fn dispatch(state: &mut HostState, method: &str, args: Value) -> Call
                 .map_err(|e| (error_kind(&e), e.to_string()))?;
             Ok(Value::Null)
         }
+        "appendUsage" => {
+            let record: crate::types::UsageRecord = serde_json::from_value(args.clone())
+                .map_err(|e| ("invalidRequest", format!("appendUsage: {e}")))?;
+            state
+                .api
+                .append_usage(record)
+                .map_err(|e| (error_kind(&e), e.to_string()))?;
+            Ok(Value::Null)
+        }
         "setSessionName" => {
             state
                 .api
@@ -1732,6 +1742,7 @@ fn error_kind(error: &crate::error::ExtError) -> &'static str {
         crate::error::ExtError::Stale(_) => "stale",
         crate::error::ExtError::Unbound(_) => "unbound",
         crate::error::ExtError::CapabilityDenied(_) => "capabilityDenied",
+        crate::error::ExtError::InvalidInput(_) => "invalidRequest",
         _ => "call",
     }
 }
@@ -3517,6 +3528,7 @@ mod tool_exposure_tests {
     struct ExposureRecorder {
         exposures: std::sync::Mutex<Vec<(String, ext::ToolExposure)>>,
         cleared: std::sync::Mutex<Vec<String>>,
+        usage_records: std::sync::Mutex<Vec<crate::types::UsageRecord>>,
     }
 
     #[async_trait::async_trait]
@@ -3536,6 +3548,16 @@ mod tool_exposure_tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(names.clone());
             names
+        }
+        fn append_usage(
+            &self,
+            record: crate::types::UsageRecord,
+        ) -> Result<(), crate::error::ExtError> {
+            self.usage_records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(record);
+            Ok(())
         }
         fn send_message(&self, _message: Value, _options: Option<SendMessageOptions>) {
             unimplemented!()
@@ -3764,6 +3786,72 @@ mod tool_exposure_tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn append_usage_requires_the_session_capability() {
+        use CapabilityRequirement::Requires;
+        assert!(
+            matches!(
+                required_capability("appendUsage"),
+                Requires(Capability::Session)
+            ),
+            "appendUsage is session surface"
+        );
+        let actions = Arc::new(ExposureRecorder::default());
+        let mut state = host_state(HashSet::new(), actions.clone());
+        let response = crate::wasm::handle_host_call(
+            &mut state,
+            br#"{"call":"appendUsage","args":{"kind":"subagent","provider":"acme","model":"m1","usage":{"input":1}}}"#,
+        );
+        let parsed: Value = serde_json::from_slice(&response).expect("envelope");
+        assert_eq!(parsed["error"]["kind"], "capabilityDenied");
+        assert!(
+            actions
+                .usage_records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "denied calls never reach the action layer"
+        );
+    }
+
+    #[test]
+    fn append_usage_validates_the_record_and_forwards_it() {
+        let actions = Arc::new(ExposureRecorder::default());
+        let mut state = host_state(HashSet::from([Capability::Session]), actions.clone());
+
+        let error = dispatch(&mut state, "appendUsage", json!({"kind": "subagent"}))
+            .expect_err("missing fields");
+        assert_eq!(error.0, "invalidRequest");
+        assert!(
+            actions
+                .usage_records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        let result = dispatch(
+            &mut state,
+            "appendUsage",
+            json!({
+                "kind": "subagent",
+                "provider": "acme",
+                "model": "m1",
+                "usage": {"input": 1},
+                "note": "n"
+            }),
+        )
+        .expect("valid record");
+        assert_eq!(result, Value::Null);
+        let records = actions
+            .usage_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, "subagent");
+        assert_eq!(records[0].note.as_deref(), Some("n"));
     }
 
     #[test]
