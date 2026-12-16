@@ -402,6 +402,10 @@ struct InlineStyleContext<'a> {
     apply_text: &'a dyn Fn(&str) -> String,
     style_prefix: &'a str,
     wrap_style_prefix: &'a str,
+    /// V111-05 R2-C04: quote contexts restore the quote foreground after a
+    /// list bullet on each item's first line; the top-level default context
+    /// keeps its output bytes unchanged.
+    restore_style_prefix_on_list: bool,
 }
 
 /// Synthetic "space" block — the comrak equivalent of marked's `space`
@@ -2343,6 +2347,7 @@ impl Markdown {
             apply_text: &|text: &str| self.apply_default_style(text),
             style_prefix: &default_style_prefix,
             wrap_style_prefix: "",
+            restore_style_prefix_on_list: false,
         };
 
         // V110-06 R3.3.1: the frame's line segments, in order.
@@ -2871,6 +2876,13 @@ impl Markdown {
             styled = (self.theme.underline)(&styled);
         }
         styled
+    }
+
+    /// Style plain block text with the enclosing context (e.g. a
+    /// blockquote's), else the default text style (`applyBlockTextStyle`,
+    /// markdown.ts:641-643 @ 23b38e60).
+    fn apply_block_text_style(&self, text: &str, style_context: &InlineStyleContext<'_>) -> String {
+        (style_context.apply_text)(text)
     }
 
     /// `getDefaultStylePrefix` (markdown.ts:279-311), cached.
@@ -3461,7 +3473,7 @@ impl Markdown {
                         rendered
                     };
                     for line in rendered.split('\n') {
-                        lines.push(self.apply_default_style(line));
+                        lines.push(self.apply_block_text_style(line, style_context));
                     }
                     true
                 }
@@ -3676,6 +3688,7 @@ impl Markdown {
                     apply_text: &heading_style_fn,
                     style_prefix: &heading_style_prefix,
                     wrap_style_prefix: "",
+                    restore_style_prefix_on_list: false,
                 };
 
                 let heading_text =
@@ -3759,6 +3772,7 @@ impl Markdown {
                     apply_text: &|text: &str| text.to_string(),
                     style_prefix: &quote_style_prefix,
                     wrap_style_prefix: &quote_style_prefix,
+                    restore_style_prefix_on_list: true,
                 };
                 let source_start = node_start_offset(source, index, token);
                 let source_end = node_end_offset(source, index, token);
@@ -3837,7 +3851,7 @@ impl Markdown {
             NodeValue::HtmlBlock(html) => {
                 let without_comments = strip_html_comments(&html.literal);
                 if !without_comments.trim().is_empty() {
-                    lines.push(self.apply_default_style(without_comments.trim()));
+                    lines.push(self.apply_block_text_style(without_comments.trim(), style_context));
                 }
             }
             _ => {
@@ -3903,7 +3917,15 @@ impl Markdown {
             };
 
             let marker = bullet + &task_marker;
-            let first_prefix = format!("{indent}{}", (self.theme.list_bullet)(&marker));
+            let list_style_prefix = if style_context.restore_style_prefix_on_list {
+                style_context.style_prefix
+            } else {
+                ""
+            };
+            let first_prefix = format!(
+                "{indent}{}{list_style_prefix}",
+                (self.theme.list_bullet)(&marker)
+            );
             let continuation_prefix = format!("{indent}{}", " ".repeat(visible_width(&marker)));
             let item_width = width.saturating_sub(visible_width(&first_prefix)).max(1);
             let mut rendered_any_line = false;
@@ -5886,6 +5908,185 @@ mod tests {
         let quoted: Vec<String> = lines.into_iter().filter(|l| l.starts_with("│ ")).collect();
         assert!(quoted.iter().any(|l| l.contains("1. bla bla")));
         assert!(quoted.iter().any(|l| l.contains("- nested bullet")));
+    }
+
+    // ── V111-05 R2-C04: quote colors inside lists, HTML and LaTeX blocks ───
+
+    fn theme_with_quote_colors() -> Arc<MarkdownTheme> {
+        let identity: ThemeTextFn = Box::new(|text: &str| text.to_string());
+        Arc::new(MarkdownTheme {
+            heading: Box::new(|text: &str| text.to_string()),
+            link: Box::new(|text: &str| text.to_string()),
+            link_url: Box::new(|text: &str| text.to_string()),
+            code: Box::new(|text: &str| text.to_string()),
+            code_block: Box::new(|text: &str| text.to_string()),
+            code_block_border: Box::new(|text: &str| text.to_string()),
+            quote: Box::new(|text: &str| format!("\x1b[38;2;18;52;86m{text}\x1b[39m")),
+            quote_border: Box::new(|text: &str| text.to_string()),
+            hr: Box::new(|text: &str| text.to_string()),
+            list_bullet: Box::new(|text: &str| format!("\x1b[38;2;129;162;190m{text}\x1b[39m")),
+            bold: identity,
+            italic: Box::new(|text: &str| text.to_string()),
+            strikethrough: Box::new(|text: &str| text.to_string()),
+            underline: Box::new(|text: &str| text.to_string()),
+            highlight_code: None,
+            streaming_highlighter: None,
+            code_block_indent: None,
+        })
+    }
+
+    fn quote_color_precedes(line: &str, word: &str) -> bool {
+        let quote = "\x1b[38;2;18;52;86m";
+        let Some(position) = line.find(word) else {
+            return false;
+        };
+        let before = &line[..position];
+        match before.rfind("\x1b[39m") {
+            Some(reset) => before[reset + "\x1b[39m".len()..].contains(quote),
+            None => before.contains(quote),
+        }
+    }
+
+    #[test]
+    fn keeps_the_quote_color_after_list_bullets_inside_blockquotes() {
+        let theme = theme_with_quote_colors();
+        let markdown = Markdown::new(
+            "> - alpha beta gamma delta epsilon\n> 1. one two\n> - [x] done task",
+            0,
+            0,
+            theme,
+            None,
+            None,
+        );
+        let lines = markdown.render(30);
+        for word in ["alpha", "delta", "one", "done", "task"] {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(word))
+                .unwrap_or_else(|| panic!("missing {word} in {lines:?}"));
+            assert!(
+                quote_color_precedes(line, word),
+                "quote color lost before {word}: {line:?}"
+            );
+        }
+        // The bullet itself keeps its own listBullet styling.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\x1b[38;2;129;162;190m- \x1b[39m")),
+            "list bullet style missing: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn quote_html_and_latex_blocks_use_the_quote_color_not_the_default_style() {
+        let markdown = Markdown::new(
+            "> <div>html</div>\n\n> $$\n> latex\n> $$",
+            0,
+            0,
+            theme(),
+            Some(DefaultTextStyle {
+                color: Some(Box::new(|text: &str| format!("\x1b[35m{text}\x1b[0m"))),
+                ..Default::default()
+            }),
+            Some(MarkdownOptions {
+                render_latex: false,
+                ..Default::default()
+            }),
+        );
+        let lines = markdown.render(80);
+        for word in ["html", "latex"] {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(word))
+                .unwrap_or_else(|| panic!("missing {word} in {lines:?}"));
+            assert!(
+                line.contains("\x1b[3m"),
+                "{word} line should have the quote italic: {line:?}"
+            );
+            assert!(
+                !line.contains("\x1b[35m"),
+                "{word} line must not have the default magenta: {line:?}"
+            );
+        }
+
+        // The same blocks inside a quote with an explicit quote color carry it.
+        let theme = theme_with_quote_colors();
+        let markdown = Markdown::new(
+            "> <div>html</div>\n\n> $$\n> latex\n> $$",
+            0,
+            0,
+            theme,
+            Some(DefaultTextStyle {
+                color: Some(Box::new(|text: &str| format!("\x1b[35m{text}\x1b[0m"))),
+                ..Default::default()
+            }),
+            Some(MarkdownOptions {
+                render_latex: false,
+                ..Default::default()
+            }),
+        );
+        let lines = markdown.render(80);
+        for word in ["html", "latex"] {
+            let line = lines
+                .iter()
+                .find(|line| line.contains(word))
+                .unwrap_or_else(|| panic!("missing {word} in {lines:?}"));
+            assert!(
+                line.contains("\x1b[38;2;18;52;86m"),
+                "{word} line should have the quote color: {line:?}"
+            );
+            assert!(
+                !line.contains("\x1b[35m"),
+                "{word} line must not have the default magenta: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_lists_and_blocks_keep_their_default_text_style() {
+        let default_style = || DefaultTextStyle {
+            color: Some(Box::new(|text: &str| format!("\x1b[35m{text}\x1b[0m"))),
+            ..Default::default()
+        };
+        // Top-level list output is unchanged: the default style prefix is not
+        // appended after the list bullet (only quote contexts restore it).
+        let lines = Markdown::new("- item", 0, 0, theme(), Some(default_style()), None).render(80);
+        assert_eq!(lines[0].trim_end(), "\x1b[36m- \x1b[0m\x1b[35mitem\x1b[0m");
+
+        // Top-level HTML and LaTeX blocks still take the default message style.
+        let html = Markdown::new(
+            "<div>html</div>",
+            0,
+            0,
+            theme(),
+            Some(default_style()),
+            None,
+        )
+        .render(80);
+        let html_line = html
+            .iter()
+            .find(|line| line.contains("html"))
+            .expect("html line");
+        assert!(html_line.contains("\x1b[35m"), "{html:?}");
+
+        let latex = Markdown::new(
+            "$$\nlatex\n$$",
+            0,
+            0,
+            theme(),
+            Some(default_style()),
+            Some(MarkdownOptions {
+                render_latex: false,
+                ..Default::default()
+            }),
+        )
+        .render(80);
+        let latex_line = latex
+            .iter()
+            .find(|line| line.contains("latex"))
+            .expect("latex line");
+        assert!(latex_line.contains("\x1b[35m"), "{latex:?}");
     }
 
     #[test]
