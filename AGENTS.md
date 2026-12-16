@@ -96,7 +96,7 @@ it is in scope.
 | `scripts/` | Quality-gate runner (`run-gates.sh`, `run-test-binaries-parallel.py`), disk cleanup (`clean-workspace-disk.py`), parity harnesses (`subagents-parity`, `mcp-parity`, `interactive-ui-parity`, …), and release tooling (`unwrap-release-notes.py`). |
 | `changes/` | Per-version release notes — the changelog single source of truth. |
 | `docs/` | Public protocol/reference contracts (`json-rpc.md`, `codemode.md`). |
-| `build/` | **Gitignored local-only** (`/build/`): `build/tools/` holds machine-local gate tools (e.g. `pwsh-7.6.9/`, `cargo-tools/bin/cargo-deny`); `build/logs/` holds gate logs and task evidence. Never commit it (coding-standards §15.6). |
+| `build/` | **Gitignored local-only** (`/build/`): `build/tools/` holds machine-local gate tools (e.g. `pwsh-7.6.9/`, `cargo-tools/bin/cargo-deny`); `build/logs/` holds gate logs and task evidence; `build/review/` holds fresh-context review prompts and reports. Never commit it (coding-standards §15.6). |
 
 ## Non-negotiable rules
 
