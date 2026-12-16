@@ -298,12 +298,12 @@ fn build_definitions() -> Vec<(String, KeybindingDefinition)> {
         ),
         (
             "tui.editor.deleteCharBackward",
-            s("backspace"),
+            m(&["backspace", "shift+backspace"]),
             "Delete character backward",
         ),
         (
             "tui.editor.deleteCharForward",
-            m(&["delete", "ctrl+d"]),
+            m(&["delete", "shift+delete", "ctrl+d"]),
             "Delete character forward",
         ),
         (
@@ -1160,7 +1160,11 @@ mod tests {
     fn test_tui_editor_delete_char_forward() {
         let mgr = KeybindingsManager::new();
         let keys = mgr.get_keys("tui.editor.deleteCharForward");
-        assert_eq!(keys, vec!["delete", "ctrl+d"]);
+        assert_eq!(keys, vec!["delete", "shift+delete", "ctrl+d"]);
+        assert_eq!(
+            mgr.get_keys("tui.editor.deleteCharBackward"),
+            vec!["backspace", "shift+backspace"]
+        );
     }
 
     #[test]

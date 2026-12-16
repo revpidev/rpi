@@ -3731,15 +3731,11 @@ impl Component for Editor {
             self.delete_word_forward();
             return;
         }
-        if kb.matches(&data, Keybinding::EditorDeleteCharBackward)
-            || matches_key(&data, "shift+backspace")
-        {
+        if kb.matches(&data, Keybinding::EditorDeleteCharBackward) {
             self.handle_backspace();
             return;
         }
-        if kb.matches(&data, Keybinding::EditorDeleteCharForward)
-            || matches_key(&data, "shift+delete")
-        {
+        if kb.matches(&data, Keybinding::EditorDeleteCharForward) {
             self.handle_forward_delete();
             return;
         }
@@ -4386,6 +4382,66 @@ mod tests {
         editor.handle_input("\x0e"); // Ctrl+N
         assert_eq!(editor.get_text(), "draft");
         assert_cursor(&editor, 0, 3);
+
+        // Restore the default table (upstream `afterEach`).
+        set_keybindings(KeybindingsManager::with_defaults());
+    }
+
+    // #12727 (editor.test.ts @ 23b38e60): Shift+Backspace and Shift+Delete
+    // come from the default keybinding table, not a hard-coded branch.
+    #[test]
+    fn deletes_with_shift_backspace_and_shift_delete() {
+        let mut editor = editor();
+        editor.set_text("abcdef");
+
+        editor.handle_input("\x1b[27;2;127~"); // modifyOtherKeys Shift+Backspace
+        editor.handle_input("\x1b[127;2u"); // Kitty CSI-u Shift+Backspace
+        assert_eq!(editor.get_text(), "abcd");
+
+        editor.handle_input("\x1b[H"); // Home
+        editor.handle_input("\x1b[3;2~"); // Shift+Delete
+        assert_eq!(editor.get_text(), "bcd");
+    }
+
+    #[test]
+    fn user_keybindings_can_rebind_shift_backspace_and_delete() {
+        use crate::keybindings::{
+            KeyBindingValue, KeybindingsConfig, KeybindingsManager, set_keybindings,
+            tui_keybindings,
+        };
+
+        let _guard = KEYBINDINGS_LOCK.lock().unwrap();
+        let mut user_bindings = KeybindingsConfig::new();
+        user_bindings.insert(
+            "tui.editor.deleteCharBackward".to_string(),
+            KeyBindingValue::Single("ctrl+h".to_string()),
+        );
+        user_bindings.insert(
+            "tui.editor.deleteCharForward".to_string(),
+            KeyBindingValue::Single("ctrl+g".to_string()),
+        );
+        set_keybindings(KeybindingsManager::new(
+            tui_keybindings().to_vec(),
+            user_bindings,
+        ));
+
+        let mut editor = editor();
+        editor.set_text("abcdef");
+        editor.handle_input("\x1b[27;2;127~");
+        editor.handle_input("\x1b[127;2u");
+        assert_eq!(editor.get_text(), "abcdef", "shift+backspace is unbound");
+        editor.handle_input("\x08"); // Ctrl+H
+        assert_eq!(editor.get_text(), "abcde");
+        editor.handle_input("\x01"); // Home
+        editor.handle_input("\x07"); // Ctrl+G
+        assert_eq!(editor.get_text(), "bcde");
+
+        let mut input = crate::components::input::Input::new();
+        input.set_value("abc");
+        input.handle_input("\x1b[27;2;127~");
+        assert_eq!(input.get_value(), "abc", "Input also honors the override");
+        input.handle_input("\x08");
+        assert_eq!(input.get_value(), "ab");
 
         // Restore the default table (upstream `afterEach`).
         set_keybindings(KeybindingsManager::with_defaults());

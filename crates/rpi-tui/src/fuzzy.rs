@@ -151,8 +151,22 @@ fn swap_letters_digits(query: &str) -> Option<String> {
 }
 
 /// `fuzzyFilter` (fuzzy.ts:99-140): all whitespace/slash-separated tokens
-/// must match; results are sorted best-first.
+/// must match; results are sorted best-first. Kept as a thin wrapper over
+/// [`fuzzy_filter_with_penalty`] with no penalty (`fuzzy.ts` @ 23b38e60).
 pub fn fuzzy_filter<T>(items: Vec<T>, query: &str, get_text: impl Fn(&T) -> String) -> Vec<T> {
+    fuzzy_filter_with_penalty(items, query, get_text, |_| 0.0)
+}
+
+/// `fuzzyFilter` with an optional per-item score penalty (`getPenalty`,
+/// fuzzy.ts:117-160 @ 23b38e60). The penalty is added to each matching
+/// item's total score (lower is better), demoting it among similar matches
+/// without hiding it. An empty query returns the input unchanged.
+pub fn fuzzy_filter_with_penalty<T>(
+    items: Vec<T>,
+    query: &str,
+    get_text: impl Fn(&T) -> String,
+    get_penalty: impl Fn(&T) -> f64,
+) -> Vec<T> {
     if query.trim().is_empty() {
         return items;
     }
@@ -180,6 +194,7 @@ pub fn fuzzy_filter<T>(items: Vec<T>, query: &str, get_text: impl Fn(&T) -> Stri
             }
         }
         if all_match {
+            total_score += get_penalty(&item);
             results.push((item, total_score));
         }
     }
@@ -229,5 +244,47 @@ mod tests {
         ];
         let filtered = fuzzy_filter(items, "anthropic sonnet", |s| s.to_string());
         assert_eq!(filtered, vec!["anthropic claude-sonnet"]);
+    }
+
+    #[test]
+    fn penalty_reorders_close_matches_without_hiding_a_clearly_better_one() {
+        let items = vec![
+            ("qwen3.8-27b-draft", 40.0),
+            ("qwen3.8-27b", 0.0),
+            ("llama-3b", 20.0),
+        ];
+        let text = |item: &(&str, f64)| item.0.to_string();
+        let penalty = |item: &(&str, f64)| item.1;
+
+        // Equal scores keep the input order, so the draft comes first
+        // without a penalty.
+        let unpenalized: Vec<&str> = fuzzy_filter(items.clone(), "qwen", text)
+            .into_iter()
+            .map(|i| i.0)
+            .collect();
+        assert_eq!(unpenalized, vec!["qwen3.8-27b-draft", "qwen3.8-27b"]);
+        let penalized: Vec<&str> = fuzzy_filter_with_penalty(items.clone(), "qwen", text, penalty)
+            .into_iter()
+            .map(|i| i.0)
+            .collect();
+        assert_eq!(penalized, vec!["qwen3.8-27b", "qwen3.8-27b-draft"]);
+        // "3b" matches llama-3b as a word, qwen3.8-27b only through
+        // scattered letters.
+        assert_eq!(
+            fuzzy_filter_with_penalty(items, "3b", text, penalty)[0].0,
+            "llama-3b"
+        );
+    }
+
+    #[test]
+    fn penalty_does_not_drop_items_on_an_empty_query() {
+        let items = vec![("b", 10.0), ("a", 20.0)];
+        let result = fuzzy_filter_with_penalty(
+            items,
+            "",
+            |item: &(&str, f64)| item.0.to_string(),
+            |item| item.1,
+        );
+        assert_eq!(result, vec![("b", 10.0), ("a", 20.0)]);
     }
 }

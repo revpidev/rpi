@@ -579,12 +579,12 @@ fn build_tui_keybindings() -> Vec<(String, KeybindingDefinition)> {
         ),
         entry(
             "tui.editor.deleteCharBackward",
-            single("backspace"),
+            multiple(&["backspace", "shift+backspace"]),
             "Delete character backward",
         ),
         entry(
             "tui.editor.deleteCharForward",
-            multiple(&["delete", "ctrl+d"]),
+            multiple(&["delete", "shift+delete", "ctrl+d"]),
             "Delete character forward",
         ),
         entry(

@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 
 use crate::keybindings::{Keybinding, get_keybindings};
-use crate::keys::decode_kitty_printable;
+use crate::keys::decode_printable_key;
 use crate::kill_ring::{KillRing, KillRingPushOptions};
 use crate::tui::{
     CURSOR_MARKER, Component, Focusable, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult,
@@ -149,9 +149,17 @@ impl Input {
         &self.value
     }
 
+    /// Replace the value and put the cursor after it, as `Editor.setText`
+    /// does, so typing continues a prefilled value. The change is one undo
+    /// step, and typing, kills and yank-pop after it do not continue edits
+    /// from before it (input.ts:66-75 @ 23b38e60).
     pub fn set_value(&mut self, value: &str) {
+        self.last_action = None;
+        if value != self.value.as_str() {
+            self.push_undo();
+        }
         self.value = value.to_string();
-        self.cursor = self.cursor.min(self.value.chars().count());
+        self.cursor = self.value.chars().count();
     }
 }
 
@@ -311,13 +319,11 @@ impl Component for Input {
             return;
         }
 
-        // Kitty CSI-u printable character (e.g. \x1b[97u for 'a').
-        // Terminals with Kitty protocol flag 1 (disambiguate) send CSI-u for
-        // all keys, including plain printable characters. Decode before the
-        // control-char check since CSI-u sequences contain \x1b which would
-        // be rejected.
-        if let Some(kitty_printable) = decode_kitty_printable(&data) {
-            self.insert_character(&kitty_printable.to_string());
+        // Kitty CSI-u and xterm modifyOtherKeys printable character (e.g.
+        // \x1b[97u or \x1b[27;2;69~). Decode before the control-char check
+        // since escape sequences contain \x1b which would be rejected.
+        if let Some(printable) = decode_printable_key(&data) {
+            self.insert_character(&printable.to_string());
             return;
         }
 
@@ -791,6 +797,113 @@ mod tests {
         assert_eq!(input.get_value(), "\\x");
     }
 
+    // #12676 (input.test.ts @ 23b38e60): setValue puts the cursor after the
+    // value, is one undo step, and ends the current edit.
+    #[test]
+    fn set_value_puts_the_cursor_after_the_value() {
+        let mut input = input();
+        input.set_value("son");
+
+        input.handle_input("n");
+        input.handle_input("e");
+        input.handle_input("t");
+        assert_eq!(input.get_value(), "sonnet");
+
+        input.handle_input("\x7f"); // Backspace
+        assert_eq!(input.get_value(), "sonne");
+    }
+
+    #[test]
+    fn set_value_is_one_undo_step_and_typing_starts_a_new_one() {
+        let mut input = input();
+        type_text(&mut input, "foo bar");
+
+        input.set_value("");
+        input.handle_input("x");
+
+        input.handle_input("\x1b[45;5u"); // Ctrl+- (undo) removes "x"
+        assert_eq!(input.get_value(), "");
+        input.handle_input("\x1b[45;5u"); // Ctrl+- (undo) restores "foo bar"
+        assert_eq!(input.get_value(), "foo bar");
+    }
+
+    #[test]
+    fn set_value_ends_a_kill_so_the_next_kill_is_a_new_entry() {
+        let mut input = input();
+        input.set_value("one two");
+        input.handle_input("\x17"); // Ctrl+W kills "two"
+
+        input.set_value("first");
+        input.handle_input("\x17"); // Ctrl+W kills "first"
+        input.handle_input("\x19"); // Ctrl+Y
+        assert_eq!(input.get_value(), "first");
+    }
+
+    #[test]
+    fn set_value_ends_a_yank_so_yank_pop_does_nothing() {
+        let mut input = input();
+        input.set_value("one two");
+        input.handle_input("\x17"); // Ctrl+W kills "two"
+        input.handle_input("\x01"); // Ctrl+A
+        input.handle_input("\x0b"); // Ctrl+K kills "one " as a second entry
+        input.handle_input("\x19"); // Ctrl+Y yanks "one "
+
+        input.set_value("abcdef");
+        input.handle_input("\x1by"); // Alt+Y
+        assert_eq!(input.get_value(), "abcdef");
+    }
+
+    #[test]
+    fn set_value_puts_the_cursor_after_a_shorter_replacement_value() {
+        let mut input = input();
+        input.set_value("hello world");
+        input.handle_input("\x01"); // Ctrl+A
+        input.handle_input("\x1b[C"); // Right arrow
+
+        input.set_value("abc");
+        input.handle_input("d");
+        assert_eq!(input.get_value(), "abcd");
+    }
+
+    #[test]
+    fn set_value_keeps_undo_stack_and_cursor_unchanged_for_same_value() {
+        let mut input = input();
+        type_text(&mut input, "hello");
+        input.set_value("hello");
+        input.handle_input("\x1b[45;5u"); // Ctrl+- (undo)
+        assert_eq!(input.get_value(), "");
+    }
+
+    // #12727 (input.test.ts @ 23b38e60): shifted xterm modifyOtherKeys and
+    // Kitty CSI-u printable input.
+    #[test]
+    fn accepts_shifted_modify_other_keys_and_kitty_csi_u_printable_input() {
+        let mut input = input();
+
+        input.handle_input("\x1b[27;2;69~"); // modifyOtherKeys Shift+E
+        input.handle_input("\x1b[27;2;34~"); // modifyOtherKeys "
+        input.handle_input("\x1b[27;2;58~"); // modifyOtherKeys :
+        input.handle_input("\x1b[97:65;2u"); // Kitty CSI-u Shift+A
+        input.handle_input("\x1b[98u"); // Kitty CSI-u b
+        input.handle_input("\x1b[27;5;69~"); // Ctrl+E (cursorLineEnd, must not insert)
+
+        assert_eq!(input.get_value(), "E\":Ab");
+    }
+
+    #[test]
+    fn deletes_with_shift_backspace_and_shift_delete_like_the_editor() {
+        let mut input = input();
+        input.set_value("abcdef");
+
+        input.handle_input("\x1b[27;2;127~"); // modifyOtherKeys Shift+Backspace
+        input.handle_input("\x1b[127;2u"); // Kitty CSI-u Shift+Backspace
+        assert_eq!(input.get_value(), "abcd");
+
+        input.handle_input("\x1b[H"); // Home
+        input.handle_input("\x1b[3;2~"); // Shift+Delete
+        assert_eq!(input.get_value(), "bcd");
+    }
+
     #[test]
     fn render_does_not_overflow_with_wide_cjk_and_fullwidth_text() {
         let width = 93;
@@ -802,7 +915,9 @@ mod tests {
         ];
         type CursorMove = fn(&mut Input);
         let cursor_moves: [(&str, CursorMove); 3] = [
-            ("start", |_input: &mut Input| {}),
+            ("start", |input: &mut Input| {
+                input.handle_input("\x01");
+            }),
             ("middle", |input: &mut Input| {
                 for _ in 0..10 {
                     input.handle_input("\x1b[C");

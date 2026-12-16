@@ -329,11 +329,14 @@ fn detect_capabilities_inner(
         };
     }
 
-    // screen does not forward OSC 8 hyperlinks, so keep them off there.
+    // screen does not forward OSC 8 hyperlinks, so keep them off there. It
+    // also drops 24-bit color unless its `truecolor` option is on, which an
+    // inherited COLORTERM cannot tell; RPI_TRUE_COLOR=1 or the
+    // terminal.true_color setting opts in.
     if term.starts_with("screen") {
         return TerminalCapabilities {
             images: None,
-            true_color: has_true_color_hint,
+            true_color: term.ends_with("-direct"),
             hyperlinks: false,
         };
     }
@@ -1815,6 +1818,60 @@ mod tests {
             assert!(!caps.hyperlinks);
             assert_eq!(caps.images, None);
         });
+    }
+
+    // #10618 (terminal-image.test.ts @ 23b38e60): screen drops 24-bit color
+    // despite an inherited COLORTERM; -direct, RPI_TRUE_COLOR and capability
+    // overrides still opt in.
+    #[test]
+    fn test_detect_capabilities_ignores_colorterm_under_screen() {
+        with_env(
+            &[
+                ("TERM", Some("screen.xterm-256color")),
+                ("COLORTERM", Some("truecolor")),
+            ],
+            || {
+                let caps = detect_capabilities();
+                assert!(!caps.true_color, "screen ignores COLORTERM=truecolor");
+            },
+        );
+        with_env(
+            &[("TERM", Some("screen-direct")), ("COLORTERM", None)],
+            || {
+                let caps = detect_capabilities();
+                assert!(caps.true_color, "screen-direct opts into truecolor");
+            },
+        );
+        with_env(
+            &[
+                ("TERM", Some("screen-256color")),
+                ("COLORTERM", Some("truecolor")),
+                ("RPI_TRUE_COLOR", Some("1")),
+            ],
+            || {
+                let caps = detect_capabilities();
+                assert!(caps.true_color, "RPI_TRUE_COLOR=1 still overrides");
+            },
+        );
+        with_env(
+            &[
+                ("TERM", Some("screen-256color")),
+                ("COLORTERM", Some("truecolor")),
+            ],
+            || {
+                reset_capabilities_cache();
+                set_capability_overrides(TerminalCapabilityOverrides {
+                    true_color: Some(true),
+                    ..Default::default()
+                });
+                assert!(
+                    get_capabilities().true_color,
+                    "programmatic override still opts in"
+                );
+                set_capability_overrides(TerminalCapabilityOverrides::default());
+                reset_capabilities_cache();
+            },
+        );
     }
 
     #[test]

@@ -1664,6 +1664,11 @@ pub fn parse_key(data: &str) -> Option<String> {
 
 const KITTY_PRINTABLE_ALLOWED_MODIFIERS: i32 = MOD_SHIFT | LOCK_MASK;
 
+/// C0 controls, DEL and C1 controls are never printable input.
+fn is_control_codepoint(codepoint: i32) -> bool {
+    codepoint < 32 || codepoint == 0x7f || (0x80..=0x9f).contains(&codepoint)
+}
+
 /// Decode a Kitty CSI-u sequence into a printable character, if applicable
 /// (`decodeKittyPrintable`, keys.ts:1350-1383).
 ///
@@ -1705,8 +1710,8 @@ pub fn decode_kitty_printable(data: &str) -> Option<char> {
     if (57344..=63743).contains(&effective_codepoint) {
         return None;
     }
-    // Drop control characters or invalid codepoints.
-    if effective_codepoint < 32 {
+    // Drop control characters (C0, DEL, C1) or invalid codepoints.
+    if is_control_codepoint(effective_codepoint) {
         return None;
     }
 
@@ -1719,7 +1724,7 @@ fn decode_modify_other_keys_printable(data: &str) -> Option<char> {
     if modifier & !MOD_SHIFT != 0 {
         return None;
     }
-    if parsed.codepoint < 32 {
+    if is_control_codepoint(parsed.codepoint) {
         return None;
     }
 
@@ -2381,6 +2386,21 @@ mod tests {
             assert_eq!(decode_printable_key("\x1b[27;2;32~"), Some(' '));
             assert_eq!(decode_printable_key("\x1b[27;2;13~"), None);
             assert_eq!(decode_printable_key("\x1b[27;6;69~"), None);
+        }
+
+        // #12727 (keys.test.ts @ 23b38e60): DEL (Shift+Backspace) and C1
+        // control codepoints are never printable.
+        #[test]
+        fn rejects_del_and_c1_control_codepoints() {
+            let _globals = lock_globals();
+            assert_eq!(decode_printable_key("\x1b[27;2;127~"), None);
+            assert_eq!(decode_printable_key("\x1b[127;2u"), None);
+            assert_eq!(decode_kitty_printable("\x1b[127;2u"), None);
+            assert_eq!(decode_kitty_printable("\x1b[127u"), None);
+            assert_eq!(decode_printable_key("\x1b[27;2;128~"), None);
+            assert_eq!(decode_printable_key("\x1b[159u"), None);
+            assert_eq!(decode_printable_key("\x1b[126u"), Some('~'));
+            assert_eq!(decode_printable_key("\x1b[160u"), Some('\u{00a0}'));
         }
     }
 

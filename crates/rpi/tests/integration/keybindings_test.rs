@@ -355,11 +355,11 @@ fn test_all_tui_editor_defaults() {
     );
     assert_eq!(
         mgr.get_keys("tui.editor.deleteCharBackward"),
-        vec!["backspace"]
+        vec!["backspace", "shift+backspace"]
     );
     assert_eq!(
         mgr.get_keys("tui.editor.deleteCharForward"),
-        vec!["delete", "ctrl+d"]
+        vec!["delete", "shift+delete", "ctrl+d"]
     );
     assert_eq!(
         mgr.get_keys("tui.editor.deleteWordBackward"),

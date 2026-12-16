@@ -357,6 +357,7 @@ fn walk_directory_with_fd(
     }
 
     if !query.is_empty() {
+        command.arg("--");
         command.arg(build_fd_path_query(query));
     }
 
@@ -407,7 +408,13 @@ fn walk_directory_with_fd(
 
     let mut results = Vec::new();
     for line in stdout.trim().split('\n').filter(|line| !line.is_empty()) {
-        let display_line = to_display_path(line);
+        // fd prefixes paths that start with "-" with "./" (e.g.
+        // "./-config.ts") so they are not read as options.
+        let normalized = to_display_path(line);
+        let display_line = normalized
+            .strip_prefix("./")
+            .map(str::to_string)
+            .unwrap_or(normalized);
         let has_trailing_separator = display_line.ends_with('/');
         let normalized_path = if has_trailing_separator {
             &display_line[..display_line.len() - 1]
@@ -3013,6 +3020,130 @@ mod tests {
                     .unwrap_or_else(|| panic!("expected @ suggestions for {line}"));
             assert_eq!(result.prefix, "@REA");
             assert_eq!(result.items[0].value, "@README.md");
+        }
+    }
+
+    // #12719 / #12720 (autocomplete.test.ts @ 23b38e60): leading-hyphen
+    // queries are literal and file names starting with "-" lose fd's "./".
+    #[test]
+    fn matches_leading_hyphen_queries_literally_without_treating_them_as_fd_flags() {
+        let Some(fd_path) = fd_path() else {
+            eprintln!("skipping: fd is not installed");
+            return;
+        };
+        let temp = TempDir::new("rpi-autocomplete-hyphen");
+        let base_dir = temp.path.join("cwd").to_string_lossy().into_owned();
+        fs::create_dir_all(&base_dir).unwrap();
+        temp.setup_folder(
+            "cwd",
+            &folder_structure(
+                &[".git"],
+                &[
+                    (".gitignore", "ignored-u.txt\nignored--no-ignore.txt\n"),
+                    ("ignored-u.txt", "ignored"),
+                    ("ignored--no-ignore.txt", "ignored"),
+                    ("user-test.ts", "x"),
+                    ("src/-config.ts", "x"),
+                    ("-top.ts", "x"),
+                    ("flag-u.ts", "x"),
+                    ("flag--no-ignore.ts", "x"),
+                ],
+            ),
+        );
+        let provider = CombinedAutocompleteProvider::new(Vec::new(), base_dir, Some(fd_path));
+        for (line, expected) in [
+            ("@-test", "@user-test.ts"),
+            ("@src/-config", "@src/-config.ts"),
+            ("@-top", "@-top.ts"),
+            ("@-u", "@flag-u.ts"),
+            ("@--no-ignore", "@flag--no-ignore.ts"),
+        ] {
+            let result = get_suggestions(
+                &provider,
+                std::slice::from_ref(&line.to_string()),
+                0,
+                line.chars().count(),
+                false,
+            );
+            assert_eq!(item_values(&result), vec![expected.to_string()], "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_double_dash_before_the_fd_query_pattern() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("rpi-autocomplete-fd-args");
+        let base_dir = temp.path.join("repo");
+        fs::create_dir_all(&base_dir).unwrap();
+        temp.setup_folder("repo", &folder_structure(&[], &[("src/-config.ts", "x")]));
+        let argv_log = temp.path.join("argv.log");
+        fs::write(&argv_log, "").unwrap();
+        let escaped_log = argv_log.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\n{{\n  for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n  printf '%s\\n' \"--END--\"\n}} >> '{escaped_log}'\n"
+        );
+        let stub_fd = temp.path.join("fake-fd");
+        fs::write(&stub_fd, script).unwrap();
+        let mut permissions = fs::metadata(&stub_fd).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&stub_fd, permissions).unwrap();
+        let provider = CombinedAutocompleteProvider::new(
+            Vec::new(),
+            base_dir.to_string_lossy().into_owned(),
+            Some(stub_fd.to_string_lossy().into_owned()),
+        );
+
+        let read_invocations = || -> Vec<Vec<String>> {
+            fs::read_to_string(&argv_log)
+                .unwrap()
+                .split("--END--\n")
+                .filter(|group| !group.trim().is_empty())
+                .map(|group| group.lines().map(str::to_string).collect())
+                .collect()
+        };
+
+        for (line, expected_pattern) in [
+            ("@-test", "-test"),
+            ("@src/-config", "-config"),
+            ("@-u", "-u"),
+            ("@--no-ignore", "--no-ignore"),
+        ] {
+            fs::write(&argv_log, "").unwrap();
+            let _ = get_suggestions(
+                &provider,
+                std::slice::from_ref(&line.to_string()),
+                0,
+                line.chars().count(),
+                false,
+            );
+            let invocations = read_invocations();
+            assert!(
+                !invocations.is_empty(),
+                "expected fd to be invoked for {line}"
+            );
+            for args in invocations {
+                assert_eq!(
+                    args[args.len().saturating_sub(2)..],
+                    ["--".to_string(), expected_pattern.to_string()],
+                    "{line}: {args:?}"
+                );
+            }
+        }
+
+        fs::write(&argv_log, "").unwrap();
+        let _ = get_suggestions(&provider, &["@".to_string()], 0, 1, false);
+        let invocations = read_invocations();
+        assert!(
+            !invocations.is_empty(),
+            "expected fd to be invoked for empty @ query"
+        );
+        for args in invocations {
+            assert!(
+                !args.iter().any(|arg| arg == "--"),
+                "did not expect -- for empty query: {args:?}"
+            );
         }
     }
 
