@@ -72,6 +72,9 @@ pub struct LlamaModelInfo {
     pub status: LlamaModelStatus,
     pub architecture: Option<LlamaArchitecture>,
     pub source: Option<String>,
+    /// Trained context length from the GGUF metadata; the router reports it
+    /// without loading the model (client.ts:20 @ 23b38e60).
+    pub context_length: Option<u64>,
     pub meta: Option<LlamaModelMeta>,
 }
 
@@ -83,11 +86,22 @@ impl LlamaModelInfo {
     }
 }
 
-/// `LlamaServerProps` (client.ts:30-33): the `/props` surface rpi consumes —
-/// just `models_autoload` (router autoload capability).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// `LlamaServerProps["chat_template_caps"]` (client.ts:35-42 @ 23b38e60).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlamaChatTemplateCaps {
+    /// Reasoning effort levels the chat template renders distinctly, lowest
+    /// first.
+    pub reasoning_effort_levels: Vec<String>,
+}
+
+/// `LlamaServerProps` (client.ts:30-42 @ 23b38e60): the `/props` surface rpi
+/// consumes — router autoload capability and the chat template's thinking
+/// capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlamaServerProps {
     pub models_autoload: Option<bool>,
+    pub chat_template: Option<String>,
+    pub chat_template_caps: Option<LlamaChatTemplateCaps>,
 }
 
 /// `LlamaModelEvent` (client.ts:31-35).
@@ -209,6 +223,7 @@ fn parse_model_info(value: &Value) -> LlamaModelInfo {
             .get("source")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        context_length: value.get("context_length").and_then(Value::as_u64),
         meta: value.get("meta").map(|meta| LlamaModelMeta {
             n_ctx: meta.get("n_ctx").and_then(Value::as_u64),
             n_ctx_train: meta.get("n_ctx_train").and_then(Value::as_u64),
@@ -518,21 +533,53 @@ impl LlamaClient {
         Ok(data.iter().map(parse_model_info).collect())
     }
 
-    /// `props(options)` (client.ts:192-200 @ dcd461925): read
-    /// `models_autoload` from `/props`; a non-boolean value yields the
-    /// default (empty) props.
+    /// `props(options)` (client.ts:192-213 @ 23b38e60): read
+    /// `models_autoload`, `chat_template` and
+    /// `chat_template_caps.reasoning_effort_levels` from `/props`. A model
+    /// query sends `?model=<id>&autoload=false` so querying an unloaded model
+    /// does not load it.
     pub async fn props(
         &self,
+        model: Option<&str>,
         signal: Option<&CancellationToken>,
     ) -> Result<LlamaServerProps, LlamaError> {
+        let path = match model {
+            Some(model) => {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("model", model)
+                    .append_pair("autoload", "false")
+                    .finish();
+                format!("/props?{query}")
+            }
+            None => "/props".to_owned(),
+        };
         let payload = self
-            .request(reqwest::Method::GET, "/props", None, signal)
+            .request(reqwest::Method::GET, &path, None, signal)
             .await?;
+        let payload = payload.as_ref();
         let models_autoload = payload
-            .as_ref()
             .and_then(|payload| payload.get("models_autoload"))
             .and_then(Value::as_bool);
-        Ok(LlamaServerProps { models_autoload })
+        let chat_template = payload
+            .and_then(|payload| payload.get("chat_template"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let chat_template_caps = payload
+            .and_then(|payload| payload.get("chat_template_caps"))
+            .and_then(|caps| caps.get("reasoning_effort_levels"))
+            .and_then(Value::as_array)
+            .map(|levels| LlamaChatTemplateCaps {
+                reasoning_effort_levels: levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            });
+        Ok(LlamaServerProps {
+            models_autoload,
+            chat_template,
+            chat_template_caps,
+        })
     }
 
     /// `load` (client.ts:192-194).

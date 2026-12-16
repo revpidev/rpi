@@ -18,6 +18,7 @@
 //!   `DEFAULT_LLAMA_SERVER_URL` constant is valid, so the fallback keeps the
 //!   literal concatenation the normalize step would produce.
 
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,16 +32,21 @@ use rpi_ai::auth::{
 use rpi_ai::models::{Provider, ProviderStreams, RefreshModelsContext, now_millis};
 use rpi_ai::models_store::ModelsStoreEntry;
 use rpi_ai::types::{
-    AnyModel, ApiKind, ClassifierModel, InputModality, MaxTokensField, Model, ModelCompat,
+    AnyModel, ApiKind, ChatTemplateKwargValue, ChatTemplateKwargVar, ChatTemplateKwargVarKind,
+    ClassifierModel, InputModality, MaxTokensField, Model, ModelCompat, ModelThinkingLevel,
     ModelType, ProviderClassifier, ProviderEnv, SimpleStreamOptions, StreamOptions,
-    TranscriptContext,
+    SystemOneImageInput, ThinkingFormat, ThinkingLevelMap, TranscriptContext,
 };
 use rpi_ai::utils::event_stream::AssistantMessageEventStream;
 use tokio_util::sync::CancellationToken;
 
 use super::client::{
-    LlamaClient, LlamaError, LlamaModelInfo, LlamaModelStatusValue, llama_inference_url,
-    normalize_llama_server_url,
+    LlamaClient, LlamaError, LlamaModelInfo, LlamaModelStatusValue, LlamaServerProps,
+    llama_inference_url, normalize_llama_server_url,
+};
+use super::model_kind::{
+    LlamaCatalogEntry, classify_llama_models, compare_llama_entries, llama_model_is_loaded,
+    llama_model_label, llama_model_rank,
 };
 
 /// `LLAMA_PROVIDER_ID` (provider.ts:13).
@@ -74,23 +80,31 @@ fn credential_server_url(
     normalize_llama_server_url(value).map(Some)
 }
 
+/// `configuredServerUrl(credential, envServerUrl)` (provider.ts:20-26):
+/// the server URL from the stored credential, else from `LLAMA_BASE_URL`.
+fn configured_server_url(
+    credential: Option<&ApiKeyCredential>,
+    env_server_url: Option<&str>,
+) -> Result<Option<String>, LlamaError> {
+    if let Some(server_url) = credential_server_url(credential)? {
+        return Ok(Some(server_url));
+    }
+    match env_server_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => normalize_llama_server_url(value).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// `resolveServerUrl(ctx, credential)` (provider.ts:20-26).
 async fn resolve_server_url(
     ctx: &dyn AuthContext,
     credential: Option<&ApiKeyCredential>,
 ) -> Result<Option<String>, LlamaError> {
-    let configured = match credential_server_url(credential)? {
-        Some(server_url) => Some(server_url),
-        None => ctx
-            .env("LLAMA_BASE_URL")
-            .await
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
-    };
-    match configured {
-        Some(value) => normalize_llama_server_url(&value).map(Some),
-        None => Ok(None),
-    }
+    let env_server_url = ctx.env("LLAMA_BASE_URL").await;
+    configured_server_url(credential, env_server_url.as_deref())
 }
 
 /// `toPiModel(model, serverUrl)` (provider.ts:28-51).
@@ -107,12 +121,10 @@ fn model_is_selectable(model: &LlamaModelInfo, router_autoload: bool) -> bool {
     if model.status.value == LlamaModelStatusValue::SLEEPING {
         return true;
     }
-    // Unloaded presets are routable only when llama.cpp router autoload can
-    // load them on first use.
-    router_autoload
-        && model.status.value == LlamaModelStatusValue::UNLOADED
-        && !model.status.failed
-        && model.source.as_deref() == Some("preset")
+    // Unloaded models of any source (preset, models directory, HF cache) are
+    // routable when llama.cpp router autoload can load them on first use
+    // (provider.ts:29-37 @ 23b38e60).
+    router_autoload && model.status.value == LlamaModelStatusValue::UNLOADED && !model.status.failed
 }
 
 /// `routerAutoloadEnabled` (provider.ts:39-50 @ dcd461925): probe `/props`
@@ -123,14 +135,13 @@ pub(crate) async fn router_autoload_enabled(
     catalog: &[LlamaModelInfo],
     signal: &CancellationToken,
 ) -> bool {
-    let has_candidates = catalog.iter().any(|model| {
-        model.status.value == LlamaModelStatusValue::UNLOADED
-            && model.source.as_deref() == Some("preset")
-    });
-    if !has_candidates {
+    if !catalog
+        .iter()
+        .any(|model| model.status.value == LlamaModelStatusValue::UNLOADED)
+    {
         return false;
     }
-    match client.props(Some(signal)).await {
+    match client.props(None, Some(signal)).await {
         Ok(props) => props.models_autoload == Some(true),
         Err(_) => false,
     }
@@ -162,22 +173,190 @@ fn is_chat_model(model: &LlamaModelInfo) -> bool {
         })
 }
 
-/// `contextWindowOf(model, cachedContextWindow?)` (provider.ts:72-79): the
-/// runtime `n_ctx` wins, `n_ctx_train` fills in, 128000 otherwise. The
-/// upstream `configuredContextWindow` probe (`--ctx-size`/`-c`/`-ctx` args)
-/// and the refreshed-catalog `cachedContextWindow` fallback remain the
-/// v0.1.4 shape difference (V17-16 §7.3); chat and classifier entries share
-/// this one computation.
-fn context_window_of(model: &LlamaModelInfo) -> u32 {
-    let reported_context_window = model
+/// `configuredContextWindow` (provider.ts:52-61 @ 23b38e60): a positive
+/// `--ctx-size`/`-c`/`-ctx` server argument.
+fn configured_context_window(model: &LlamaModelInfo) -> Option<u32> {
+    let args = &model.status.args;
+    for index in 0..args.len().saturating_sub(1) {
+        let flag = &args[index];
+        if flag != "--ctx-size" && flag != "-c" && flag != "-ctx" {
+            continue;
+        }
+        if let Ok(value) = args[index + 1].trim().parse::<f64>()
+            && value.is_finite()
+            && value > 0.0
+            && value.fract() == 0.0
+            && value <= f64::from(u32::MAX)
+        {
+            return Some(value as u32);
+        }
+    }
+    None
+}
+
+/// `contextWindowOf(model, cachedContextWindow?)` (provider.ts:63-71 @
+/// 23b38e60): `meta.n_ctx` → configured (`--ctx-size`/`-c`/`-ctx`) →
+/// cached → `meta.n_ctx_train ?? context_length` → 128000. Chat and
+/// classifier entries share this computation.
+fn context_window_of(model: &LlamaModelInfo, cached_context_window: Option<u32>) -> u32 {
+    if let Some(window) = model
         .meta
         .as_ref()
         .and_then(|meta| meta.n_ctx)
-        .or_else(|| model.meta.as_ref().and_then(|meta| meta.n_ctx_train));
-    reported_context_window
+        .filter(|window| *window > 0)
+        .and_then(|window| u32::try_from(window).ok())
+    {
+        return window;
+    }
+    if let Some(configured) = configured_context_window(model) {
+        return configured;
+    }
+    if let Some(cached) = cached_context_window.filter(|cached| *cached > 0) {
+        return cached;
+    }
+    let training = model
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.n_ctx_train)
+        .or(model.context_length);
+    training
         .filter(|window| *window > 0)
         .and_then(|window| u32::try_from(window).ok())
         .unwrap_or(128_000)
+}
+
+/// The thinking fields of a llama.cpp chat model (provider.ts:114-119 @
+/// 23b38e60).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LlamaThinking {
+    reasoning: bool,
+    thinking_level_map: Option<ThinkingLevelMap>,
+    supports_reasoning_effort: bool,
+    thinking_format: Option<ThinkingFormat>,
+    chat_template_kwargs: Option<BTreeMap<String, ChatTemplateKwargValue>>,
+}
+
+/// Pi's thinking levels above `off`, spelled as llama.cpp's
+/// `reasoning_effort` values (provider.ts:126).
+const EFFORT_LEVELS: [ModelThinkingLevel; 6] = [
+    ModelThinkingLevel::Minimal,
+    ModelThinkingLevel::Low,
+    ModelThinkingLevel::Medium,
+    ModelThinkingLevel::High,
+    ModelThinkingLevel::Xhigh,
+    ModelThinkingLevel::Max,
+];
+
+fn effort_level_name(level: ModelThinkingLevel) -> &'static str {
+    match level {
+        ModelThinkingLevel::Minimal => "minimal",
+        ModelThinkingLevel::Low => "low",
+        ModelThinkingLevel::Medium => "medium",
+        ModelThinkingLevel::High => "high",
+        ModelThinkingLevel::Xhigh => "xhigh",
+        ModelThinkingLevel::Max => "max",
+        ModelThinkingLevel::Off => "off",
+    }
+}
+
+/// Template kwargs for a template with effort levels, as llama-ui sends them
+/// (provider.ts:136-139).
+fn effort_kwargs() -> BTreeMap<String, ChatTemplateKwargValue> {
+    BTreeMap::from([
+        (
+            "enable_thinking".to_owned(),
+            ChatTemplateKwargValue::Var(ChatTemplateKwargVar {
+                var: ChatTemplateKwargVarKind::ThinkingEnabled,
+                omit_when_off: None,
+            }),
+        ),
+        (
+            "reasoning_effort".to_owned(),
+            ChatTemplateKwargValue::Var(ChatTemplateKwargVar {
+                var: ChatTemplateKwargVarKind::ThinkingEffort,
+                omit_when_off: None,
+            }),
+        ),
+    ])
+}
+
+/// `thinkingFromProps` (provider.ts:148-173 @ 23b38e60): how a model thinks,
+/// read from its `/props`.
+fn thinking_from_props(props: &LlamaServerProps) -> LlamaThinking {
+    let levels: &[String] = props
+        .chat_template_caps
+        .as_ref()
+        .map(|caps| caps.reasoning_effort_levels.as_slice())
+        .unwrap_or(&[]);
+    if EFFORT_LEVELS.iter().any(|level| {
+        levels
+            .iter()
+            .any(|entry| entry == effort_level_name(*level))
+    }) {
+        let mut thinking_level_map: ThinkingLevelMap = BTreeMap::new();
+        if levels.iter().any(|level| level == "none") {
+            thinking_level_map.insert(ModelThinkingLevel::Off, Some("none".to_owned()));
+        }
+        for level in EFFORT_LEVELS {
+            let name = effort_level_name(level);
+            let mapped = levels
+                .iter()
+                .any(|entry| entry == name)
+                .then(|| name.to_owned());
+            thinking_level_map.insert(level, mapped);
+        }
+        return LlamaThinking {
+            reasoning: true,
+            thinking_level_map: Some(thinking_level_map),
+            supports_reasoning_effort: false,
+            thinking_format: Some(ThinkingFormat::ChatTemplate),
+            chat_template_kwargs: Some(effort_kwargs()),
+        };
+    }
+    if props
+        .chat_template
+        .as_deref()
+        .is_some_and(|template| template.contains("enable_thinking"))
+    {
+        let thinking_level_map: ThinkingLevelMap = BTreeMap::from([
+            (ModelThinkingLevel::Off, Some("off".to_owned())),
+            (ModelThinkingLevel::Minimal, None),
+            (ModelThinkingLevel::Low, None),
+            (ModelThinkingLevel::Medium, Some("medium".to_owned())),
+            (ModelThinkingLevel::High, None),
+            (ModelThinkingLevel::Xhigh, None),
+        ]);
+        return LlamaThinking {
+            reasoning: true,
+            thinking_level_map: Some(thinking_level_map),
+            supports_reasoning_effort: false,
+            thinking_format: Some(ThinkingFormat::QwenChatTemplate),
+            chat_template_kwargs: None,
+        };
+    }
+    LlamaThinking::default()
+}
+
+/// `storedThinking` (provider.ts:176-188 @ 23b38e60): the thinking fields of
+/// a stored catalog entry.
+fn stored_thinking(model: &Model) -> LlamaThinking {
+    LlamaThinking {
+        reasoning: model.reasoning,
+        thinking_level_map: model.thinking_level_map.clone(),
+        supports_reasoning_effort: model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_reasoning_effort)
+            .unwrap_or(false),
+        thinking_format: model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.thinking_format),
+        chat_template_kwargs: model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.chat_template_kwargs.clone()),
+    }
 }
 
 /// `toPiClassifierModel` (provider.ts:96-112): a llama.cpp model used as a
@@ -187,29 +366,57 @@ fn context_window_of(model: &LlamaModelInfo) -> u32 {
 /// `/systemone`. The upstream chat-model label-probability fallback
 /// classifier is not ported ([N/A-struct], ADR-0034 decision 6 / V17-16).
 fn to_rpi_classifier_model(
-    model: &LlamaModelInfo,
+    entry: &LlamaCatalogEntry,
     server_url: &str,
+    cached_context_window: Option<u32>,
 ) -> Result<ClassifierModel, LlamaError> {
+    let model = &entry.model;
+    let decision = is_decision_model(model);
+    let image = decision
+        && model
+            .architecture
+            .as_ref()
+            .is_some_and(|architecture| architecture.input_modalities.iter().any(|m| m == "image"));
+    let input = if image {
+        vec![InputModality::Text, InputModality::Image]
+    } else {
+        vec![InputModality::Text]
+    };
     Ok(ClassifierModel {
         model_type: ModelType::Classifier,
         id: model.id.clone(),
         name: model.id.clone(),
         api: ApiKind::from(TYPESAFE_SYSTEM_ONE_API),
         provider: LLAMA_PROVIDER_ID.to_owned(),
-        base_url: llama_inference_url(server_url)?,
-        input: vec![InputModality::Text],
+        base_url: if decision {
+            llama_inference_url(server_url)?
+        } else {
+            server_url.to_owned()
+        },
+        input,
         input_limits: None,
         cost: rpi_ai::types::ModelCost::default(),
-        context_window: context_window_of(model),
+        context_window: context_window_of(model, cached_context_window),
         headers: None,
-        compat: None,
-        rank: None,
-        label: None,
+        compat: image.then(|| ModelCompat {
+            image_input: Some(SystemOneImageInput::Images),
+            send_image_opt_in_header: Some(false),
+            ..Default::default()
+        }),
+        rank: Some(llama_model_rank(&entry.kind)),
+        label: llama_model_label(&entry.kind),
     })
 }
 
-fn to_rpi_model(model: &LlamaModelInfo, server_url: &str) -> Result<Model, LlamaError> {
-    let context_window = context_window_of(model);
+/// `toPiModel` (provider.ts:190-220 @ 23b38e60).
+fn to_rpi_model(
+    entry: &LlamaCatalogEntry,
+    server_url: &str,
+    thinking: &LlamaThinking,
+    cached_context_window: Option<u32>,
+) -> Result<Model, LlamaError> {
+    let model = &entry.model;
+    let context_window = context_window_of(model, cached_context_window);
     let mut input = vec![InputModality::Text];
     if model
         .architecture
@@ -225,8 +432,8 @@ fn to_rpi_model(model: &LlamaModelInfo, server_url: &str) -> Result<Model, Llama
         api: ApiKind::from(ApiKind::OPENAI_COMPLETIONS),
         provider: LLAMA_PROVIDER_ID.to_owned(),
         base_url: llama_inference_url(server_url)?,
-        reasoning: false,
-        thinking_level_map: None,
+        reasoning: thinking.reasoning,
+        thinking_level_map: thinking.thinking_level_map.clone(),
         input,
         input_limits: None,
         cost: rpi_ai::types::ModelCost::default(),
@@ -237,20 +444,34 @@ fn to_rpi_model(model: &LlamaModelInfo, server_url: &str) -> Result<Model, Llama
         compat: Some(Box::new(ModelCompat {
             supports_store: Some(false),
             supports_developer_role: Some(false),
-            supports_reasoning_effort: Some(false),
+            supports_reasoning_effort: Some(thinking.supports_reasoning_effort),
             // 0c32e83a3 (#7258): llama-server supports
             // `stream_options.include_usage` since b2b6b55a59 (Sep 2025); any
             // server new enough for router mode sends the final usage chunk.
             supports_usage_in_streaming: Some(true),
             max_tokens_field: Some(MaxTokensField::MaxTokens),
             supports_strict_mode: Some(false),
+            thinking_format: thinking.thinking_format,
+            chat_template_kwargs: thinking.chat_template_kwargs.clone(),
             ..Default::default()
         })),
         sampling_params: None,
         sampling_params_by_thinking_level: None,
-        rank: None,
-        label: None,
+        rank: Some(llama_model_rank(&entry.kind)),
+        label: llama_model_label(&entry.kind),
     })
+}
+
+/// `selectableEntries` (provider.ts:39-44 @ 23b38e60): selectable entries in
+/// list order. Kinds come from the whole catalog: an unselectable preset
+/// still claims its repos.
+fn selectable_entries(catalog: &[LlamaModelInfo], router_autoload: bool) -> Vec<LlamaCatalogEntry> {
+    let mut entries: Vec<LlamaCatalogEntry> = classify_llama_models(catalog)
+        .into_iter()
+        .filter(|entry| model_is_selectable(&entry.model, router_autoload))
+        .collect();
+    entries.sort_by(compare_llama_entries);
+    entries
 }
 
 /// `setCatalog(catalog, serverUrl, options?)` options bag
@@ -334,15 +555,17 @@ impl LlamaProvider {
     ) -> Result<(), LlamaError> {
         let mut models = Vec::new();
         let mut classifiers = Vec::new();
-        for model in catalog {
-            if !model_is_selectable(model, options.router_autoload) {
-                continue;
+        for entry in selectable_entries(catalog, options.router_autoload) {
+            if is_chat_model(&entry.model) {
+                models.push(to_rpi_model(
+                    &entry,
+                    server_url,
+                    &LlamaThinking::default(),
+                    None,
+                )?);
             }
-            if is_chat_model(model) {
-                models.push(to_rpi_model(model, server_url)?);
-            }
-            if is_decision_model(model) {
-                classifiers.push(to_rpi_classifier_model(model, server_url)?);
+            if is_decision_model(&entry.model) {
+                classifiers.push(to_rpi_classifier_model(&entry, server_url, None)?);
             }
         }
         *lock(&self.catalog) = LlamaCatalogGeneration::new(models, classifiers);
@@ -410,8 +633,10 @@ impl Provider for LlamaProvider {
             // The stored snapshot is already captured by the caller
             // (models.ts:375-383 @ 4181f66) — no async read needed.
             let stored = context.stored.clone();
+            let mut cached_context_windows: HashMap<String, u32> = HashMap::new();
+            let mut cached_thinking: HashMap<String, LlamaThinking> = HashMap::new();
             if let Some(stored) = &stored {
-                let models = stored
+                let models: Vec<Model> = stored
                     .models
                     .iter()
                     .filter_map(AnyModel::as_chat)
@@ -425,7 +650,7 @@ impl Provider for LlamaProvider {
                 // (provider.ts:239): only this provider's decision
                 // classifiers are restored — the chat-model fallback
                 // classifier arm is not ported.
-                let classifiers = stored
+                let classifiers: Vec<ClassifierModel> = stored
                     .models
                     .iter()
                     .filter_map(|model| match model {
@@ -438,51 +663,101 @@ impl Provider for LlamaProvider {
                     })
                     .cloned()
                     .collect();
+                for model in &models {
+                    cached_context_windows.insert(model.id.clone(), model.context_window);
+                }
+                for classifier in &classifiers {
+                    cached_context_windows.insert(classifier.id.clone(), classifier.context_window);
+                }
+                for model in &models {
+                    cached_thinking.insert(model.id.clone(), stored_thinking(model));
+                }
                 *lock(&this.catalog) = LlamaCatalogGeneration::new(models, classifiers);
             }
 
-            let network_allowed = context.allow_network
-                && !context.signal.is_cancelled()
-                && matches!(context.credential.as_ref(), Some(Credential::ApiKey(_)));
-            if !network_allowed {
+            if !context.allow_network || context.signal.is_cancelled() {
                 return Ok(());
             }
-            let Some(Credential::ApiKey(credential)) = context.credential.as_ref() else {
-                return Ok(());
+            let credential = match context.credential.as_ref() {
+                Some(Credential::ApiKey(credential)) => Some(credential),
+                _ => None,
             };
-            let Some(server_url) = credential_server_url(Some(credential)).map_err(auth_error)?
+            // Refreshes get no AuthContext; the process environment is the
+            // fallback (`provider.ts:250-253 @ 23b38e60`).
+            let env_base_url = std::env::var("LLAMA_BASE_URL").ok();
+            let Some(server_url) =
+                configured_server_url(credential, env_base_url.as_deref()).map_err(auth_error)?
             else {
                 return Ok(());
             };
-            let client =
-                LlamaClient::new(&server_url, credential.key.as_deref()).map_err(auth_error)?;
+            let api_key = credential
+                .and_then(|credential| credential.key.clone())
+                .or_else(|| {
+                    std::env::var("LLAMA_API_KEY")
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                });
+            let client = LlamaClient::new(&server_url, api_key.as_deref()).map_err(auth_error)?;
             let catalog = client
                 .list(false, Some(&context.signal))
                 .await
                 .map_err(auth_error)?;
             let router_autoload = router_autoload_enabled(&client, &catalog, &context.signal).await;
-            this.set_catalog(
-                &catalog,
-                &server_url,
-                LlamaSetCatalogOptions { router_autoload },
-            )
-            .map_err(auth_error)?;
-            if !context.signal.is_cancelled() {
-                let published = lock(&this.catalog).all_models().to_vec();
-                context
-                    .publish
-                    .publish(rpi_ai::models::ModelsPublication {
-                        persist: Some(Some(ModelsStoreEntry {
-                            models: published,
-                            last_modified: None,
-                            checked_at: Some(now_millis()),
-                            etag: None,
-                            credential_fingerprint: None,
-                        })),
-                        update: None,
-                    })
-                    .await?;
+            let selectable = selectable_entries(&catalog, router_autoload);
+            // Loaded and sleeping models report their chat template without
+            // loading anything; unloaded models keep the thinking support
+            // found while they last ran (provider.ts:258-271 @ 23b38e60).
+            let mut models = Vec::new();
+            for entry in &selectable {
+                if !is_chat_model(&entry.model) {
+                    continue;
+                }
+                let id = &entry.model.id;
+                let cached_context_window = cached_context_windows.get(id).copied();
+                let thinking = if llama_model_is_loaded(&entry.model) {
+                    let props = client
+                        .props(Some(id), Some(&context.signal))
+                        .await
+                        .map_err(auth_error)?;
+                    thinking_from_props(&props)
+                } else {
+                    cached_thinking.get(id).cloned().unwrap_or_default()
+                };
+                models.push(
+                    to_rpi_model(entry, &server_url, &thinking, cached_context_window)
+                        .map_err(auth_error)?,
+                );
             }
+            let classifiers: Vec<ClassifierModel> = selectable
+                .iter()
+                .filter(|entry| is_decision_model(&entry.model))
+                .map(|entry| {
+                    to_rpi_classifier_model(
+                        entry,
+                        &server_url,
+                        cached_context_windows.get(&entry.model.id).copied(),
+                    )
+                    .map_err(auth_error)
+                })
+                .collect::<Result<_, _>>()?;
+            if context.signal.is_cancelled() {
+                return Ok(());
+            }
+            *lock(&this.catalog) = LlamaCatalogGeneration::new(models, classifiers);
+            let published = lock(&this.catalog).all_models().to_vec();
+            context
+                .publish
+                .publish(rpi_ai::models::ModelsPublication {
+                    persist: Some(Some(ModelsStoreEntry {
+                        models: published,
+                        last_modified: None,
+                        checked_at: Some(now_millis()),
+                        etag: None,
+                        credential_fingerprint: None,
+                    })),
+                    update: None,
+                })
+                .await?;
             Ok(())
         }))
     }
@@ -676,6 +951,8 @@ pub fn shared_llama_provider() -> LlamaProviderController {
 mod tests {
     use super::super::client::{LlamaArchitecture, LlamaModelMeta, LlamaModelStatusValue};
     use super::*;
+    use rpi_ai::models::{PublishHandle, PublishShared};
+    use rpi_ai::models_store::{InMemoryModelsStore, ModelsStore, ModelsStoreEntry};
 
     fn model_info(id: &str, status: &str) -> LlamaModelInfo {
         LlamaModelInfo {
@@ -686,6 +963,10 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    fn entry(model: &LlamaModelInfo) -> LlamaCatalogEntry {
+        classify_llama_models(std::slice::from_ref(model)).remove(0)
     }
 
     /// Upstream: "exposes only loaded models with router metadata"
@@ -771,7 +1052,9 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, vec!["sleeping"]);
 
-        // With router autoload: sleeping + the clean preset.
+        // With router autoload: every unloaded non-failed model of any
+        // source (preset, models dir, HF cache) is selectable, ordered
+        // loaded-first then rank then id (provider.ts:29-44 @ 23b38e60).
         controller
             .set_catalog(
                 &catalog,
@@ -783,7 +1066,7 @@ mod tests {
             .expect("set catalog");
         let models = controller.provider().get_models();
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, vec!["sleeping", "preset-a"]);
+        assert_eq!(ids, vec!["sleeping", "hf-model", "preset-a"]);
     }
 
     /// R2.4.3 ① (f6127a1bf #10382): llama.cpp reports native decision models
@@ -822,8 +1105,8 @@ mod tests {
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["kev", "legacy", "bare"],
-            "decision-only models must not be listed for chat"
+            vec!["bare", "kev", "legacy"],
+            "decision-only models must not be listed for chat (rank then id order)"
         );
     }
 
@@ -833,21 +1116,39 @@ mod tests {
     #[test]
     fn to_rpi_model_context_window_fallbacks() {
         let mut model = model_info("m", LlamaModelStatusValue::LOADED);
-        let converted = to_rpi_model(&model, "http://localhost:8080").expect("convert");
+        let converted = to_rpi_model(
+            &entry(&model),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("convert");
         assert_eq!(converted.context_window, 128_000);
 
         model.meta = Some(LlamaModelMeta {
             n_ctx_train: Some(8192),
             ..Default::default()
         });
-        let converted = to_rpi_model(&model, "http://localhost:8080").expect("convert");
+        let converted = to_rpi_model(
+            &entry(&model),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("convert");
         assert_eq!(converted.context_window, 8192);
 
         model.meta = Some(LlamaModelMeta {
             n_ctx: Some(0),
             ..Default::default()
         });
-        let converted = to_rpi_model(&model, "http://localhost:8080").expect("convert");
+        let converted = to_rpi_model(
+            &entry(&model),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("convert");
         assert_eq!(converted.context_window, 128_000);
     }
 
@@ -902,7 +1203,7 @@ mod tests {
         // Chat list: V17-01 semantics unchanged (decision-only excluded).
         let chat_models = controller.provider().get_models();
         let chat_ids: Vec<&str> = chat_models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(chat_ids, vec!["kev", "legacy", "bare"]);
+        assert_eq!(chat_ids, vec!["bare", "kev", "legacy"]);
 
         // All models: chat first, then the selectable decision classifiers.
         let all = controller.provider().get_all_models();
@@ -932,8 +1233,8 @@ mod tests {
             .collect();
         assert_eq!(
             classifier_ids,
-            vec!["lev", "kev"],
-            "unselectable unloaded decision models stay out"
+            vec!["kev", "lev"],
+            "unselectable unloaded decision models stay out (rank then id order)"
         );
 
         let Some(AnyModel::Classifier(lev)) = all.iter().find(|model| model.id() == "lev") else {
@@ -961,14 +1262,16 @@ mod tests {
     #[test]
     fn to_rpi_classifier_model_context_window_matches_chat() {
         let mut model = model_info("m", LlamaModelStatusValue::LOADED);
-        let classifier = to_rpi_classifier_model(&model, "http://localhost:8080").expect("convert");
+        let classifier = to_rpi_classifier_model(&entry(&model), "http://localhost:8080", None)
+            .expect("convert");
         assert_eq!(classifier.context_window, 128_000);
 
         model.meta = Some(LlamaModelMeta {
             n_ctx_train: Some(8192),
             ..Default::default()
         });
-        let classifier = to_rpi_classifier_model(&model, "http://localhost:8080").expect("convert");
+        let classifier = to_rpi_classifier_model(&entry(&model), "http://localhost:8080", None)
+            .expect("convert");
         assert_eq!(classifier.context_window, 8192);
 
         model.meta = Some(LlamaModelMeta {
@@ -976,9 +1279,16 @@ mod tests {
             n_ctx_train: Some(8192),
             ..Default::default()
         });
-        let classifier = to_rpi_classifier_model(&model, "http://localhost:8080").expect("convert");
+        let classifier = to_rpi_classifier_model(&entry(&model), "http://localhost:8080", None)
+            .expect("convert");
         assert_eq!(classifier.context_window, 4096);
-        let chat = to_rpi_model(&model, "http://localhost:8080").expect("convert");
+        let chat = to_rpi_model(
+            &entry(&model),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("convert");
         assert_eq!(classifier.context_window, chat.context_window);
     }
 
@@ -1101,7 +1411,13 @@ mod tests {
         // A previously published llama model in the stored snapshot.
         let mut stored_model = model_info("kept-model", LlamaModelStatusValue::LOADED);
         stored_model.source = Some("preset".to_owned());
-        let rpi_model = to_rpi_model(&stored_model, "http://localhost:8080").expect("model");
+        let rpi_model = to_rpi_model(
+            &entry(&stored_model),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("model");
 
         let store = Arc::new(InMemoryModelsStore::new());
         store
@@ -1168,7 +1484,13 @@ mod tests {
 
         let mut chat = model_info("kept-chat", LlamaModelStatusValue::LOADED);
         chat.source = Some("preset".to_owned());
-        let chat = to_rpi_model(&chat, "http://localhost:8080").expect("chat");
+        let chat = to_rpi_model(
+            &entry(&chat),
+            "http://localhost:8080",
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("chat");
 
         let mut decision = model_info("kept-decision", LlamaModelStatusValue::LOADED);
         decision.architecture = Some(LlamaArchitecture {
@@ -1176,7 +1498,8 @@ mod tests {
             output_modalities: vec!["decisions".to_owned()],
         });
         let stored_classifier =
-            to_rpi_classifier_model(&decision, "http://localhost:8080").expect("classifier");
+            to_rpi_classifier_model(&entry(&decision), "http://localhost:8080", None)
+                .expect("classifier");
         let mut foreign = stored_classifier.clone();
         foreign.provider = "other".to_owned();
         let mut wrong_api = stored_classifier.clone();
@@ -1244,5 +1567,504 @@ mod tests {
         assert_eq!(classifiers.len(), 1, "foreign classifiers stay out");
         assert_eq!(classifiers[0].id, "kept-decision");
         assert_eq!(classifiers[0].api.as_str(), TYPESAFE_SYSTEM_ONE_API);
+    }
+
+    /// Loopback llama.cpp router used by the refresh matrix: serves `/models`
+    /// and `/props` from a fixed map and records every request path.
+    struct RouterServer {
+        url: String,
+        paths: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for RouterServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn router_server(
+        catalog: serde_json::Value,
+        props: std::collections::HashMap<String, serde_json::Value>,
+    ) -> RouterServer {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_paths = paths.clone();
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    request.extend_from_slice(&buffer[..n]);
+                                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let first_line = String::from_utf8_lossy(&request)
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_owned();
+                        thread_paths
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(path.clone());
+                        let (status, body) = if path.starts_with("/models") {
+                            ("200 OK", catalog.clone())
+                        } else if path == "/props" {
+                            ("200 OK", serde_json::json!({"models_autoload": true}))
+                        } else if let Some(rest) = path.strip_prefix("/props?") {
+                            match props.get(rest) {
+                                Some(value) => ("200 OK", value.clone()),
+                                None => (
+                                    "404 Not Found",
+                                    serde_json::json!({"error": {"message": "unknown props query"}}),
+                                ),
+                            }
+                        } else {
+                            (
+                                "404 Not Found",
+                                serde_json::json!({"error": {"message": "not found"}}),
+                            )
+                        };
+                        let body = body.to_string();
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        RouterServer {
+            url,
+            paths,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    struct EnvRestore {
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvRestore {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut restore = Vec::new();
+            for (name, value) in vars {
+                restore.push((*name, std::env::var_os(name)));
+                match value {
+                    Some(value) => rpi_test_env::set_var(name, value),
+                    None => rpi_test_env::remove_var(name),
+                }
+            }
+            EnvRestore { vars: restore }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (name, value) in self.vars.drain(..) {
+                match value {
+                    Some(value) => rpi_test_env::set_var(name, value),
+                    None => rpi_test_env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    fn refresh_context(
+        store: Arc<InMemoryModelsStore>,
+        stored: Option<ModelsStoreEntry>,
+        signal: CancellationToken,
+    ) -> RefreshModelsContext {
+        RefreshModelsContext {
+            credential: None,
+            stored,
+            publish: PublishHandle {
+                shared: Arc::new(PublishShared {
+                    provider_id: LLAMA_PROVIDER_ID.to_owned(),
+                    generation: 1,
+                    signal: signal.clone(),
+                    store,
+                    chain: Arc::new(tokio::sync::Mutex::new(None)),
+                    refresh_generations: Arc::new(std::sync::RwLock::new(
+                        [(LLAMA_PROVIDER_ID.to_owned(), 1u64)].into(),
+                    )),
+                }),
+            },
+            allow_network: true,
+            force: None,
+            signal,
+            base_url: None,
+        }
+    }
+
+    /// V111-04 R2-B07 matrix over a loopback router: env-only refresh
+    /// (`LLAMA_BASE_URL`, no stored credential), `/props?model=<id>&autoload=false`
+    /// thinking levels (Qwen3.8 effort template), loaded/sleeping query,
+    /// unloaded cached thinking preservation, `context_length` fallback,
+    /// model-kind ranks/labels and compare order.
+    #[tokio::test]
+    async fn refresh_from_llama_base_url_parses_props_thinking_and_kinds() {
+        let _env_guard = rpi_test_env::lock_env();
+        let catalog = serde_json::json!({
+            "data": [
+                {
+                    "id": "qwen3.8",
+                    "source": "preset",
+                    "status": {"value": "loaded", "args": ["llama-server", "--hf-repo", "org/qwen", "--ctx-size", "65536"]},
+                    "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+                    "context_length": 262144
+                },
+                {
+                    "id": "org/qwen:Q4",
+                    "source": "cache",
+                    "status": {"value": "sleeping"},
+                    "context_length": 131072
+                },
+                {
+                    "id": "org/qwen:Q8",
+                    "source": "cache",
+                    "status": {"value": "unloaded"},
+                    "context_length": 131072
+                },
+                {
+                    "id": "local.gguf",
+                    "source": "models_dir",
+                    "status": {"value": "unloaded"},
+                    "context_length": 32768
+                }
+            ]
+        });
+        let props = std::collections::HashMap::from([
+            (
+                "model=qwen3.8&autoload=false".to_owned(),
+                serde_json::json!({
+                    "chat_template": "{% if reasoning_effort %}...{% endif %}",
+                    "chat_template_caps": {"reasoning_effort_levels": ["none", "low", "medium", "xhigh"]}
+                }),
+            ),
+            (
+                "model=org%2Fqwen%3AQ4&autoload=false".to_owned(),
+                serde_json::json!({"chat_template": "{% if enable_thinking %}on{% endif %}"}),
+            ),
+        ]);
+        let server = router_server(catalog, props);
+
+        // Stored snapshot: the unloaded cache model keeps its cached thinking
+        // and context window across a refresh.
+        let mut stored_unloaded = model_info("org/qwen:Q8", LlamaModelStatusValue::UNLOADED);
+        stored_unloaded.source = Some("cache".to_owned());
+        let mut stored_model = to_rpi_model(
+            &entry(&stored_unloaded),
+            &server.url,
+            &LlamaThinking::default(),
+            None,
+        )
+        .expect("stored model");
+        stored_model.reasoning = true;
+        stored_model.context_window = 4096;
+        stored_model.max_tokens = 4096;
+        stored_model.thinking_level_map = Some(ThinkingLevelMap::from([
+            (ModelThinkingLevel::Off, Some("off".to_owned())),
+            (ModelThinkingLevel::Medium, Some("medium".to_owned())),
+        ]));
+        let compat = stored_model.compat.as_mut().expect("compat");
+        compat.supports_reasoning_effort = Some(false);
+        compat.thinking_format = Some(ThinkingFormat::QwenChatTemplate);
+        let store = Arc::new(InMemoryModelsStore::new());
+        store
+            .write(
+                LLAMA_PROVIDER_ID,
+                ModelsStoreEntry {
+                    models: vec![AnyModel::Chat(stored_model)],
+                    last_modified: None,
+                    checked_at: None,
+                    etag: None,
+                    credential_fingerprint: None,
+                },
+                None,
+            )
+            .await
+            .expect("seed store");
+        let stored = store.read(LLAMA_PROVIDER_ID, None).await.unwrap_or(None);
+
+        let controller = create_llama_provider();
+        let provider = controller.provider();
+        let signal = CancellationToken::new();
+        let _env = EnvRestore::set(&[
+            ("LLAMA_BASE_URL", Some(server.url.as_str())),
+            ("LLAMA_API_KEY", None),
+        ]);
+        let context = refresh_context(store, stored, signal);
+        provider
+            .refresh_models(context)
+            .expect("refreshable")
+            .await
+            .expect("refresh ok");
+
+        let models = provider.get_models();
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["qwen3.8", "org/qwen:Q4", "local.gguf", "org/qwen:Q8"],
+            "loaded/sleeping first, then rank, then id"
+        );
+
+        let loaded = &models[0];
+        assert_eq!(
+            loaded.context_window, 65536,
+            "configured --ctx-size beats context_length"
+        );
+        assert!(loaded.reasoning);
+        let map = loaded.thinking_level_map.as_ref().expect("thinking map");
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Off),
+            Some(&Some("none".to_owned()))
+        );
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Low),
+            Some(&Some("low".to_owned()))
+        );
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Medium),
+            Some(&Some("medium".to_owned()))
+        );
+        assert_eq!(map.get(&ModelThinkingLevel::High), Some(&None));
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Xhigh),
+            Some(&Some("xhigh".to_owned()))
+        );
+        assert_eq!(map.get(&ModelThinkingLevel::Max), Some(&None));
+        let compat = loaded.compat.as_ref().expect("compat");
+        assert_eq!(compat.thinking_format, Some(ThinkingFormat::ChatTemplate));
+        let kwargs = compat.chat_template_kwargs.as_ref().expect("kwargs");
+        assert_eq!(
+            kwargs.get("enable_thinking"),
+            Some(&ChatTemplateKwargValue::Var(ChatTemplateKwargVar {
+                var: ChatTemplateKwargVarKind::ThinkingEnabled,
+                omit_when_off: None,
+            }))
+        );
+        assert_eq!(
+            kwargs.get("reasoning_effort"),
+            Some(&ChatTemplateKwargValue::Var(ChatTemplateKwargVar {
+                var: ChatTemplateKwargVarKind::ThinkingEffort,
+                omit_when_off: None,
+            }))
+        );
+        assert_eq!(loaded.rank, Some(0));
+        assert_eq!(loaded.label.as_deref(), Some("preset"));
+
+        let sleeping = &models[1];
+        assert_eq!(
+            sleeping.context_window, 131_072,
+            "context_length fills an unloaded model"
+        );
+        assert!(sleeping.reasoning);
+        let compat = sleeping.compat.as_ref().expect("compat");
+        assert_eq!(
+            compat.thinking_format,
+            Some(ThinkingFormat::QwenChatTemplate)
+        );
+        let map = sleeping.thinking_level_map.as_ref().expect("map");
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Off),
+            Some(&Some("off".to_owned()))
+        );
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Medium),
+            Some(&Some("medium".to_owned()))
+        );
+        assert_eq!(map.get(&ModelThinkingLevel::Low), Some(&None));
+        assert_eq!(sleeping.rank, Some(2));
+        assert_eq!(
+            sleeping.label.as_deref(),
+            Some("hf cache · same repo as qwen3.8")
+        );
+
+        let models_dir = &models[2];
+        assert_eq!(models_dir.context_window, 32_768);
+        assert!(!models_dir.reasoning);
+        assert_eq!(models_dir.rank, Some(0));
+        assert_eq!(models_dir.label.as_deref(), Some("models-dir"));
+
+        let unloaded = &models[3];
+        assert_eq!(
+            unloaded.context_window, 4096,
+            "cached context window wins over context_length"
+        );
+        assert!(
+            unloaded.reasoning,
+            "cached thinking preserved while unloaded"
+        );
+        let compat = unloaded.compat.as_ref().expect("compat");
+        assert_eq!(
+            compat.thinking_format,
+            Some(ThinkingFormat::QwenChatTemplate)
+        );
+        assert_eq!(
+            unloaded
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&ModelThinkingLevel::Medium)),
+            Some(&Some("medium".to_owned()))
+        );
+        assert_eq!(unloaded.rank, Some(2));
+        assert_eq!(
+            unloaded.label.as_deref(),
+            Some("hf cache · same repo as qwen3.8")
+        );
+
+        // The loaded and sleeping models were queried with model=<id>&autoload=false;
+        // the unloaded model was not queried.
+        let paths = server
+            .paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(paths.iter().any(|path| path == "/models"));
+        assert!(paths.iter().any(|path| path == "/props"));
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/props?model=qwen3.8&autoload=false")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/props?model=org%2Fqwen%3AQ4&autoload=false")
+        );
+        assert!(
+            !paths.iter().any(|path| path.contains("org%2Fqwen%3AQ8")),
+            "unloaded models are not queried: {paths:?}"
+        );
+    }
+
+    /// `contextWindowOf` priority (provider.ts:63-71 @ 23b38e60):
+    /// `meta.n_ctx` → configured args → cached → `meta.n_ctx_train ?? context_length`
+    /// → 128000.
+    #[test]
+    fn context_window_priority_matches_upstream_order() {
+        let mut model = model_info("m", LlamaModelStatusValue::UNLOADED);
+        assert_eq!(context_window_of(&model, None), 128_000);
+
+        model.context_length = Some(131_072);
+        assert_eq!(context_window_of(&model, None), 131_072);
+
+        model.meta = Some(LlamaModelMeta {
+            n_ctx_train: Some(65_536),
+            ..Default::default()
+        });
+        assert_eq!(
+            context_window_of(&model, None),
+            65_536,
+            "n_ctx_train beats context_length"
+        );
+
+        assert_eq!(
+            context_window_of(&model, Some(4096)),
+            4096,
+            "cached beats n_ctx_train"
+        );
+
+        model.status.args = vec![
+            "llama-server".to_owned(),
+            "-c".to_owned(),
+            "32768".to_owned(),
+        ];
+        assert_eq!(
+            context_window_of(&model, Some(4096)),
+            32_768,
+            "configured beats cached"
+        );
+
+        model.meta = Some(LlamaModelMeta {
+            n_ctx: Some(8192),
+            n_ctx_train: Some(65_536),
+            ..Default::default()
+        });
+        assert_eq!(
+            context_window_of(&model, Some(4096)),
+            8192,
+            "meta.n_ctx wins"
+        );
+    }
+
+    /// `thinkingFromProps` (provider.ts:148-173 @ 23b38e60): effort levels
+    /// map to chat-template kwargs, an `enable_thinking` template maps to
+    /// qwen-chat-template, and no capabilities mean no thinking.
+    #[test]
+    fn thinking_from_props_covers_effort_qwen_and_none() {
+        let effort = thinking_from_props(&LlamaServerProps {
+            chat_template: Some("{{ reasoning_effort }}".to_owned()),
+            chat_template_caps: Some(super::super::client::LlamaChatTemplateCaps {
+                reasoning_effort_levels: vec![
+                    "low".to_owned(),
+                    "medium".to_owned(),
+                    "high".to_owned(),
+                ],
+            }),
+            ..Default::default()
+        });
+        assert!(effort.reasoning);
+        assert_eq!(effort.thinking_format, Some(ThinkingFormat::ChatTemplate));
+        let map = effort.thinking_level_map.expect("map");
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Off),
+            None,
+            "off stays unmapped without none"
+        );
+        assert_eq!(
+            map.get(&ModelThinkingLevel::Low),
+            Some(&Some("low".to_owned()))
+        );
+        assert_eq!(map.get(&ModelThinkingLevel::Minimal), Some(&None));
+        assert_eq!(map.get(&ModelThinkingLevel::Xhigh), Some(&None));
+
+        let qwen = thinking_from_props(&LlamaServerProps {
+            chat_template: Some("{% if enable_thinking %}yes{% endif %}".to_owned()),
+            ..Default::default()
+        });
+        assert!(qwen.reasoning);
+        assert_eq!(qwen.thinking_format, Some(ThinkingFormat::QwenChatTemplate));
+        assert!(qwen.chat_template_kwargs.is_none());
+
+        let none = thinking_from_props(&LlamaServerProps::default());
+        assert!(!none.reasoning);
+        assert_eq!(none.thinking_format, None);
     }
 }

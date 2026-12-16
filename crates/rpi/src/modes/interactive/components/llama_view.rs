@@ -34,6 +34,10 @@ use tokio_util::sync::CancellationToken;
 use crate::core::themes::Theme;
 use crate::extensions::llama::client::{LlamaModelInfo, LlamaModelStatusValue};
 use crate::extensions::llama::huggingface::HuggingFaceModel;
+use crate::extensions::llama::model_kind::{
+    LlamaCatalogEntry, classify_llama_models, compare_llama_entries, llama_model_is_loaded,
+    llama_model_label,
+};
 use crate::extensions::llama::{HuggingFaceSearchFn, LlamaManagerAction, LlamaUi, ProgressState};
 
 use super::keybinding_hints::key_hint;
@@ -82,10 +86,14 @@ fn context_label(model: &LlamaModelInfo) -> Option<String> {
     None
 }
 
-/// `modelDescription` (ui.ts:44-52).
-fn model_description(model: &LlamaModelInfo) -> String {
+/// `modelDescription` (ui.ts:44-52 @ 23b38e60).
+fn model_description(entry: &LlamaCatalogEntry) -> String {
+    let model = &entry.model;
     let mut details: Vec<String> = Vec::new();
-    let loaded = model.is_loaded();
+    if let Some(label) = llama_model_label(&entry.kind) {
+        details.push(label);
+    }
+    let loaded = llama_model_is_loaded(model);
     if loaded {
         details.push("loaded".to_owned());
     } else if model.status.value != LlamaModelStatusValue::UNLOADED {
@@ -491,22 +499,18 @@ impl LlamaUi for LlamaViewUi {
         server_url: &str,
         models: Vec<LlamaModelInfo>,
     ) -> LlamaManagerAction {
-        let mut sorted = models;
-        sorted.sort_by(|left, right| {
-            let loaded = (right.status.value == LlamaModelStatusValue::LOADED) as i32
-                - (left.status.value == LlamaModelStatusValue::LOADED) as i32;
-            loaded.cmp(&0).then_with(|| left.id.cmp(&right.id))
-        });
+        let mut sorted = classify_llama_models(&models);
+        sorted.sort_by(compare_llama_entries);
         let by_id: HashMap<String, LlamaModelInfo> = sorted
             .iter()
-            .map(|model| (model.id.clone(), model.clone()))
+            .map(|entry| (entry.model.id.clone(), entry.model.clone()))
             .collect();
         let mut items: Vec<SelectItem> = sorted
             .iter()
-            .map(|model| SelectItem {
-                value: model.id.clone(),
-                label: model.id.clone(),
-                description: Some(model_description(model)),
+            .map(|entry| SelectItem {
+                value: entry.model.id.clone(),
+                label: entry.model.id.clone(),
+                description: Some(model_description(entry)),
             })
             .collect();
         items.push(SelectItem {
@@ -935,6 +939,10 @@ mod tests {
         assert!(!search.selection_touched, "a query change resets the flag");
     }
 
+    fn entry(model: LlamaModelInfo) -> LlamaCatalogEntry {
+        classify_llama_models(&[model]).remove(0)
+    }
+
     /// `modelDescription` + `contextLabel` (ui.ts:32-52).
     #[test]
     fn model_description_matches_upstream_rules() {
@@ -943,14 +951,14 @@ mod tests {
             n_ctx: Some(32768),
             ..Default::default()
         });
-        assert_eq!(model_description(&loaded), "loaded · 33k context");
+        assert_eq!(model_description(&entry(loaded)), "loaded · 33k context");
 
         let mut sleeping = model("m", "sleeping");
         sleeping.meta = Some(LlamaModelMeta {
             n_ctx_train: Some(8192),
             ..Default::default()
         });
-        assert_eq!(model_description(&sleeping), "loaded · 8k context");
+        assert_eq!(model_description(&entry(sleeping)), "loaded · 8k context");
 
         // Context from launch args when meta is absent (ui.ts:35-41).
         let mut args_model = model("m", "loaded");
@@ -959,11 +967,17 @@ mod tests {
             "-c".to_owned(),
             "65536".to_owned(),
         ];
-        assert_eq!(model_description(&args_model), "loaded · 66k context");
+        assert_eq!(
+            model_description(&entry(args_model)),
+            "loaded · 66k context"
+        );
 
-        assert_eq!(model_description(&model("m", "unloaded")), "");
-        assert_eq!(model_description(&model("m", "loading")), "loading");
-        assert_eq!(model_description(&model("m", "downloading")), "downloading");
+        assert_eq!(model_description(&entry(model("m", "unloaded"))), "");
+        assert_eq!(model_description(&entry(model("m", "loading"))), "loading");
+        assert_eq!(
+            model_description(&entry(model("m", "downloading"))),
+            "downloading"
+        );
     }
 
     /// `compactCount` (ui.ts:90-94).
@@ -977,22 +991,35 @@ mod tests {
         assert_eq!(compact_count(12_000_000), "12M");
     }
 
-    /// `showModels` ordering (ui.ts:322-325): loaded first, then by id.
+    /// `showModels` ordering (ui.ts:364 @ 23b38e60): loaded/sleeping first,
+    /// then by kind rank, then by id.
     #[test]
-    fn show_models_sorts_loaded_first_then_by_id() {
-        let mut models = [
+    fn show_models_sorts_loaded_then_rank_then_id() {
+        let mut cache = model("a-cache", "unloaded");
+        cache.source = Some("cache".to_owned());
+        let mut models = vec![
             model("zeta", "unloaded"),
             model("alpha", "loaded"),
+            cache,
             model("beta", "unloaded"),
-            model("omega", "loaded"),
+            model("omega", "sleeping"),
         ];
-        models.sort_by(|left, right| {
-            let loaded = (right.status.value == LlamaModelStatusValue::LOADED) as i32
-                - (left.status.value == LlamaModelStatusValue::LOADED) as i32;
-            loaded.cmp(&0).then_with(|| left.id.cmp(&right.id))
-        });
-        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
-        assert_eq!(ids, ["alpha", "omega", "beta", "zeta"]);
+        let mut entries = classify_llama_models(&models);
+        entries.sort_by(compare_llama_entries);
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["alpha", "omega", "beta", "zeta", "a-cache"]);
+        models.clear();
+        assert_eq!(
+            model_description(&entry({
+                let mut m = model("m", "unloaded");
+                m.source = Some("cache".to_owned());
+                m
+            })),
+            "hf cache"
+        );
     }
 
     /// Input modalities drive the image marker in `to_rpi_model` — the

@@ -162,6 +162,12 @@ pub async fn run_auth_login(args: &[String], options: AuthLoginOptions) -> i32 {
         }
     };
 
+    let signed_in_label = provider
+        .auth()
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.signed_in_label().map(str::to_owned))
+        .unwrap_or_else(|| format!("Logged in to {}", provider.name()));
     let interaction = CliAuthInteraction {
         provider_id: provider.id().to_owned(),
         auth_type,
@@ -181,8 +187,7 @@ pub async fn run_auth_login(args: &[String], options: AuthLoginOptions) -> i32 {
     {
         if error.message.starts_with("Credential login committed") {
             options.terminal.error(&format!(
-                "Logged in to {}, but local model state could not be synchronized: {}",
-                provider.name(),
+                "{signed_in_label}, but local model state could not be synchronized: {}",
                 error.message
             ));
         } else if options.signal.is_cancelled() || error.message == "Login cancelled" {
@@ -200,7 +205,7 @@ pub async fn run_auth_login(args: &[String], options: AuthLoginOptions) -> i32 {
     options.terminal.write(&format!(
         "{}. Credentials saved to {}",
         if auth_type == AuthType::Oauth {
-            format!("Logged in to {}", provider.name())
+            signed_in_label
         } else {
             format!("Saved API key for {}", provider.name())
         },

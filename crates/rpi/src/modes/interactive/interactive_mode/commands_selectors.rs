@@ -828,7 +828,12 @@ fn show_oauth_login_dialog(
     on_back: bool,
 ) {
     let previous_model = ui.session().model();
-    let (dialog, interaction) = login_dialog_with_interaction(ui, &provider.id, &provider.name);
+    // A provider's own sign-in wording (e.g. "Sign in with ChatGPT")
+    // replaces the generic "Login to <provider>" title
+    // (interactive-mode.ts:6710-6716 @ 23b38e60).
+    let login_label = oauth_login_label(ui.session().model_runtime(), &provider.id);
+    let (dialog, interaction) =
+        login_dialog_with_interaction(ui, &provider.id, &provider.name, login_label.as_deref());
     mount_login_dialog(ui, &dialog);
 
     let ui = Arc::clone(ui);
@@ -1021,12 +1026,37 @@ fn login_cancelled() -> ModelsError {
     ModelsError::new(ModelsErrorCode::Auth, "Login cancelled")
 }
 
+/// `provider.auth.oauth.loginLabel` (interactive-mode.ts:6248, 6710 @
+/// 23b38e60): the provider's own sign-in wording, when it defines one.
+pub(crate) fn oauth_login_label(runtime: &ModelRuntime, provider_id: &str) -> Option<String> {
+    runtime.get_provider(provider_id).and_then(|provider| {
+        provider
+            .auth()
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.login_label().map(str::to_owned))
+    })
+}
+
+/// `provider.auth.oauth.signedInLabel` (interactive-mode.ts:6431 @
+/// 23b38e60): the provider's own post-login wording, when it defines one.
+pub(crate) fn oauth_signed_in_label(runtime: &ModelRuntime, provider_id: &str) -> Option<String> {
+    runtime.get_provider(provider_id).and_then(|provider| {
+        provider
+            .auth()
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.signed_in_label().map(str::to_owned))
+    })
+}
+
 /// `new LoginDialogComponent(...)` (login-dialog.ts:30-71) plus the
 /// `loginProvider` interaction wiring (interactive-mode.ts:5274-5284).
 fn login_dialog_with_interaction(
     ui: &Arc<InteractiveUi>,
     provider_id: &str,
     provider_name: &str,
+    login_label: Option<&str>,
 ) -> (Arc<Mutex<LoginDialogComponent>>, LoginDialogInteraction) {
     let theme = Arc::clone(&lock(&ui.theme));
     let state = Arc::new(LoginDialogInteractionState {
@@ -1037,7 +1067,7 @@ fn login_dialog_with_interaction(
         theme,
         provider_id,
         Some(provider_name),
-        None,
+        login_label,
     )));
     {
         let mut dialog_guard = lock(&dialog);
@@ -1242,7 +1272,8 @@ impl AuthInteraction for LoginDialogInteraction {
 /// 5199).
 fn show_api_key_login_dialog(ui: &Arc<InteractiveUi>, provider: &AuthSelectorProvider) {
     let previous_model = ui.session().model();
-    let (dialog, interaction) = login_dialog_with_interaction(ui, &provider.id, &provider.name);
+    let (dialog, interaction) =
+        login_dialog_with_interaction(ui, &provider.id, &provider.name, None);
     mount_login_dialog(ui, &dialog);
 
     let ui = Arc::clone(ui);
@@ -1337,14 +1368,23 @@ fn show_ambient_auth_dialog(ui: &Arc<InteractiveUi>, provider: &AuthSelectorProv
 /// when nothing is loaded. The provider id matches
 /// `LLAMA_PROVIDER_ID` but stays inline (upstream keeps it decoupled from
 /// the built-in extension).
-fn llama_cpp_post_login_guidance(action_label: &str, loaded_model_count: usize) -> String {
-    if loaded_model_count == 0 {
-        format!(
-            "{action_label}. No llama.cpp models are loaded. Use /llama to load a model, then /model to select it."
+fn llama_cpp_post_login_guidance(
+    action_label: &str,
+    available_model_count: usize,
+) -> (Option<String>, Option<String>) {
+    if available_model_count == 0 {
+        (
+            None,
+            Some(format!(
+                "{action_label}. No llama.cpp models are available. Use /llama to download or load a model, then /model to select it."
+            )),
         )
     } else {
-        format!(
-            "{action_label}. Use /model to select a loaded llama.cpp model, or /llama to manage models."
+        (
+            Some(format!(
+                "{action_label}. Use /model to select a llama.cpp model."
+            )),
+            None,
         )
     }
 }
@@ -1362,6 +1402,7 @@ async fn finish_authentication(
     previous_model: Option<Model>,
 ) -> Result<(), ModelsError> {
     let mut selected_model: Option<Model> = None;
+    let mut selection_status: Option<String> = None;
     let mut selection_error: Option<String> = None;
     // The agent's "unknown" placeholder maps to `None`
     // (agent_session.rs `model_or_none`), matching upstream
@@ -1376,10 +1417,10 @@ async fn finish_authentication(
         // (a1bc0ec79, #8203) — `--no-models-autoload` servers only store
         // the connection; /llama loads a model first.
         if provider_id == "llama.cpp" {
-            selection_error = Some(llama_cpp_post_login_guidance(
-                action_label,
-                provider_models.len(),
-            ));
+            let (status, error) =
+                llama_cpp_post_login_guidance(action_label, provider_models.len());
+            selection_status = status;
+            selection_error = error;
         } else {
             match default_model_for_provider(provider_id) {
                 None => {
@@ -1461,6 +1502,12 @@ async fn finish_authentication(
         // (ADR-0036 decision 5; upstream deleted it in v1.0.1).
         ui.maybe_warn_about_anthropic_subscription_auth(Some(selected.clone()))
             .await;
+    } else if let Some(status) = &selection_status {
+        ui.show_status(&format!(
+            "{status} Credentials saved to {}",
+            auth_path.display()
+        ));
+        ui.maybe_warn_about_anthropic_subscription_auth(None).await;
     } else {
         ui.show_status(&format!(
             "{action_label}. Credentials saved to {}",
@@ -1495,11 +1542,12 @@ fn post_login_selection_should_defer(
     available: &[Model],
 ) -> bool {
     previous_model.is_none()
-        && default_model_for_provider(provider_id).is_some()
-        && !available.iter().any(|model| {
-            model.provider == provider_id
-                && Some(model.id.as_str()) == default_model_for_provider(provider_id)
-        })
+        && (provider_id == "llama.cpp"
+            || (default_model_for_provider(provider_id).is_some()
+                && !available.iter().any(|model| {
+                    model.provider == provider_id
+                        && Some(model.id.as_str()) == default_model_for_provider(provider_id)
+                })))
 }
 
 async fn complete_provider_authentication(
@@ -1517,7 +1565,8 @@ async fn complete_provider_authentication(
     let session_id = ui.session().session_id();
     let _ = runtime.get_available(None).await?;
     let action_label = match auth_type {
-        AuthType::Oauth => format!("Logged in to {provider_name}"),
+        AuthType::Oauth => oauth_signed_in_label(&runtime, provider_id)
+            .unwrap_or_else(|| format!("Logged in to {provider_name}")),
         AuthType::ApiKey => format!("Saved API key for {provider_name}"),
     };
     let defer_selection = post_login_selection_should_defer(
@@ -1610,12 +1659,19 @@ fn show_login_auth_type_selector(
     ui: &Arc<InteractiveUi>,
     provider_options: Option<Vec<AuthSelectorProvider>>,
 ) {
-    // rpi collapses `method.loginLabel` (helpers.ts `lazyOAuth`) for every
-    // provider — the uniform "Sign in with an account" row (upstream
-    // swaps in the provider's own label, e.g. meta's "Sign in with Meta",
-    // oauthLoginLabel interactive-mode.ts:5648-5650 @ 19451accd; the
-    // kimi/xai/openrouter collapse precedent predates meta).
-    let subscription_label = "Sign in with an account".to_owned();
+    // A provider's own OAuth sign-in label (e.g. "Sign in with Meta")
+    // replaces the generic "Sign in with an account" row
+    // (interactive-mode.ts:6248-6250 @ 23b38e60).
+    let oauth_login_label = provider_options
+        .as_ref()
+        .and_then(|providers| {
+            providers
+                .iter()
+                .find(|provider| provider.auth_type == AuthType::Oauth)
+        })
+        .and_then(|provider| oauth_login_label(ui.session().model_runtime(), &provider.id));
+    let subscription_label =
+        oauth_login_label.unwrap_or_else(|| "Sign in with an account".to_owned());
     let api_key_label = "Sign in with an API key".to_owned();
     // The top-level selector offers Radius directly, as its last option
     // (`ed8b3bcc1`); a per-provider method select never adds it. The row

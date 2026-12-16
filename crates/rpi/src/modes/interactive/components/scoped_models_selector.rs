@@ -23,7 +23,7 @@ use std::sync::Arc;
 use rpi_ai::types::Model;
 use rpi_tui::components::input::Input;
 use rpi_tui::components::text::Text;
-use rpi_tui::fuzzy::fuzzy_filter;
+use rpi_tui::fuzzy::fuzzy_filter_with_penalty;
 use rpi_tui::keybindings::get_keybindings;
 use rpi_tui::tui::{Component, Focusable};
 use rpi_tui::utils::truncate_to_width;
@@ -32,7 +32,7 @@ use crate::core::themes::Theme;
 
 use super::dynamic_border::DynamicBorder;
 use super::keybinding_hints::key_text;
-use super::model_search::{ModelSearchItem, get_model_search_text};
+use super::model_search::{ModelSearchItem, get_model_search_penalty, get_model_search_text};
 
 /// `EnabledIds` (scoped-models-selector.ts:18-19): `None` = all enabled (no
 /// filter), `Some` = explicit ordered list.
@@ -312,14 +312,26 @@ impl ScopedModelsSelectorComponent {
         self.filtered_items = if query.is_empty() {
             items
         } else {
-            fuzzy_filter(items, &query, |item: &ModelItem| match &item.model {
-                Some(model) => get_model_search_text(&ModelSearchItem {
-                    id: model.id.clone(),
-                    provider: model.provider.clone(),
-                    name: Some(model.name.clone()),
-                }),
-                None => item.full_id.clone(),
-            })
+            fuzzy_filter_with_penalty(
+                items,
+                &query,
+                |item: &ModelItem| match &item.model {
+                    Some(model) => get_model_search_text(&ModelSearchItem {
+                        id: model.id.clone(),
+                        provider: model.provider.clone(),
+                        name: Some(model.name.clone()),
+                        label: model.label.clone(),
+                        rank: model.rank,
+                    }),
+                    None => item.full_id.clone(),
+                },
+                |item: &ModelItem| {
+                    item.model
+                        .as_ref()
+                        .map(|model| get_model_search_penalty(model.rank))
+                        .unwrap_or(0.0)
+                },
+            )
         };
         self.selected_index = self
             .selected_index
@@ -601,8 +613,14 @@ impl Component for ScopedModelsSelectorComponent {
                 } else {
                     "  ".to_string()
                 };
+                let label_text = item
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.label.as_deref())
+                    .map(|label| self.theme.fg("muted", &format!(" · {label}")))
+                    .unwrap_or_default();
                 lines.push(truncate_to_width(
-                    &format!("{prefix}{status}{model_text}{provider_badge}"),
+                    &format!("{prefix}{status}{model_text}{label_text}{provider_badge}"),
                     width,
                     "...",
                     false,
@@ -976,6 +994,35 @@ mod tests {
         h.component.handle_input("\x10");
         let changes = h.changes.lock().unwrap();
         assert_eq!(changes[1], None);
+    }
+
+    #[test]
+    fn labels_render_and_rank_penalty_orders_equal_matches() {
+        install_keybindings();
+        let mut low = model("m1", "alpha");
+        low.rank = Some(1);
+        low.label = Some("hf cache".to_owned());
+        let mut high = model("m2", "alpha");
+        high.rank = Some(0);
+        high.label = Some("preset".to_owned());
+        let mut h = harness(vec![low, high], None);
+        let joined = plain(h.component.render(80)).join(
+            "
+",
+        );
+        assert!(joined.contains("m1 · hf cache [alpha]"), "{joined}");
+        assert!(joined.contains("m2 · preset [alpha]"), "{joined}");
+        h.component.handle_input("m");
+        let rows = list_rows(&plain(h.component.render(80)));
+        let position = |needle: &str| {
+            rows.iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not in {rows:?}"))
+        };
+        assert!(
+            position("m2") < position("m1"),
+            "rank 0 sorts before rank 1: {rows:?}"
+        );
     }
 
     #[test]

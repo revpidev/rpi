@@ -40,7 +40,14 @@ pub fn list_models_text(models: Vec<rpi_ai::types::Model>, search_pattern: Optio
 
     // Apply fuzzy filter if search pattern provided.
     let mut filtered = match search_pattern {
-        Some(pattern) => fuzzy_filter(models, pattern, |m| format!("{} {}", m.provider, m.id)),
+        Some(pattern) => fuzzy_filter(models, pattern, |m| {
+            let label = m
+                .label
+                .as_deref()
+                .map(|label| format!(" {label}"))
+                .unwrap_or_default();
+            format!("{} {}{label}", m.provider, m.id)
+        }),
         None => models,
     };
 
@@ -51,8 +58,14 @@ pub fn list_models_text(models: Vec<rpi_ai::types::Model>, search_pattern: Optio
         );
     }
 
-    // Sort by provider, then by model id.
-    filtered.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+    // Sort by provider, then by the provider's rank, then by model id
+    // (list-models.ts:55-59 @ 23b38e60).
+    filtered.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then(a.rank.unwrap_or(0).cmp(&b.rank.unwrap_or(0)))
+            .then(a.id.cmp(&b.id))
+    });
 
     let headers = [
         "provider", "model", "context", "max-out", "thinking", "images",
@@ -122,6 +135,69 @@ pub async fn list_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model(
+        provider: &str,
+        id: &str,
+        rank: Option<i32>,
+        label: Option<&str>,
+    ) -> rpi_ai::types::Model {
+        rpi_ai::types::Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: rpi_ai::types::ApiKind::from(rpi_ai::types::ApiKind::OPENAI_COMPLETIONS),
+            provider: provider.to_owned(),
+            base_url: "https://example.com/v1".to_owned(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec![rpi_ai::types::InputModality::Text],
+            input_limits: None,
+            cost: Default::default(),
+            prompt_cache: None,
+            context_window: 200_000,
+            max_tokens: 8192,
+            headers: None,
+            compat: None,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
+            rank,
+            label: label.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn list_models_searches_labels_and_sorts_by_provider_rank_id() {
+        let models = vec![
+            model("llama.cpp", "z-preset", Some(0), Some("preset")),
+            model("llama.cpp", "a-cache", Some(1), Some("hf cache")),
+            model("llama.cpp", "m-cache", Some(1), Some("hf cache")),
+            model("alpha", "a1", None, None),
+        ];
+        let text = list_models_text(models.clone(), None);
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        let provider_order: Vec<&str> = rows
+            .iter()
+            .map(|row| row.split_whitespace().next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            provider_order,
+            ["alpha", "llama.cpp", "llama.cpp", "llama.cpp"]
+        );
+        let ids: Vec<&str> = rows
+            .iter()
+            .skip(1)
+            .map(|row| row.split_whitespace().nth(1).unwrap_or_default())
+            .collect();
+        assert_eq!(ids, ["z-preset", "a-cache", "m-cache"]);
+
+        // The label is part of the search text: "hf cache" finds the cache
+        // entries only.
+        let text = list_models_text(models, Some("hf cache"));
+        assert!(text.contains("a-cache"));
+        assert!(text.contains("m-cache"));
+        assert!(!text.contains("z-preset"));
+        assert!(!text.contains("a1"));
+    }
 
     #[test]
     fn test_format_token_count() {

@@ -25,7 +25,7 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// refresh retired `kimi-k2.7-code` on opencode as well (the upstream table
 /// still names it); opencode takes `kimi-k3.1-pro`, the Kimi line's
 /// successor there and the id upstream pins for opencode-go.
-pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
+pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 43] = [
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
     ("ant-ling", "Ling-3.1-flash"),
     ("anthropic", "claude-opus-5-5"),
@@ -41,6 +41,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: [(&str, &str); 42] = [
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
     ("google-vertex", "gemini-4-argon"),
+    ("google-ai-ultra", "gemini-4-hydrogen"),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
@@ -201,19 +202,27 @@ fn try_match_model(model_pattern: &str, available_models: &[Model]) -> Option<Mo
         return None;
     }
 
-    let mut aliases: Vec<&Model> = matches
+    // A provider's rank goes first: "qwen3.8" must not pick llama.cpp's
+    // draft model over the preset using it (model-resolver.ts:292-299 @
+    // 23b38e60).
+    let lowest_rank = matches
         .iter()
-        .copied()
-        .filter(|m| is_alias(&m.id))
+        .map(|m| m.rank.unwrap_or(0))
+        .min()
+        .unwrap_or(0);
+    let ranked: Vec<&Model> = matches
+        .into_iter()
+        .filter(|m| m.rank.unwrap_or(0) == lowest_rank)
         .collect();
-    if !aliases.is_empty() {
-        // Prefer the alias that sorts highest.
+    let mut aliases: Vec<&Model> = ranked.iter().copied().filter(|m| is_alias(&m.id)).collect();
+    let mut pool = if aliases.is_empty() {
+        ranked
+    } else {
         aliases.sort_by(|a, b| b.id.cmp(&a.id));
-        return Some(aliases[0].clone());
-    }
-    let mut dated: Vec<&Model> = matches;
-    dated.sort_by(|a, b| b.id.cmp(&a.id));
-    Some(dated[0].clone())
+        aliases
+    };
+    pool.sort_by(|a, b| b.id.cmp(&a.id));
+    pool.first().map(|model| (*model).clone())
 }
 
 /// `ParsedModelResult` (model-resolver.ts:159-164).
@@ -1505,6 +1514,30 @@ mod tests {
         assert!(minimatch_nocase("a/x/y/b", "a/**/b"));
     }
 
+    /// #12926 (model-resolver.ts:292-299 @ 23b38e60): a lower rank wins the
+    /// fuzzy match so a preset beats a draft/cache entry matching the same
+    /// pattern.
+    #[test]
+    fn test_partial_match_prefers_the_lowest_rank() {
+        let mut preset = model("llama.cpp", "qwen3.8", "Qwen3.8", true);
+        preset.rank = Some(0);
+        preset.label = Some("preset".to_owned());
+        let mut draft = model("llama.cpp", "qwen3.8-draft", "Qwen3.8 Draft", true);
+        draft.rank = Some(3);
+        draft.label = Some("hf cache · draft for qwen3.8".to_owned());
+        // Catalog order puts the draft first; rank still picks the preset.
+        let models = vec![draft, preset];
+        let result = parse_model_pattern("qwen3.8", &models, true);
+        assert_eq!(
+            result.model.as_ref().map(|m| m.id.as_str()),
+            Some("qwen3.8")
+        );
+        assert_eq!(
+            result.model.as_ref().and_then(|m| m.label.as_deref()),
+            Some("preset")
+        );
+    }
+
     #[test]
     fn test_default_model_per_provider_covers_meta() {
         // `meta: "muse-spark-1.3"` (model-resolver.ts @ b73412a37, V15-15)
@@ -1521,6 +1554,10 @@ mod tests {
         // alongside the pinned grok-4.7 (1a584a7a5, upstream
         // model-resolver.test.ts "xai default tracks current model").
         assert_eq!(default_model_for_provider("xai"), Some("grok-4.7"));
+        assert_eq!(
+            default_model_for_provider("google-ai-ultra"),
+            Some("gemini-4-hydrogen")
+        );
         assert_eq!(
             default_model_for_provider("baseten"),
             Some("zai-org/GLM-5.3")

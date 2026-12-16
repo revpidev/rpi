@@ -48,7 +48,7 @@ use rpi_ai::models::models_are_equal;
 use rpi_ai::types::{Model, ModelThinkingLevel};
 use rpi_tui::components::input::Input;
 use rpi_tui::components::text::Text;
-use rpi_tui::fuzzy::fuzzy_filter;
+use rpi_tui::fuzzy::fuzzy_filter_with_penalty;
 use rpi_tui::keybindings::get_keybindings;
 use rpi_tui::tui::{Component, Focusable};
 use rpi_tui::tui_handle::TuiHandle;
@@ -60,7 +60,9 @@ use crate::core::themes::Theme;
 
 use super::dynamic_border::DynamicBorder;
 use super::keybinding_hints::{key_hint, key_text};
-use super::model_search::{ModelSearchItem, get_model_selector_search_text};
+use super::model_search::{
+    ModelSearchItem, get_model_search_penalty, get_model_selector_search_text,
+};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -264,18 +266,25 @@ fn apply_model_filter(
     state.filtered_models = if query.is_empty() {
         state.active_models.clone()
     } else {
-        let filtered = fuzzy_filter(state.active_models.clone(), query, |item: &ModelItem| {
-            let base = get_model_selector_search_text(&ModelSearchItem {
-                id: item.id.clone(),
-                provider: item.provider.clone(),
-                name: Some(item.model.name.clone()),
-            });
-            if is_default(&item.model) {
-                format!("{base} default")
-            } else {
-                base
-            }
-        });
+        let filtered = fuzzy_filter_with_penalty(
+            state.active_models.clone(),
+            query,
+            |item: &ModelItem| {
+                let base = get_model_selector_search_text(&ModelSearchItem {
+                    id: item.id.clone(),
+                    provider: item.provider.clone(),
+                    name: Some(item.model.name.clone()),
+                    label: item.model.label.clone(),
+                    rank: item.model.rank,
+                });
+                if is_default(&item.model) {
+                    format!("{base} default")
+                } else {
+                    base
+                }
+            },
+            |item: &ModelItem| get_model_search_penalty(item.model.rank),
+        );
         // `isDefaultSearch(query)` (model-selector.ts:262-266): the trimmed,
         // lowercased query is a non-empty prefix of "default" — `d`, `de`,
         // …, `default` pin the default entry; `startup` or any other word
@@ -746,6 +755,12 @@ impl Component for ModelSelectorComponent {
             } else {
                 String::new()
             };
+            let label_text = item
+                .model
+                .label
+                .as_deref()
+                .map(|label| self.theme.fg("muted", &format!(" · {label}")))
+                .unwrap_or_default();
             let line = if is_selected {
                 let prefix = self.theme.fg("accent", "→ ");
                 let model_text = self.theme.fg("accent", &item.id);
@@ -755,7 +770,9 @@ impl Component for ModelSelectorComponent {
                 } else {
                     String::new()
                 };
-                format!("{prefix}{model_text} {provider_badge}{default_badge}{checkmark}")
+                format!(
+                    "{prefix}{model_text}{label_text} {provider_badge}{default_badge}{checkmark}"
+                )
             } else {
                 let model_text = format!("  {}", item.id);
                 let provider_badge = self.theme.fg("muted", &format!("[{}]", item.provider));
@@ -764,7 +781,7 @@ impl Component for ModelSelectorComponent {
                 } else {
                     String::new()
                 };
-                format!("{model_text} {provider_badge}{default_badge}{checkmark}")
+                format!("{model_text}{label_text} {provider_badge}{default_badge}{checkmark}")
             };
             lines.push(truncate_to_width(&line, width, "...", false));
         }
@@ -1077,6 +1094,58 @@ mod tests {
         assert_eq!(rows[2], "  b2 [beta]");
         // Selected model name line follows the rows.
         assert!(lines.join("\n").contains("Model Name: Beta One"));
+    }
+
+    #[tokio::test]
+    async fn labels_render_and_rank_penalty_orders_equal_matches() {
+        install_keybindings();
+        let (_tmp, runtime) = runtime_with_models_json(r#"{"providers": {}}"#).await;
+        let model = |id: &str, name: &str, rank: i32, label: &str| {
+            crate::core::model_runtime::ProviderConfigModel {
+                id: id.to_owned(),
+                name: Some(name.to_owned()),
+                model_type: rpi_ai::types::ModelType::Chat,
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://api.example.com/v1".to_owned()),
+                reasoning: false,
+                input: vec![rpi_ai::types::InputModality::Text],
+                context_window: 128_000,
+                max_tokens: 8_192,
+                rank: Some(rank),
+                label: Some(label.to_owned()),
+                ..Default::default()
+            }
+        };
+        runtime
+            .register_provider(
+                "alpha",
+                crate::core::model_runtime::ProviderConfigInput {
+                    base_url: Some("https://api.example.com/v1".to_owned()),
+                    api_key: Some("test-api-key".to_owned()),
+                    api: Some("openai-completions".to_owned()),
+                    models: Some(vec![
+                        model("m1", "Model One", 1, "hf cache"),
+                        model("m2", "Model Two", 0, "preset"),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("register provider");
+        runtime.get_available(None).await.expect("availability");
+        let (mut component, _selected, _saved, _) =
+            build(None, runtime, Vec::new(), None, None, None);
+        let rows = list_rows(&component.render(80));
+        assert!(
+            rows.iter().any(|row| row.contains("· hf cache")),
+            "label renders next to the model: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("· preset")), "{rows:?}");
+        // A query matching both ids equally puts the lower rank first.
+        component.handle_input("m");
+        let rows = list_rows(&component.render(80));
+        assert_eq!(rows[0], "→ m2 · preset [alpha]");
+        assert_eq!(rows[1], "  m1 · hf cache [alpha]");
     }
 
     #[tokio::test]

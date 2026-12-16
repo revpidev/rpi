@@ -16,6 +16,7 @@
 
 pub mod client;
 pub mod huggingface;
+pub mod model_kind;
 pub mod provider;
 
 // ---------------------------------------------------------------------------

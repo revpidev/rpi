@@ -263,6 +263,10 @@ pub struct ProviderConfigModel {
     pub cost: Option<rpi_ai::types::ModelCost>,
     pub context_window: u32,
     pub max_tokens: u32,
+    /// Place among similar matches in model lists and fuzzy lookups (#12926).
+    pub rank: Option<i32>,
+    /// Short note shown next to the model in model lists and search (#12926).
+    pub label: Option<String>,
     /// 25a2c8dcf (#7568): rides the `...definition` spread upstream.
     pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
     /// v1.0.2 (#9776, R2.3.1): per-thinking-level sampling overrides ride the
@@ -2157,6 +2161,26 @@ fn bounded_refresh_signal(
     token
 }
 
+/// Environment variables carrying rpi's own Google AI Ultra OAuth client
+/// credentials (ADR-0054 decision 3). Both must be non-empty for the
+/// provider to register.
+const ENV_GOOGLE_AI_ULTRA_CLIENT_ID: &str = "RPI_GOOGLE_AI_ULTRA_CLIENT_ID";
+const ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET: &str = "RPI_GOOGLE_AI_ULTRA_CLIENT_SECRET";
+
+fn google_ai_ultra_client_from_env() -> Option<rpi_ai::providers::GoogleAiUltraClient> {
+    let non_empty = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let client_id = non_empty(ENV_GOOGLE_AI_ULTRA_CLIENT_ID)?;
+    let client_secret = non_empty(ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET)?;
+    Some(rpi_ai::providers::GoogleAiUltraClient::new(
+        client_id,
+        client_secret,
+    ))
+}
+
 impl ModelRuntime {
     /// `ModelRuntime.create` (model-runtime.ts:133-172).
     pub async fn create(options: CreateModelRuntimeOptions) -> Arc<Self> {
@@ -2265,6 +2289,18 @@ impl ModelRuntime {
                     builtin_generated_at,
                 )
             } else if let Some(base_url) = &catalog_base_url {
+                with_remote_catalog(provider, Some(base_url.clone()), builtin_generated_at)
+            } else {
+                provider
+            };
+            lock(&runtime.native_providers).insert(provider.id().to_owned(), provider);
+        }
+        // ADR-0054 decision 3: rpi never embeds upstream Pi's Google AI Ultra
+        // OAuth client; the provider is registered only when the app supplies
+        // its own client credentials through the environment.
+        if let Some(client) = google_ai_ultra_client_from_env() {
+            let provider = rpi_ai::providers::google_ai_ultra_provider(client);
+            let provider = if let Some(base_url) = &catalog_base_url {
                 with_remote_catalog(provider, Some(base_url.clone()), builtin_generated_at)
             } else {
                 provider
@@ -4029,8 +4065,8 @@ fn config_model_to_model(
         headers: model.headers.clone(),
         id: model.id,
         compat: model.compat.clone().map(Box::new),
-        rank: None,
-        label: None,
+        rank: model.rank,
+        label: model.label,
     })
 }
 
@@ -4104,8 +4140,8 @@ fn config_model_to_any_model(
                 cost: model.cost.unwrap_or_default(),
                 output,
                 headers: model.headers,
-                rank: None,
-                label: None,
+                rank: model.rank,
+                label: model.label,
             }))
         }
         rpi_ai::types::ModelType::Classifier => {
@@ -4122,8 +4158,8 @@ fn config_model_to_any_model(
                 context_window: model.context_window,
                 headers: model.headers,
                 compat: model.compat,
-                rank: None,
-                label: None,
+                rank: model.rank,
+                label: model.label,
             }))
         }
         rpi_ai::types::ModelType::Chat => Err(format!(
@@ -4370,6 +4406,99 @@ mod tests {
                 .expect("auth.json")
                 .contains("azure-openai-responses")
         );
+    }
+
+    /// ADR-0054 decision 3 / #12926: `google-ai-ultra` is registered only
+    /// when rpi's own client credentials are configured through the
+    /// environment, never hard-coded.
+    #[tokio::test]
+    async fn google_ai_ultra_registers_only_with_own_client_credentials() {
+        struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
+        impl EnvRestore {
+            fn set(name: &str, value: Option<&str>) -> (String, Option<std::ffi::OsString>) {
+                let previous = std::env::var_os(name);
+                match value {
+                    Some(value) => rpi_test_env::set_var(name, value),
+                    None => rpi_test_env::remove_var(name),
+                }
+                (name.to_owned(), previous)
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (name, previous) in self.0.drain(..) {
+                    match previous {
+                        Some(value) => rpi_test_env::set_var(&name, value),
+                        None => rpi_test_env::remove_var(&name),
+                    }
+                }
+            }
+        }
+
+        let _guard = rpi_test_env::lock_env();
+        let _env = EnvRestore(vec![
+            EnvRestore::set(ENV_GOOGLE_AI_ULTRA_CLIENT_ID, None),
+            EnvRestore::set(ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET, None),
+        ]);
+        {
+            let (_tmp, runtime) = runtime_with_models_json(r#"{"providers": {}}"#).await;
+            assert!(
+                runtime.get_provider("google-ai-ultra").is_none(),
+                "no credentials, no provider"
+            );
+        }
+        // Only one of the two variables set: still not registered.
+        rpi_test_env::set_var(ENV_GOOGLE_AI_ULTRA_CLIENT_ID, "app-id");
+        {
+            let (_tmp, runtime) = runtime_with_models_json(r#"{"providers": {}}"#).await;
+            assert!(runtime.get_provider("google-ai-ultra").is_none());
+        }
+        rpi_test_env::set_var(ENV_GOOGLE_AI_ULTRA_CLIENT_SECRET, "app-secret");
+        {
+            let (_tmp, runtime) = runtime_with_models_json(r#"{"providers": {}}"#).await;
+            let provider = runtime
+                .get_provider("google-ai-ultra")
+                .expect("registered with both credentials");
+            assert_eq!(provider.id(), "google-ai-ultra");
+            let oauth = provider.auth().oauth.as_ref().expect("oauth auth");
+            assert_eq!(oauth.login_label(), Some("Sign in with Google (AI Ultra)"));
+            assert_eq!(
+                oauth.signed_in_label(),
+                Some("Google AI Ultra plan connected")
+            );
+            assert!(!provider.get_models().is_empty());
+        }
+    }
+
+    /// #12926: `ProviderConfigModel` carries `rank`/`label` through to the
+    /// composed chat/image/classifier models.
+    #[tokio::test]
+    async fn extension_provider_models_forward_rank_and_label() {
+        let base = rpi_ai::providers::openrouter::openrouter_provider();
+        let extension = ProviderConfigInput {
+            models: Some(vec![ProviderConfigModel {
+                id: "custom-chat".to_owned(),
+                model_type: rpi_ai::types::ModelType::Chat,
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://example.com/v1".to_owned()),
+                context_window: 8192,
+                max_tokens: 1024,
+                rank: Some(2),
+                label: Some("custom label".to_owned()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let models =
+            apply_extension_models("openrouter", base.get_all_models_shared(), Some(&extension))
+                .expect("extension composition");
+        let chat = models
+            .iter()
+            .filter_map(AnyModel::as_chat)
+            .find(|model| model.id == "custom-chat")
+            .expect("custom chat model");
+        assert_eq!(chat.rank, Some(2));
+        assert_eq!(chat.label.as_deref(), Some("custom label"));
     }
 
     /// `ModelRuntime.create` seeds every built-in provider

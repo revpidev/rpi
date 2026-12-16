@@ -307,8 +307,11 @@ fn post_login_selection_defer_predicate_matches_upstream() {
         "radius",
         &[]
     ));
-    // Providers without a configured default never defer.
-    assert!(!post_login_selection_should_defer(None, "llama.cpp", &[]));
+    // llama.cpp always waits for its catalog refresh before the post-login
+    // guidance (interactive-mode.ts:6437-6445 @ 23b38e60).
+    assert!(post_login_selection_should_defer(None, "llama.cpp", &[]));
+    // Providers without a configured default (and not llama.cpp) never defer.
+    assert!(!post_login_selection_should_defer(None, "no-default", &[]));
 }
 
 fn rendered_chat(ui: &InteractiveUi) -> String {
@@ -3300,11 +3303,20 @@ async fn spawn_async_uses_ambient_runtime_when_present() {
 fn llama_cpp_post_login_guidance_two_states() {
     assert_eq!(
         llama_cpp_post_login_guidance("Logged in to llama.cpp", 0),
-        "Logged in to llama.cpp. No llama.cpp models are loaded. Use /llama to load a model, then /model to select it."
+        (
+            None,
+            Some(
+                "Logged in to llama.cpp. No llama.cpp models are available. Use /llama to download or load a model, then /model to select it."
+                    .to_owned()
+            )
+        )
     );
     assert_eq!(
         llama_cpp_post_login_guidance("Logged in to llama.cpp", 2),
-        "Logged in to llama.cpp. Use /model to select a loaded llama.cpp model, or /llama to manage models."
+        (
+            Some("Logged in to llama.cpp. Use /model to select a llama.cpp model.".to_owned()),
+            None
+        )
     );
 }
 

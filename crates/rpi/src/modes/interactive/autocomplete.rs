@@ -47,7 +47,7 @@ use rpi_tui::autocomplete::{
     AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions, CombinedAutocompleteProvider,
     CompletionResult, GetSuggestionsOptions, SlashCommand as TuiSlashCommand, SlashCommandOrItem,
 };
-use rpi_tui::fuzzy::fuzzy_filter;
+use rpi_tui::fuzzy::{fuzzy_filter, fuzzy_filter_with_penalty};
 
 use crate::core::extensions::ExtensionCommand;
 use crate::core::git_url::parse_git_url;
@@ -55,7 +55,7 @@ use crate::core::skills::{DiagnosticKind, ResourceDiagnostic, SourceInfo, Source
 use crate::core::slash_commands::{BUILTIN_SLASH_COMMANDS, is_builtin_command};
 use crate::core::tool_paths::{FD_BINARY_NAMES, get_tool_path};
 use crate::modes::interactive::components::model_search::{
-    ModelSearchItem, get_model_selector_search_text,
+    ModelSearchItem, get_model_search_penalty, get_model_selector_search_text,
 };
 use crate::modes::interactive::components::oauth_selector::{
     AuthSelectorProvider, auth_type_str, format_auth_selector_provider_type,
@@ -299,6 +299,8 @@ pub(crate) fn create_base_autocomplete_provider(
                             id: scoped.model.id,
                             provider: scoped.model.provider,
                             name: Some(scoped.model.name),
+                            label: scoped.model.label,
+                            rank: scoped.model.rank,
                         })
                         .collect()
                 } else {
@@ -311,6 +313,8 @@ pub(crate) fn create_base_autocomplete_provider(
                             id: model.id,
                             provider: model.provider,
                             name: Some(model.name),
+                            label: model.label,
+                            rank: model.rank,
                         })
                         .collect()
                 }
@@ -321,7 +325,10 @@ pub(crate) fn create_base_autocomplete_provider(
             // `createFuzzyAutocompleteItems(items, prefix, getModelSearchText,
             // ...)` (interactive-mode.ts:258-267) — see module header for the
             // search-text difference.
-            let filtered = fuzzy_filter(models, prefix, get_model_selector_search_text);
+            let filtered =
+                fuzzy_filter_with_penalty(models, prefix, get_model_selector_search_text, |item| {
+                    get_model_search_penalty(item.rank)
+                });
             if filtered.is_empty() {
                 return None;
             }
@@ -331,7 +338,10 @@ pub(crate) fn create_base_autocomplete_provider(
                     .map(|item| AutocompleteItem {
                         value: format!("{}/{}", item.provider, item.id),
                         label: item.id,
-                        description: Some(item.provider),
+                        description: Some(match &item.label {
+                            Some(label) => format!("{} · {label}", item.provider),
+                            None => item.provider.clone(),
+                        }),
                     })
                     .collect(),
             )
@@ -1100,6 +1110,31 @@ mod tests {
         // Fuzzy argument matching ("cm" → custom/m1).
         let fuzzy = get_suggestions(provider.as_ref(), "/model cm", false);
         assert_eq!(item_values(&fuzzy), vec!["custom/m1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn model_argument_completions_match_labels_and_show_them() {
+        let mode = mode_harness().await;
+        let ui = Arc::clone(&mode.ui_state);
+        let mut model = ui
+            .session()
+            .model_runtime()
+            .get_model("custom", "m1")
+            .expect("test model");
+        model.label = Some("preset".to_owned());
+        model.rank = Some(0);
+        ui.session().set_scoped_models(vec![ScopedModel {
+            model,
+            thinking_level: None,
+        }]);
+        let provider = create_base_autocomplete_provider(&ui);
+        let result = get_suggestions(provider.as_ref(), "/model preset", false);
+        let items = result.as_ref().expect("label match");
+        assert_eq!(items.items[0].value, "custom/m1");
+        assert_eq!(
+            items.items[0].description.as_deref(),
+            Some("custom · preset")
+        );
     }
 
     #[tokio::test]

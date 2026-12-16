@@ -8537,6 +8537,37 @@ async fn program_resume_command_derives_from_the_persisted_session() {
     assert!(get_program_resume_command(&session, &[]).is_some());
 }
 
+/// V111-04 R2-B06: `/login` consumes the provider's own
+/// `loginLabel`/`signedInLabel` instead of the generic folded copy
+/// (interactive-mode.ts:6248, 6431, 6710 @ 23b38e60).
+#[tokio::test]
+async fn oauth_login_and_signed_in_labels_come_from_the_provider() {
+    let (_mode, _terminal, session) = mode_harness().await;
+    let runtime = session.model_runtime();
+    assert_eq!(
+        crate::modes::interactive::interactive_mode::commands_selectors::oauth_login_label(
+            runtime, "meta"
+        )
+        .as_deref(),
+        Some("Sign in with Meta")
+    );
+    assert_eq!(
+        crate::modes::interactive::interactive_mode::commands_selectors::oauth_login_label(
+            runtime,
+            "anthropic"
+        ),
+        None,
+        "providers without a loginLabel keep the generic fallback"
+    );
+    assert_eq!(
+        crate::modes::interactive::interactive_mode::commands_selectors::oauth_signed_in_label(
+            runtime, "meta"
+        ),
+        None,
+        "signedInLabel missing falls back to Logged in to <provider>"
+    );
+}
+
 /// V111-04 R2-B05 (interactive-mode.ts:3704-3707 @ 23b38e60): any
 /// `SessionEntry::Usage` entry invalidates the footer and re-renders; only
 /// `cache_warm` adds a transcript notice.
