@@ -1144,6 +1144,10 @@ pub struct SessionManager {
     session_id: String,
     session_file: Option<PathBuf>,
     session_dir: PathBuf,
+    /// The custom session directory (`--session-dir`, env or setting), or
+    /// `None` when sessions use the cwd's default directory
+    /// (`customSessionDir`, session-manager.ts:1003-1006 @ 23b38e60).
+    custom_session_dir: Option<PathBuf>,
     cwd: PathBuf,
     persist: bool,
     flushed: bool,
@@ -1218,22 +1222,35 @@ fn message_role_of(record: &FileEntryRecord) -> Option<MessageRole> {
 impl SessionManager {
     fn new(
         cwd: &Path,
-        session_dir: &Path,
+        custom_session_dir: Option<&Path>,
         session_file: Option<&Path>,
         persist: bool,
         options: Option<NewSessionOptions>,
         preloaded: Option<Vec<Value>>,
     ) -> Result<Self, RpiError> {
         let cwd = resolve_path(&cwd.to_string_lossy(), &process_cwd());
-        let session_dir = PathBuf::from(normalize_path(&session_dir.to_string_lossy()));
-        if persist && !session_dir.as_os_str().is_empty() && !session_dir.exists() {
-            std::fs::create_dir_all(&session_dir)?;
-        }
+        let default_session_dir = get_default_session_dir_path(&cwd, None);
+        // The cwd's own default directory counts as default storage
+        // (session-manager.ts:1028-1030 @ 23b38e60). The directory is created
+        // when the first session file is written, not here.
+        let custom_session_dir = custom_session_dir
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| PathBuf::from(normalize_path(&dir.to_string_lossy())))
+            .filter(|dir| {
+                crate::tools::path_utils::canonical_path_key(dir)
+                    != crate::tools::path_utils::canonical_path_key(&default_session_dir)
+            });
+        let session_dir = if persist {
+            custom_session_dir.clone().unwrap_or(default_session_dir)
+        } else {
+            PathBuf::new()
+        };
 
         let mut manager = SessionManager {
             session_id: String::new(),
             session_file: None,
             session_dir,
+            custom_session_dir,
             cwd,
             persist,
             flushed: false,
@@ -1483,6 +1500,9 @@ impl SessionManager {
         let Some(file) = &self.session_file else {
             return Ok(());
         };
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let mut fd = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -1539,6 +1559,9 @@ impl SessionManager {
             // `flushed` flag stays false so all entries flush together.
             if !self.has_conversation() {
                 return Ok(());
+            }
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
             }
             // `wx` — exclusive create; EEXIST propagates as an error.
             let mut fd = std::fs::OpenOptions::new()
@@ -2347,9 +2370,15 @@ impl SessionManager {
         &self.session_dir
     }
 
-    /// `usesDefaultSessionDir` (session-manager.ts:1003-1005).
+    /// `getCustomSessionDir` (session-manager.ts:1171-1173 @ 23b38e60): the
+    /// custom session directory, or `None` when using the cwd's default.
+    pub fn get_custom_session_dir(&self) -> Option<&Path> {
+        self.custom_session_dir.as_deref()
+    }
+
+    /// `usesDefaultSessionDir` (session-manager.ts:1176-1178 @ 23b38e60).
     pub fn uses_default_session_dir(&self) -> bool {
-        self.session_dir == get_default_session_dir_path(&self.cwd, None)
+        self.custom_session_dir.is_none()
     }
 
     /// `getSessionId`.
@@ -2395,11 +2424,7 @@ impl SessionManager {
         session_dir: Option<&Path>,
         options: NewSessionOptions,
     ) -> Result<Self, RpiError> {
-        let dir = match session_dir {
-            Some(dir) => PathBuf::from(normalize_path(&dir.to_string_lossy())),
-            None => get_default_session_dir(cwd)?,
-        };
-        SessionManager::new(cwd, &dir, None, true, Some(options), None)
+        SessionManager::new(cwd, session_dir, None, true, Some(options), None)
     }
 
     /// `SessionManager.open` (session-manager.ts:1530-1550).
@@ -2435,15 +2460,9 @@ impl SessionManager {
                 .and_then(|h| session_header_cwd(h).map(PathBuf::from))
                 .unwrap_or_else(process_cwd),
         };
-        // If no sessionDir provided, derive from the file's parent directory.
-        let dir = match session_dir {
-            Some(d) => PathBuf::from(normalize_path(&d.to_string_lossy())),
-            None => resolved
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(".")),
-        };
-        SessionManager::new(&cwd, &dir, Some(&resolved), true, None, preloaded)
+        // No sessionDir means the session cwd's default directory, wherever
+        // the file itself lives (session-manager.ts:1530-1550 @ 23b38e60).
+        SessionManager::new(&cwd, session_dir, Some(&resolved), true, None, preloaded)
     }
 
     /// `SessionManager.continueRecent` (session-manager.ts:1557-1565).
@@ -2455,8 +2474,8 @@ impl SessionManager {
         let filter_cwd = session_dir.is_some() && dir != get_default_session_dir_path(cwd, None);
         let most_recent = find_most_recent_session(&dir, if filter_cwd { Some(cwd) } else { None });
         match most_recent {
-            Some(file) => SessionManager::new(cwd, &dir, Some(&file), true, None, None),
-            None => SessionManager::new(cwd, &dir, None, true, None, None),
+            Some(file) => SessionManager::new(cwd, session_dir, Some(&file), true, None, None),
+            None => SessionManager::new(cwd, session_dir, None, true, None, None),
         }
     }
 
@@ -2489,7 +2508,7 @@ impl SessionManager {
                 .map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))
                 .collect()
         });
-        SessionManager::new(&cwd, Path::new(""), None, false, Some(options), preloaded)
+        SessionManager::new(&cwd, None, None, false, Some(options), preloaded)
     }
 
     /// `getEntriesToFork` (harness repo-utils.ts:32-51): `position: "at"`
@@ -2590,6 +2609,7 @@ impl SessionManager {
                 session_id: String::new(),
                 session_file: None,
                 session_dir: dir.clone(),
+                custom_session_dir: None,
                 cwd: resolved_target_cwd.clone(),
                 persist: false,
                 flushed: false,
@@ -2663,7 +2683,7 @@ impl SessionManager {
 
         match SessionManager::new(
             &resolved_target_cwd,
-            &dir,
+            session_dir,
             Some(&new_session_file),
             true,
             None,

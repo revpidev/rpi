@@ -376,6 +376,44 @@ pub struct NavigateTreeOptions {
     pub label: Option<String>,
 }
 
+/// Where the leaf moves when the tree is navigated to an entry
+/// (`TreeNavigationTarget`, agent-session.ts:392-398 @ 23b38e60).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeNavigationTarget {
+    /// New leaf, or `None` for the root.
+    pub new_leaf_id: Option<String>,
+    /// Text of a selected user or custom message, put back in the editor.
+    pub editor_text: Option<String>,
+}
+
+/// `resolveTreeNavigationTarget` (agent-session.ts:402-412 @ 23b38e60): a
+/// user or custom message moves the leaf to its parent and returns its text
+/// for the editor; any other entry becomes the leaf.
+pub fn resolve_tree_navigation_target(entry: &SessionEntry) -> TreeNavigationTarget {
+    match entry {
+        SessionEntry::Message(message_entry)
+            if matches!(message_entry.message, AgentMessage::User(_)) =>
+        {
+            let text = match &message_entry.message {
+                AgentMessage::User(user) => content_text_user(&user.content, ""),
+                _ => String::new(),
+            };
+            TreeNavigationTarget {
+                new_leaf_id: message_entry.parent_id.clone(),
+                editor_text: Some(text),
+            }
+        }
+        SessionEntry::CustomMessage(custom) => TreeNavigationTarget {
+            new_leaf_id: custom.parent_id.clone(),
+            editor_text: Some(content_text_user(&custom.content, "")),
+        },
+        _ => TreeNavigationTarget {
+            new_leaf_id: Some(entry.id().to_owned()),
+            editor_text: None,
+        },
+    }
+}
+
 /// Parsed skill block from a user message (agent-session.ts:116-121).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSkillBlock {
@@ -6280,7 +6318,26 @@ impl AgentSession {
             .get_leaf_id()
             .map(str::to_owned);
 
-        if Some(target_id) == old_leaf_id.as_deref() {
+        let target_entry = {
+            let session = lock(&self.inner.session_manager);
+            session.get_entry(target_id)
+        };
+        let Some(target_entry) = target_entry else {
+            return Err(RpiError::Session(format!("Entry {target_id} not found")));
+        };
+        let target = resolve_tree_navigation_target(
+            target_entry
+                .known()
+                .ok_or_else(|| RpiError::Session(format!("Entry {target_id} not found")))?,
+        );
+
+        // No-op only when the selected entry is the leaf and stays the leaf. A
+        // user or custom message at the leaf moves it to the parent; one whose
+        // parent is the leaf still returns its text for the editor
+        // (agent-session.ts:4234-4238 @ 23b38e60).
+        if Some(target_id) == old_leaf_id.as_deref()
+            && target.new_leaf_id.as_deref() == Some(target_id)
+        {
             return Ok(NavigateTreeResult::default());
         }
 
@@ -6290,15 +6347,10 @@ impl AgentSession {
             ));
         }
 
-        let target_entry = {
-            let session = lock(&self.inner.session_manager);
-            session.get_entry(target_id)
-        };
-        let Some(target_entry) = target_entry else {
-            return Err(RpiError::Session(format!("Entry {target_id} not found")));
-        };
-
-        // Collect entries to summarize (old leaf → common ancestor).
+        // Collect entries to summarize (old leaf → common ancestor with the
+        // new leaf). A selected user or custom message leaves the context too,
+        // so it is summarized with the rest of the branch
+        // (agent-session.ts:4245-4250 @ 23b38e60).
         let (old_path, target_path) = {
             let session = lock(&self.inner.session_manager);
             let typed = |entries: Vec<StoredEntry>| {
@@ -6307,10 +6359,13 @@ impl AgentSession {
                     .filter_map(|entry| entry.known().cloned())
                     .collect::<Vec<SessionEntry>>()
             };
-            (
-                typed(session.get_branch(None)),
-                typed(session.get_branch(Some(target_id))),
-            )
+            let target_path = match target.new_leaf_id.as_deref() {
+                // The root has an empty path (getBranch(undefined) would
+                // return the current branch).
+                None => Vec::new(),
+                Some(new_leaf_id) => typed(session.get_branch(Some(new_leaf_id))),
+            };
+            (typed(session.get_branch(None)), target_path)
         };
         let CollectEntriesResult {
             entries: entries_to_summarize,
@@ -6453,22 +6508,7 @@ impl AgentSession {
         }
 
         // Determine the new leaf position (agent-session.ts:3013-3028).
-        let (new_leaf_id, editor_text) = match target_entry.known() {
-            Some(SessionEntry::Message(message_entry))
-                if matches!(message_entry.message, AgentMessage::User(_)) =>
-            {
-                let text = match &message_entry.message {
-                    AgentMessage::User(user) => content_text_user(&user.content, ""),
-                    _ => String::new(),
-                };
-                (message_entry.parent_id.clone(), Some(text))
-            }
-            Some(SessionEntry::CustomMessage(custom)) => (
-                custom.parent_id.clone(),
-                Some(content_text_user(&custom.content, "")),
-            ),
-            _ => (Some(target_id.to_owned()), None),
-        };
+        let (new_leaf_id, editor_text) = (target.new_leaf_id.clone(), target.editor_text.clone());
 
         // Switch leaf (with or without summary).
         let mut summary_entry_id: Option<String> = None;

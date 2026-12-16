@@ -328,14 +328,24 @@ fn get_resume_args(session: &AgentSession) -> Option<Vec<String>> {
             &crate::config::get_agent_dir().display().to_string(),
         ));
     }
-    if !manager.uses_default_session_dir() {
+    if let Some(custom_session_dir) = manager.get_custom_session_dir() {
         args.push("--session-dir".to_string());
-        args.push(quote_if_needed(
-            &manager.get_session_dir().display().to_string(),
-        ));
+        args.push(quote_if_needed(&custom_session_dir.display().to_string()));
     }
+    // An ID only finds files in the session directory; a file opened from
+    // elsewhere is resumed by its path (interactive-mode.ts:381-383 @ 23b38e60).
+    let in_session_dir = session_file.parent().is_some_and(|parent| {
+        paths_equal(
+            &parent.to_string_lossy(),
+            &manager.get_session_dir().to_string_lossy(),
+        )
+    });
     args.push("--session".to_string());
-    args.push(manager.get_session_id().to_string());
+    if in_session_dir {
+        args.push(manager.get_session_id().to_string());
+    } else {
+        args.push(quote_if_needed(&session_file.display().to_string()));
+    }
     Some(args)
 }
 
@@ -383,13 +393,11 @@ fn get_program_resume_command(
     })
 }
 
-/// `pathsEqual` for the two directories compared above (same path after
-/// normalization; both are absolute here).
+/// `pathsEqual` (paths.ts:58-60): canonical comparison key (symlink and
+/// Windows case folding aware).
 fn paths_equal(a: &str, b: &str) -> bool {
-    fn normalize(p: &str) -> Vec<std::path::Component<'_>> {
-        std::path::Path::new(p).components().collect()
-    }
-    normalize(a) == normalize(b)
+    crate::tools::path_utils::canonical_path_key(std::path::Path::new(a))
+        == crate::tools::path_utils::canonical_path_key(std::path::Path::new(b))
 }
 
 /// SIGINT last-resort restore: in raw mode Ctrl+C is an editor key and never
@@ -4010,11 +4018,28 @@ impl InteractiveUi {
                 let session = select_ui.session();
                 let ui = Arc::clone(&select_ui);
                 commands_selectors::spawn_async(async move {
+                    // Selecting the current leaf is a no-op (already there),
+                    // unless it is a user or custom message, which moves the
+                    // leaf to its parent (interactive-mode.ts:5916-5924 @
+                    // 23b38e60).
                     if Some(entry_id.as_str()) == real_leaf_id.as_deref() {
-                        // Selecting the current leaf is a no-op
-                        // (interactive-mode.ts:5580-5585).
-                        ui.show_status("Already at this point");
-                        return;
+                        let entry = ui
+                            .session()
+                            .session_manager()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_entry(&entry_id)
+                            .and_then(|entry| entry.known().cloned());
+                        let stays_leaf = entry.as_ref().is_some_and(|entry| {
+                            crate::core::agent_session::resolve_tree_navigation_target(entry)
+                                .new_leaf_id
+                                .as_deref()
+                                == Some(entry_id.as_str())
+                        });
+                        if stays_leaf {
+                            ui.show_status("Already at this point");
+                            return;
+                        }
                     }
 
                     // Ask about summarization unless the setting suppresses

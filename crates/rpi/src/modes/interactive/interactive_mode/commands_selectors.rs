@@ -2179,11 +2179,9 @@ impl InteractiveUi {
         let (cwd, session_dir, current_session_file) = {
             let manager = ui.session().session_manager();
             let manager = lock(&manager);
-            let session_dir = if manager.uses_default_session_dir() {
-                None
-            } else {
-                Some(manager.get_session_dir().to_path_buf())
-            };
+            let session_dir = manager
+                .get_custom_session_dir()
+                .map(std::path::Path::to_path_buf);
             (
                 manager.get_cwd().to_path_buf(),
                 session_dir,
@@ -3099,12 +3097,12 @@ impl InteractiveMode {
             .session_manager()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_session_dir()
-            .to_path_buf();
+            .get_custom_session_dir()
+            .map(std::path::Path::to_path_buf);
         let fork = crate::core::session_manager::SessionManager::fork_from(
             std::path::Path::new(source_path),
             std::path::Path::new(cwd),
-            Some(&session_dir),
+            session_dir.as_deref(),
             crate::core::session_manager::ForkOptions::default(),
         )?;
         let fork_path = fork

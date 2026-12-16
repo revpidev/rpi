@@ -195,6 +195,24 @@ pub fn resolve_path(input: &str, base_dir: &Path) -> PathBuf {
     }
 }
 
+/// Comparison key for filesystem paths (paths.ts:40-57 @ 23b38e60):
+/// canonicalize when the path exists (following symlinks), otherwise fall
+/// back to the lexically resolved path, case-folded on Windows. Use only for
+/// comparison, never for display or filesystem access.
+pub fn canonical_path_key(path: &Path) -> PathBuf {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        resolve_path(
+            &path.to_string_lossy(),
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        )
+    });
+    if cfg!(windows) {
+        PathBuf::from(key.to_string_lossy().to_lowercase())
+    } else {
+        key
+    }
+}
+
 /// Replace an absolute home-directory prefix at a path-component boundary.
 pub fn shorten_home_path(path: &str, home_dir: &str) -> String {
     if home_dir.is_empty() || !Path::new(path).is_absolute() {

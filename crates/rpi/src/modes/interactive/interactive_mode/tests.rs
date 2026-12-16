@@ -8537,6 +8537,77 @@ async fn program_resume_command_derives_from_the_persisted_session() {
     assert!(get_program_resume_command(&session, &[]).is_some());
 }
 
+/// V111-04 R2-B03 (`getResumeArgs`, interactive-mode.ts:367-385 @
+/// 23b38e60): `--session-dir` is emitted only for a custom session dir, and
+/// a session file outside the session directory resumes by its path instead
+/// of an ID.
+#[tokio::test]
+async fn resume_args_use_the_file_path_outside_the_session_dir() {
+    let tmp = TempDir::new();
+    let cwd = tmp.path().join("cwd");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let mut created = crate::core::session_manager::SessionManager::create(
+        &cwd,
+        Some(&elsewhere),
+        crate::core::session_manager::NewSessionOptions::default(),
+    )
+    .expect("create");
+    created
+        .append_message(user_message("hello"))
+        .expect("persist");
+    let file = created
+        .get_session_file()
+        .expect("session file")
+        .to_path_buf();
+    let session_id = created.get_session_id().to_owned();
+    drop(created);
+
+    // Opened with the cwd's default directory (the file lives elsewhere):
+    // no --session-dir, and --session carries the file path.
+    let opened = crate::core::session_manager::SessionManager::open(&file, None, Some(&cwd))
+        .expect("open default");
+    let harness = build_test_session_with_manager(Some(opened)).await;
+    let args = get_resume_args(&harness.session).expect("resume args");
+    assert!(!args.contains(&"--session-dir".to_string()), "{args:?}");
+    let position = args
+        .iter()
+        .position(|arg| arg == "--session")
+        .expect("--session");
+    assert_eq!(
+        args[position + 1],
+        quote_if_needed(&file.display().to_string()),
+        "file outside the session dir resumes by path: {args:?}"
+    );
+    assert_ne!(args[position + 1], session_id);
+
+    // With an explicit custom session dir, --session-dir is emitted and a
+    // file inside it resumes by ID.
+    let opened_custom =
+        crate::core::session_manager::SessionManager::open(&file, Some(&elsewhere), Some(&cwd))
+            .expect("open custom");
+    let harness = build_test_session_with_manager(Some(opened_custom)).await;
+    let args = get_resume_args(&harness.session).expect("resume args");
+    let dir_position = args
+        .iter()
+        .position(|arg| arg == "--session-dir")
+        .expect("--session-dir");
+    assert_eq!(
+        args[dir_position + 1],
+        quote_if_needed(&elsewhere.display().to_string())
+    );
+    let session_position = args
+        .iter()
+        .position(|arg| arg == "--session")
+        .expect("--session");
+    assert_eq!(
+        args[session_position + 1],
+        session_id,
+        "file inside the session dir resumes by ID"
+    );
+}
+
 /// [`mode_harness_file_backed`] with explicit options (the token the
 /// terminal supplied).
 async fn mode_harness_file_backed_with(

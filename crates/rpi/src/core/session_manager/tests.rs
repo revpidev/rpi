@@ -4242,3 +4242,180 @@ fn message_counts_and_entry_total_match_get_entries_on_every_mutation_path() {
     assert_eq!(loaded.message_counts().user, 3);
     assert_eq!(loaded.entry_total(), 5);
 }
+
+// ---------------------------------------------------------------------------
+// V111-04 R2-B03: custom session dir model and lazy directory creation
+// ---------------------------------------------------------------------------
+
+/// `SessionManager.open(path)` without `sessionDir` uses the session cwd's
+/// default directory, not the file's parent, and never creates it
+/// (session-manager.ts:1019-1032, 1530-1550 @ 23b38e60).
+#[test]
+fn open_without_session_dir_uses_the_cwd_default_and_creates_nothing() {
+    let tmp = TempDir::new();
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let file_dir = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&file_dir).expect("file dir");
+    let file = file_dir.join("session.jsonl");
+    std::fs::write(
+        &file,
+        format!("{}\n", header_line("s-open", &cwd.to_string_lossy())),
+    )
+    .expect("write header");
+
+    let manager = SessionManager::open(&file, None, None).expect("open");
+    assert_eq!(manager.get_cwd(), cwd.as_path());
+    assert!(
+        manager.uses_default_session_dir(),
+        "no sessionDir means the cwd's default storage"
+    );
+    assert_eq!(manager.get_custom_session_dir(), None);
+    assert_eq!(
+        manager.get_session_dir(),
+        get_default_session_dir_path(&cwd, None),
+        "not the opened file's parent directory"
+    );
+    assert!(
+        !manager.get_session_dir().exists(),
+        "opening must not create the session directory"
+    );
+
+    let with_custom = SessionManager::open(&file, Some(&file_dir), None).expect("open custom");
+    assert!(!with_custom.uses_default_session_dir());
+    assert_eq!(
+        with_custom.get_custom_session_dir(),
+        Some(file_dir.as_path())
+    );
+    assert_eq!(with_custom.get_session_dir(), file_dir.as_path());
+}
+
+/// `create` defers directory creation until the first session file write:
+/// setup entries stay in memory and leave no directory behind.
+#[test]
+fn create_defers_directory_creation_until_the_first_write() {
+    let tmp = TempDir::new();
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let custom_dir = tmp.path().join("nested/custom-sessions");
+
+    let mut manager = SessionManager::create(&cwd, Some(&custom_dir), NewSessionOptions::default())
+        .expect("create");
+    assert!(!custom_dir.exists(), "constructor creates nothing");
+    assert_eq!(manager.get_custom_session_dir(), Some(custom_dir.as_path()));
+
+    manager
+        .append_model_change("faux", "faux-1")
+        .expect("setup entry");
+    assert!(
+        !custom_dir.exists(),
+        "setup entries alone do not create the directory"
+    );
+
+    manager
+        .append_message(user_msg("hello"))
+        .expect("user entry");
+    assert!(custom_dir.is_dir(), "first conversation write creates it");
+    let file = manager.get_session_file().expect("session file");
+    assert_eq!(file.parent(), Some(custom_dir.as_path()));
+    assert!(file.exists());
+}
+
+/// The cwd's own default directory passed as `sessionDir` counts as default
+/// storage, matching `pathsEqual(customSessionDir, defaultSessionDir)`.
+#[test]
+fn custom_dir_equal_to_default_counts_as_default() {
+    let tmp = TempDir::new();
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let default_dir = get_default_session_dir_path(&cwd, None);
+
+    let manager = SessionManager::create(&cwd, Some(&default_dir), NewSessionOptions::default())
+        .expect("create");
+    assert!(manager.uses_default_session_dir());
+    assert_eq!(manager.get_custom_session_dir(), None);
+    assert_eq!(manager.get_session_dir(), default_dir);
+}
+
+/// `fork_from` forwards the custom session directory and creates the target
+/// file there.
+#[test]
+fn fork_from_uses_custom_session_dir() {
+    let tmp = TempDir::new();
+    let cwd = tmp.path().join("project");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let source_dir = tmp.path().join("source");
+    std::fs::create_dir_all(&source_dir).expect("source dir");
+    let source = source_dir.join("s.jsonl");
+    std::fs::write(
+        &source,
+        format!(
+            "{}\n{}\n",
+            header_line("s-fork-src", &cwd.to_string_lossy()),
+            user_line("u1", "", "hello"),
+        ),
+    )
+    .expect("write source");
+
+    let custom_dir = tmp.path().join("custom");
+    let forked =
+        SessionManager::fork_from(&source, &cwd, Some(&custom_dir), ForkOptions::default())
+            .expect("fork");
+    assert_eq!(forked.get_custom_session_dir(), Some(custom_dir.as_path()));
+    assert!(!forked.uses_default_session_dir());
+    assert_eq!(
+        forked.get_session_file().and_then(Path::parent),
+        Some(custom_dir.as_path())
+    );
+}
+
+/// "Continue in current cwd" (`SessionManager.open(file, None, Some(cwd))`):
+/// the session's new-session, fork and clone destinations are the current
+/// cwd's default directory, not the old project's directory.
+#[test]
+fn continue_in_current_cwd_writes_new_fork_and_clone_to_the_current_default_dir() {
+    let tmp = TempDir::new();
+    let old_cwd = tmp.path().join("old-project");
+    let new_cwd = tmp.path().join("current-project");
+    let old_dir = tmp.path().join("old-sessions");
+    std::fs::create_dir_all(&old_cwd).expect("old cwd");
+    std::fs::create_dir_all(&new_cwd).expect("new cwd");
+    std::fs::create_dir_all(&old_dir).expect("old dir");
+    let file = old_dir.join("s.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            header_line("s-current-cwd", &old_cwd.to_string_lossy()),
+            user_line("u1", "", "hello"),
+        ),
+    )
+    .expect("write session");
+    let new_default = get_default_session_dir_path(&new_cwd, None);
+
+    // /new
+    let mut opened = SessionManager::open(&file, None, Some(&new_cwd)).expect("open");
+    assert!(opened.uses_default_session_dir());
+    assert_eq!(opened.get_session_dir(), new_default);
+    let new_file = opened
+        .new_session(NewSessionOptions::default())
+        .expect("new session")
+        .expect("persisted new file");
+    assert_eq!(new_file.parent(), Some(new_default.as_path()));
+
+    // /fork (full copy)
+    let forked =
+        SessionManager::fork_from(&file, &new_cwd, None, ForkOptions::default()).expect("fork");
+    assert_eq!(
+        forked.get_session_file().and_then(Path::parent),
+        Some(new_default.as_path())
+    );
+
+    // /clone (branched session from the opened file)
+    let mut opened = SessionManager::open(&file, None, Some(&new_cwd)).expect("open clone");
+    let cloned = opened
+        .create_branched_session("u1")
+        .expect("clone")
+        .expect("persisted clone");
+    assert_eq!(cloned.parent(), Some(new_default.as_path()));
+}

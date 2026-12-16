@@ -2799,6 +2799,226 @@ async fn navigate_tree_during_manual_compaction_is_rejected_9179() {
     let _ = unsubscribe;
 }
 
+/// V111-04 R2-B04 (`resolveTreeNavigationTarget`, agent-session.ts:402-412
+/// @ 23b38e60): selecting the leaf user or custom message moves the leaf to
+/// its parent and returns the text for the editor instead of being a no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn navigate_tree_leaf_user_message_moves_to_parent_and_returns_text() {
+    let fixture = session_fixture(Vec::new(), FauxProviderOptions::default(), None).await;
+    let (root_user, parent_assistant, leaf_user) = {
+        let manager = fixture.session.session_manager();
+        let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop the startup model/thinking entries so the user message is the root.
+        manager
+            .new_session(rpi::core::session_manager::NewSessionOptions::default())
+            .expect("reset session");
+        let root = manager
+            .append_message(AgentMessage::User(rpi_ai::types::UserMessage {
+                role: rpi_ai::types::UserRole::User,
+                content: rpi_ai::types::UserContent::Text("root question".to_owned()),
+                timestamp: 1,
+            }))
+            .expect("root user");
+        let parent = manager
+            .append_message(AgentMessage::Assistant(faux_assistant_message(
+                "first answer",
+                FauxAssistantOptions::default(),
+            )))
+            .expect("assistant");
+        let leaf = manager
+            .append_message(AgentMessage::User(rpi_ai::types::UserMessage {
+                role: rpi_ai::types::UserRole::User,
+                content: rpi_ai::types::UserContent::Text("leaf question".to_owned()),
+                timestamp: 2,
+            }))
+            .expect("leaf user");
+        (root, parent, leaf)
+    };
+    assert_eq!(
+        fixture
+            .session
+            .session_manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_leaf_id(),
+        Some(leaf_user.as_str())
+    );
+
+    // Selecting the current leaf (a user message) is not a no-op: the leaf
+    // moves to its parent and the text goes back to the editor.
+    let result = fixture
+        .session
+        .navigate_tree(
+            &leaf_user,
+            rpi::core::agent_session::NavigateTreeOptions::default(),
+        )
+        .await
+        .expect("navigate");
+    assert!(!result.cancelled);
+    assert_eq!(result.editor_text.as_deref(), Some("leaf question"));
+    {
+        let manager = fixture.session.session_manager();
+        let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(manager.get_leaf_id(), Some(parent_assistant.as_str()));
+    }
+
+    // Navigating to the root user message resets the leaf to `None`.
+    let result = fixture
+        .session
+        .navigate_tree(
+            &root_user,
+            rpi::core::agent_session::NavigateTreeOptions::default(),
+        )
+        .await
+        .expect("navigate root");
+    assert_eq!(result.editor_text.as_deref(), Some("root question"));
+    assert_eq!(
+        fixture
+            .session
+            .session_manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_leaf_id(),
+        None,
+        "root navigation clears the leaf"
+    );
+}
+
+/// V111-04 R2-B04: a selected leaf user message leaves the context too, so
+/// it is included in `entriesToSummarize` and the summary attaches to its
+/// parent (`commonAncestorId`); navigating to the root uses an empty target
+/// path and attaches the summary at the root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn navigate_tree_leaf_user_summary_covers_the_selected_message() {
+    let fixture = session_fixture(
+        vec![assistant("leaf summary")],
+        FauxProviderOptions::default(),
+        None,
+    )
+    .await;
+    let (root_user, parent_assistant, leaf_user) = {
+        let manager = fixture.session.session_manager();
+        let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop the startup model/thinking entries so the user message is the root.
+        manager
+            .new_session(rpi::core::session_manager::NewSessionOptions::default())
+            .expect("reset session");
+        let root = manager
+            .append_message(AgentMessage::User(rpi_ai::types::UserMessage {
+                role: rpi_ai::types::UserRole::User,
+                content: rpi_ai::types::UserContent::Text("root question".to_owned()),
+                timestamp: 1,
+            }))
+            .expect("root user");
+        let parent = manager
+            .append_message(AgentMessage::Assistant(faux_assistant_message(
+                "first answer",
+                FauxAssistantOptions::default(),
+            )))
+            .expect("assistant");
+        let leaf = manager
+            .append_message(AgentMessage::User(rpi_ai::types::UserMessage {
+                role: rpi_ai::types::UserRole::User,
+                content: rpi_ai::types::UserContent::Text("leaf question".to_owned()),
+                timestamp: 2,
+            }))
+            .expect("leaf user");
+        (root, parent, leaf)
+    };
+
+    let result = fixture
+        .session
+        .navigate_tree(
+            &leaf_user,
+            rpi::core::agent_session::NavigateTreeOptions {
+                summarize: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("navigate with summary");
+    let summary_id = result.summary_entry_id.expect("summary entry written");
+    {
+        let manager = fixture.session.session_manager();
+        let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        let summary = manager
+            .get_entry(&summary_id)
+            .and_then(|entry| entry.known().cloned())
+            .expect("summary entry");
+        match summary {
+            rpi_agent::session::SessionEntry::BranchSummary(summary) => {
+                assert_eq!(
+                    summary.parent_id.as_deref(),
+                    Some(parent_assistant.as_str()),
+                    "summary attaches at the selected message's parent"
+                );
+            }
+            other => panic!("expected branch summary, got {other:?}"),
+        }
+    }
+    let summarized = fixture
+        .ai_provider
+        .contexts_seen()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .map(|context| serde_json::to_string(&context.messages).expect("serialize"))
+        .expect("summary request");
+    assert!(
+        summarized.contains("leaf question"),
+        "the selected leaf user message is summarized: {summarized}"
+    );
+    assert!(
+        !summarized.contains("first answer"),
+        "the retained branch is not summarized: {summarized}"
+    );
+
+    // Root navigation: the target path is empty, so the whole old branch
+    // (including the root user message) is summarized and the summary
+    // attaches at the root.
+    fixture
+        .provider
+        .append_responses(vec![assistant("root summary")]);
+    let result = fixture
+        .session
+        .navigate_tree(
+            &root_user,
+            rpi::core::agent_session::NavigateTreeOptions {
+                summarize: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("navigate to root with summary");
+    let summary_id = result.summary_entry_id.expect("root summary entry");
+    {
+        let manager = fixture.session.session_manager();
+        let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+        let summary = manager
+            .get_entry(&summary_id)
+            .and_then(|entry| entry.known().cloned())
+            .expect("root summary entry");
+        match summary {
+            rpi_agent::session::SessionEntry::BranchSummary(summary) => {
+                assert_eq!(summary.parent_id, None, "root summary has no parent");
+            }
+            other => panic!("expected branch summary, got {other:?}"),
+        }
+    }
+    let summarized = fixture
+        .ai_provider
+        .contexts_seen()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .map(|context| serde_json::to_string(&context.messages).expect("serialize"))
+        .expect("root summary request");
+    assert!(
+        summarized.contains("root question"),
+        "root navigation summarizes the full old branch: {summarized}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn second_navigation_while_first_pending_is_rejected_9179() {
     // Upstream "rejects a second navigation while the first is waiting":

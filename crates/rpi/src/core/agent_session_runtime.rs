@@ -338,8 +338,16 @@ impl AgentSessionRuntime {
         }
 
         let previous_session_file = self.session.session_file();
-        let session_manager =
-            SessionManager::open(Path::new(session_path), None, cwd_override.map(Path::new))?;
+        let custom_session_dir = {
+            let manager = self.session.session_manager();
+            let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager.get_custom_session_dir().map(Path::to_path_buf)
+        };
+        let session_manager = SessionManager::open(
+            Path::new(session_path),
+            custom_session_dir.as_deref(),
+            cwd_override.map(Path::new),
+        )?;
         assert_session_cwd_exists(&session_manager, self.cwd()).map_err(RpiError::from)?;
         let target_file = session_manager
             .get_session_file()
@@ -381,16 +389,20 @@ impl AgentSessionRuntime {
         }
 
         let previous_session_file = self.session.session_file();
-        let (session_dir, is_persisted) = {
+        let (custom_session_dir, is_persisted) = {
             let manager = self.session.session_manager();
             let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
             (
-                manager.get_session_dir().to_path_buf(),
+                manager.get_custom_session_dir().map(Path::to_path_buf),
                 manager.is_persisted(),
             )
         };
         let mut session_manager = if is_persisted {
-            SessionManager::create(self.cwd(), Some(&session_dir), NewSessionOptions::default())?
+            SessionManager::create(
+                self.cwd(),
+                custom_session_dir.as_deref(),
+                NewSessionOptions::default(),
+            )?
         } else {
             SessionManager::in_memory(Some(self.cwd()), NewSessionOptions::default())?
         };
@@ -490,10 +502,10 @@ impl AgentSessionRuntime {
             let current_session_file = self.session.session_file().ok_or_else(|| {
                 RpiError::Session("Persisted session is missing a session file".to_owned())
             })?;
-            let session_dir = {
+            let custom_session_dir = {
                 let manager = self.session.session_manager();
                 let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
-                manager.get_session_dir().to_path_buf()
+                manager.get_custom_session_dir().map(Path::to_path_buf)
             };
 
             let Some(target_leaf_id) = target_leaf_id else {
@@ -501,7 +513,7 @@ impl AgentSessionRuntime {
                 // file (agent-session-runtime.ts:293-307).
                 let mut session_manager = SessionManager::create(
                     self.cwd(),
-                    Some(&session_dir),
+                    custom_session_dir.as_deref(),
                     NewSessionOptions::default(),
                 )?;
                 session_manager.new_session(NewSessionOptions {
@@ -540,8 +552,13 @@ impl AgentSessionRuntime {
                         .to_owned(),
                 ));
             }
-            let mut session_manager =
-                SessionManager::open(&current_session_file, Some(&session_dir), None)?;
+            // Keep the cwd the session runs in; it differs from the header's
+            // after "continue in current cwd" (agent-session-runtime.ts:318-320).
+            let mut session_manager = SessionManager::open(
+                &current_session_file,
+                custom_session_dir.as_deref(),
+                Some(self.cwd()),
+            )?;
             let forked_path = session_manager.create_branched_session(&target_leaf_id)?;
             let Some(_forked_path) = forked_path else {
                 return Err(RpiError::Session(
@@ -670,10 +687,15 @@ impl AgentSessionRuntime {
             copy_exclusive(&resolved_path, &destination_path)?;
         }
 
+        let custom_session_dir = {
+            let manager = self.session.session_manager();
+            let manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+            manager.get_custom_session_dir().map(Path::to_path_buf)
+        };
         let session_manager = {
             let session_manager = SessionManager::open(
                 &destination_path,
-                Some(&session_dir),
+                custom_session_dir.as_deref(),
                 cwd_override.map(Path::new),
             )?;
             // Keep the typed `MissingSessionCwdError` for `/import`'s
