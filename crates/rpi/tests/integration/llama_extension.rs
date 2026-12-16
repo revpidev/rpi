@@ -449,6 +449,14 @@ async fn persists_and_restores_loaded_models_for_cache_only_startup_refreshes() 
                     { "id": "unloaded", "status": { "value": "unloaded" } }
                 ]
             }))
+        } else if request.path.starts_with("/props?") {
+            // Loaded/sleeping models report their chat template through
+            // `/props?model=<id>&autoload=false`.
+            MockResponse::json(serde_json::json!({}))
+        } else if request.path == "/props" {
+            // Router autoload probe: disabled so the unloaded model stays
+            // unselectable in this scenario.
+            MockResponse::json(serde_json::json!({"models_autoload": false}))
         } else {
             MockResponse::status(404)
         }
@@ -511,21 +519,30 @@ async fn persists_and_restores_loaded_models_for_cache_only_startup_refreshes() 
 /// `{server}/v1/systemone`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refreshes_decision_classifiers_and_classifies_through_system_one() {
-    let server = MockServer::start(Arc::new(move |request, _sse| match request.path.as_str() {
-        "/models" => MockResponse::json(serde_json::json!({
-            "data": [
-                { "id": "chat", "status": { "value": "loaded" }, "meta": { "n_ctx": 8192 } },
-                { "id": "lev", "status": { "value": "loaded" }, "meta": { "n_ctx": 16384 },
-                  "architecture": { "input_modalities": ["text"], "output_modalities": ["decisions"] } },
-                { "id": "off", "status": { "value": "unloaded" },
-                  "architecture": { "input_modalities": ["text"], "output_modalities": ["decisions"] } }
-            ]
-        })),
-        "/v1/systemone" => MockResponse::json(serde_json::json!({
-            "answers": { "q1": { "type": "noul", "noul": 0.75 } },
-            "usage": { "input_tokens": 10, "output_tokens": 2 }
-        })),
-        _ => MockResponse::status(404),
+    let server = MockServer::start(Arc::new(move |request, _sse| {
+        let path = request.path.as_str();
+        if path == "/models" {
+            MockResponse::json(serde_json::json!({
+                "data": [
+                    { "id": "chat", "status": { "value": "loaded" }, "meta": { "n_ctx": 8192 } },
+                    { "id": "lev", "status": { "value": "loaded" }, "meta": { "n_ctx": 16384 },
+                      "architecture": { "input_modalities": ["text"], "output_modalities": ["decisions"] } },
+                    { "id": "off", "status": { "value": "unloaded" },
+                      "architecture": { "input_modalities": ["text"], "output_modalities": ["decisions"] } }
+                ]
+            }))
+        } else if path.starts_with("/props?") {
+            MockResponse::json(serde_json::json!({}))
+        } else if path == "/props" {
+            MockResponse::json(serde_json::json!({"models_autoload": false}))
+        } else if path == "/v1/systemone" {
+            MockResponse::json(serde_json::json!({
+                "answers": { "q1": { "type": "noul", "noul": 0.75 } },
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }))
+        } else {
+            MockResponse::status(404)
+        }
     }))
     .await;
 

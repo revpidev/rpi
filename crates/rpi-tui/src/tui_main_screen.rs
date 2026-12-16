@@ -935,6 +935,13 @@ impl TuiMainScreen {
     /// wait and are dispatched (to the `start` callbacks, which queue them
     /// into the inbox) right after. Returns whether the terminal dispatched
     /// at least one event.
+    /// Take a dead-terminal I/O error observed by this screen's terminal or
+    /// the process-global stdin reader.
+    pub fn take_terminal_lost_error(&self) -> Option<String> {
+        crate::terminal::take_terminal_lost_error()
+            .or_else(|| lock_shared(&self.terminal).take_terminal_lost_error())
+    }
+
     pub fn pump(&self, timeout: Option<Duration>) -> bool {
         // The blocking wait happens on the terminal's event source WITHOUT
         // holding any lock: the driver parks here between frames, and

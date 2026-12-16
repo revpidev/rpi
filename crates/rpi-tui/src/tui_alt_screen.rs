@@ -1574,6 +1574,13 @@ impl TuiAltScreen {
     /// Wait up to `timeout` (`None` = indefinitely) for a terminal event,
     /// then drive the TUI like [`TuiAltScreen::tick`]. Same wait strategy as
     /// [`TuiMainScreen::pump`].
+    /// Take a dead-terminal I/O error observed by this screen's terminal or
+    /// the process-global stdin reader.
+    pub fn take_terminal_lost_error(&self) -> Option<String> {
+        crate::terminal::take_terminal_lost_error()
+            .or_else(|| lock_shared(&self.terminal).take_terminal_lost_error())
+    }
+
     pub fn pump(&self, timeout: Option<Duration>) -> bool {
         let source = lock_shared(&self.terminal).event_source();
         let Some(source) = source else {

@@ -177,6 +177,11 @@ fn normalize_one_system_message(message: &mut Value) {
         }
         // rpi carries no bundled package docs — drop upstream's docs section.
         sections.remove("docs");
+        // The committed goldens were recorded before the Pi v1.10.0 `<model>`
+        // section (fixtures/README.md pin note); the section itself is pinned
+        // by the system-prompt and model-switch tests, so drop it here instead
+        // of hand-editing the generated fixture.
+        sections.remove("model");
     }
     if let Some(tools) = message.get_mut("toolsAdded").and_then(Value::as_array_mut) {
         // Tool descriptions and parameter schemas are rpi-authored (brand

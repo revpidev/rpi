@@ -119,7 +119,7 @@ pub(super) fn run_driver_loop(
     crash: &DriverCrashCell,
 ) -> bool {
     while !stop.load(Ordering::Relaxed) {
-        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+        if let Some(message) = ui.take_terminal_lost_error() {
             record_terminal_lost_with_timeout(
                 shared,
                 message,
@@ -134,7 +134,7 @@ pub(super) fn run_driver_loop(
             });
             return true;
         }
-        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+        if let Some(message) = ui.take_terminal_lost_error() {
             record_terminal_lost_with_timeout(
                 shared,
                 message,

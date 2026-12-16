@@ -556,11 +556,7 @@ mod tests {
         second.response_model = Some("claude-opus-5-5".to_owned());
         let misses =
             collect_cache_misses(&[entry("t1", first), entry("t2", second)], &TestPriceSource);
-        let miss = misses
-            .iter()
-            .map(|(_, miss)| miss)
-            .next()
-            .expect("a counted miss");
+        let miss = misses.values().next().expect("a counted miss");
         assert!(!miss.model_changed, "served IDs match");
     }
 

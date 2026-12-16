@@ -4412,6 +4412,7 @@ mod tests {
     /// when rpi's own client credentials are configured through the
     /// environment, never hard-coded.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // test env guard held across awaits
     async fn google_ai_ultra_registers_only_with_own_client_credentials() {
         struct EnvRestore(Vec<(String, Option<std::ffi::OsString>)>);
         impl EnvRestore {

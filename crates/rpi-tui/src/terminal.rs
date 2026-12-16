@@ -137,20 +137,24 @@ fn is_dead_terminal_io_error(error: &io::Error) -> bool {
 /// takes it and turns it into the bounded `terminal_lost` shutdown.
 static TERMINAL_LOST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn note_terminal_io_error(error: &io::Error) {
+fn note_slot_error(slot: &std::sync::Mutex<Option<String>>, error: &io::Error) {
     if !is_dead_terminal_io_error(error) {
         return;
     }
-    let mut slot = TERMINAL_LOST_ERROR
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.is_none() {
         *slot = Some(error.to_string());
     }
 }
 
-/// Take the recorded dead-terminal I/O error, if one occurred since the last
-/// take. The interactive driver polls this while pumping frames.
+/// Record a dead-terminal error from the process-global stdin reader (there is
+/// no per-terminal instance on that thread).
+fn note_terminal_io_error(error: &io::Error) {
+    note_slot_error(&TERMINAL_LOST_ERROR, error);
+}
+
+/// Take the recorded dead-terminal I/O error from the process-global stdin
+/// reader, if one occurred since the last take.
 pub fn take_terminal_lost_error() -> Option<String> {
     TERMINAL_LOST_ERROR
         .lock()
@@ -464,6 +468,13 @@ pub trait Terminal {
 
     /// Write output to the terminal (upstream `write(data)`).
     fn write(&mut self, data: &str);
+
+    /// Take the dead-terminal I/O error observed by this terminal, if any
+    /// (interactive-mode.ts:313-325 @ 23b38e60). Default `None` for test
+    /// terminals.
+    fn take_terminal_lost_error(&mut self) -> Option<String> {
+        None
+    }
 
     /// Terminal dimensions (upstream `get columns()` / `get rows()`).
     fn columns(&self) -> u16;
@@ -842,6 +853,9 @@ pub struct ProcessTerminal<W: Write = io::Stdout> {
     /// Defaults to [`default_query_size`]; see the header note for why the
     /// default must not reach crossterm 0.29's no-tty `tput` fallback.
     query_size: fn() -> io::Result<(u16, u16)>,
+    /// Dead-terminal write/raw-mode error observed by this terminal instance
+    /// (kept per terminal so parallel tests cannot cross-trigger).
+    terminal_lost: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ProcessTerminal<io::Stdout> {
@@ -891,6 +905,7 @@ impl<W: Write> ProcessTerminal<W> {
             event_rx: None,
             resize_task: None,
             query_size: default_query_size,
+            terminal_lost: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1341,12 +1356,12 @@ impl<W: Write> ProcessTerminal<W> {
     /// `write()` appends to the log (terminal.ts:454-463).
     fn write_direct(&mut self, data: &str) {
         if let Err(error) = self.out.write_all(data.as_bytes()) {
-            note_terminal_io_error(&error);
+            note_slot_error(&self.terminal_lost, &error);
         }
         // Rust's Stdout is line-buffered; escape sequences carry no newline,
         // so flush every write to match Node's immediate stdout writes.
         if let Err(error) = self.out.flush() {
-            note_terminal_io_error(&error);
+            note_slot_error(&self.terminal_lost, &error);
         }
     }
 }
@@ -1362,7 +1377,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
         if self.owns_raw_mode {
             self.was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
             if let Err(error) = crossterm::terminal::enable_raw_mode() {
-                note_terminal_io_error(&error);
+                note_slot_error(&self.terminal_lost, &error);
             }
         }
         self.started = true;
@@ -1460,7 +1475,7 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
                     crossterm::terminal::disable_raw_mode()
                 };
                 if let Err(error) = raw_result {
-                    note_terminal_io_error(&error);
+                    note_slot_error(&self.terminal_lost, &error);
                 }
             }
             self.started = false;
@@ -1558,6 +1573,13 @@ impl<W: Write + Send> Terminal for ProcessTerminal<W> {
             std::thread::sleep(time_left.min(idle));
         }
         self.input_handler = previous_handler;
+    }
+
+    fn take_terminal_lost_error(&mut self) -> Option<String> {
+        self.terminal_lost
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     fn write(&mut self, data: &str) {
@@ -3094,7 +3116,6 @@ mod tests {
     /// once for the interactive driver; other I/O errors are not.
     #[test]
     fn dead_terminal_io_errors_are_recorded_for_the_driver() {
-        let _ = take_terminal_lost_error();
         #[cfg(unix)]
         for code in [libc::EIO, libc::ENOTTY, libc::ENOTCONN, libc::EPIPE] {
             let error = io::Error::from_raw_os_error(code);
@@ -3116,13 +3137,15 @@ mod tests {
         }
         let mut terminal = ProcessTerminal::with_writer(FailingWriter);
         terminal.write("frame");
-        let message = take_terminal_lost_error().expect("recorded terminal error");
+        let message = terminal
+            .take_terminal_lost_error()
+            .expect("recorded terminal error");
         assert!(
             message.contains("EPIPE") || message.contains("broken pipe"),
             "{message}"
         );
         assert_eq!(
-            take_terminal_lost_error(),
+            terminal.take_terminal_lost_error(),
             None,
             "taking clears the recorded error"
         );

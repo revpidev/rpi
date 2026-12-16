@@ -295,6 +295,7 @@ async fn test_print_api_key_direct_output() {
 /// resolves providers whose auth comes from the environment or models.json,
 /// not only stored auth.json credentials.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // test env guard held across awaits
 async fn test_print_api_key_model_without_provider_uses_env_and_models_json_key() {
     struct EnvRestore(Option<std::ffi::OsString>);
     impl Drop for EnvRestore {

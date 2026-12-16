@@ -1738,6 +1738,7 @@ mod tests {
     /// unloaded cached thinking preservation, `context_length` fallback,
     /// model-kind ranks/labels and compare order.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // test env guard held across awaits
     async fn refresh_from_llama_base_url_parses_props_thinking_and_kinds() {
         let _env_guard = rpi_test_env::lock_env();
         let catalog = serde_json::json!({

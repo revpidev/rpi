@@ -534,6 +534,15 @@ impl TuiHandle {
     }
 
     /// Blocking event pump ([`TuiMainScreen::pump`] / [`TuiAltScreen::pump`]).
+    /// Take a dead-terminal I/O error observed by the live renderer's
+    /// terminal or the process-global stdin reader.
+    pub fn take_terminal_lost_error(&self) -> Option<String> {
+        match self.renderer_clone() {
+            RendererClone::Main(tui) => tui.take_terminal_lost_error(),
+            RendererClone::Alt(tui) => tui.take_terminal_lost_error(),
+        }
+    }
+
     pub fn pump(&self, timeout: Option<Duration>) -> bool {
         match self.renderer_clone() {
             RendererClone::Main(tui) => tui.pump(timeout),

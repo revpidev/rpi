@@ -8551,7 +8551,7 @@ impl InteractiveMode {
         self.is_shutting_down = true;
         // A terminal error observed outside the driver (main-loop writes,
         // signal paths) is recorded here so the restore path is skipped.
-        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+        if let Some(message) = self.ui.take_terminal_lost_error() {
             driver::record_terminal_lost(&self.ui_state, message);
         }
 
@@ -8571,7 +8571,7 @@ impl InteractiveMode {
             let _ = driver.join();
         }
 
-        if let Some(message) = rpi_tui::terminal::take_terminal_lost_error() {
+        if let Some(message) = self.ui.take_terminal_lost_error() {
             driver::record_terminal_lost(&self.ui_state, message);
         }
         let terminal_lost = lock(&self.ui_state.terminal_lost).is_some();
