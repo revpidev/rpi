@@ -362,7 +362,14 @@ pub const MAX_NESTED_CHILDREN: usize = 32;
 /// label?, mode, sessionId}]` (upstream `NestedRunSummary` subset rpi can
 /// fill from a status document).
 pub fn nested_children_for(root_run_id: &str) -> Vec<Value> {
-    let Ok(entries) = std::fs::read_dir(async_runs_dir()) else {
+    nested_children_in(&async_runs_dir(), root_run_id)
+}
+
+/// [`nested_children_for`] over an explicit runs directory (KI-31: the
+/// retention sweep and its tests share one directory seam instead of the
+/// process-global temp root).
+fn nested_children_in(runs_dir: &Path, root_run_id: &str) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
         return Vec::new();
     };
     let mut found: Vec<(String, Value)> = Vec::new();
@@ -422,13 +429,15 @@ pub fn nested_children_for(root_run_id: &str) -> Vec<Value> {
 
 /// R110-S22: whether any nested child of `root_run_id` (status documents
 /// carrying `rootRunId`) is still queued, running or paused.
-fn nested_children_active(root_run_id: &str) -> bool {
-    nested_children_for(root_run_id).iter().any(|child| {
-        matches!(
-            child["state"].as_str(),
-            Some(STATE_QUEUED) | Some(STATE_RUNNING) | Some(STATE_PAUSED)
-        )
-    })
+fn nested_children_active_in(runs_dir: &Path, root_run_id: &str) -> bool {
+    nested_children_in(runs_dir, root_run_id)
+        .iter()
+        .any(|child| {
+            matches!(
+                child["state"].as_str(),
+                Some(STATE_QUEUED) | Some(STATE_RUNNING) | Some(STATE_PAUSED)
+            )
+        })
 }
 
 /// V110-04 R110-S11: lineage of a run launched by a background child — the
@@ -3664,9 +3673,19 @@ pub fn reconcile_stale_runs() {
 /// launch folder is removed with its run. Best-effort: a failed removal is a
 /// warning, not a host exit.
 pub fn cleanup_expired_runs() {
+    let runs_dir = async_runs_dir();
+    let launches_dir = crate::paths::temp_root_dir().join("async-subagent-launches");
+    cleanup_expired_runs_in(&runs_dir, &launches_dir);
+}
+
+/// [`cleanup_expired_runs`] over explicit runs and launch directories. The
+/// process-global temp root is shared by every test in this binary; the
+/// retention tests drive this seam with an isolated sandbox so a concurrent
+/// sweep cannot observe or reclaim another test's runs (KI-31).
+fn cleanup_expired_runs_in(runs_dir: &Path, launches_dir: &Path) {
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
     let now = std::time::SystemTime::now();
-    let Ok(entries) = std::fs::read_dir(async_runs_dir()) else {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -3726,19 +3745,18 @@ pub fn cleanup_expired_runs() {
         // together with its nested children — but kept while any of them is
         // still running, queued or resumable (paused). The children are
         // judged by the same sweep on their own state and age.
-        if nested_children_active(&run_id) {
+        if nested_children_active_in(runs_dir, &run_id) {
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(&run_dir) {
             tracing::warn!(run_id = %run_id, error = %error, "failed to remove expired async run");
             continue;
         }
-        let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(&run_id));
+        let _ = std::fs::remove_dir_all(launches_dir.join(&run_id));
         crate::p1::supervisor::close_requests_for_run_with_kind(&run_id, "expired");
     }
     // Orphaned launch folders (run folder already gone): 30 days.
-    let launches = crate::paths::temp_root_dir().join("async-subagent-launches");
-    if let Ok(entries) = std::fs::read_dir(&launches) {
+    if let Ok(entries) = std::fs::read_dir(launches_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let age = entry
@@ -3754,7 +3772,7 @@ pub fn cleanup_expired_runs() {
                 // orphaned folders, otherwise a 31-day-old launch folder
                 // would delete the trusted record of a 90-day resumable run.
                 let run_id = entry.file_name().to_string_lossy().to_string();
-                if async_runs_dir().join(&run_id).exists() {
+                if runs_dir.join(&run_id).exists() {
                     continue;
                 }
                 let _ = std::fs::remove_dir_all(&path);
@@ -7430,6 +7448,51 @@ mod recovery_integration_tests {
 mod retention_tests {
     use super::*;
 
+    /// Isolated runs/launches directories for the retention sweep tests.
+    /// Every test gets its own sandbox so parallel test threads never share
+    /// the process-global `async_runs_dir()` (KI-31).
+    struct RetentionSandbox {
+        root: PathBuf,
+        runs_dir: PathBuf,
+        launches_dir: PathBuf,
+    }
+
+    impl RetentionSandbox {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "rpi-retention-{}-{label}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let runs_dir = root.join("runs");
+            let launches_dir = root.join("launches");
+            std::fs::create_dir_all(&runs_dir).unwrap();
+            std::fs::create_dir_all(&launches_dir).unwrap();
+            Self {
+                root,
+                runs_dir,
+                launches_dir,
+            }
+        }
+
+        fn launch_dir(&self, run_id: &str) -> PathBuf {
+            self.launches_dir.join(run_id)
+        }
+
+        fn cleanup(&self) {
+            cleanup_expired_runs_in(&self.runs_dir, &self.launches_dir);
+        }
+    }
+
+    impl Drop for RetentionSandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     fn backdate(path: &Path, days: u64) {
         let when =
             std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
@@ -7439,8 +7502,8 @@ mod retention_tests {
         file.set_modified(when).expect("set mtime");
     }
 
-    fn fake_run(run_id: &str, session_file: Option<&Path>, age_days: u64) {
-        let run_dir = async_runs_dir().join(run_id);
+    fn fake_run_in(runs_dir: &Path, run_id: &str, session_file: Option<&Path>, age_days: u64) {
+        let run_dir = runs_dir.join(run_id);
         std::fs::create_dir_all(&run_dir).unwrap();
         let status = json!({
             "runId": run_id,
@@ -7463,10 +7526,11 @@ mod retention_tests {
     /// child is still running or resumable, and while it is recent.
     #[test]
     fn retention_reclaims_finished_runs_with_their_children_and_keeps_live_ones() {
-        let pid = std::process::id();
+        let sandbox = RetentionSandbox::new("reclaims-finished");
+        let runs_dir = &sandbox.runs_dir;
         let write_run =
             |run_id: &str, mode: &str, state: &str, root: Option<&str>, age_days: u64| {
-                let run_dir = async_runs_dir().join(run_id);
+                let run_dir = runs_dir.join(run_id);
                 std::fs::create_dir_all(&run_dir).unwrap();
                 let mut status = json!({
                     "runId": run_id,
@@ -7484,133 +7548,112 @@ mod retention_tests {
             };
         // A finished parallel run (rpi's structured workflow) 31 days old with
         // a finished nested child: both reclaimed with the launch folder.
-        let done = format!("retention-wf-done-{pid}");
-        let done_child = format!("retention-wf-done-child-{pid}");
+        let done = "retention-wf-done".to_string();
+        let done_child = "retention-wf-done-child".to_string();
         write_run(&done, "parallel", "complete", None, 31);
         write_run(&done_child, "single", "complete", Some(&done), 31);
-        std::fs::create_dir_all(crate::recovery::launch_dir(&done)).unwrap();
+        std::fs::create_dir_all(sandbox.launch_dir(&done)).unwrap();
         // Same shape but a nested child still running: kept.
-        let live = format!("retention-wf-live-{pid}");
-        let live_child = format!("retention-wf-live-child-{pid}");
+        let live = "retention-wf-live".to_string();
+        let live_child = "retention-wf-live-child".to_string();
         write_run(&live, "parallel", "complete", None, 31);
         write_run(&live_child, "single", STATE_RUNNING, Some(&live), 31);
         // Same shape, nested child paused (resumable): kept.
-        let paused = format!("retention-wf-paused-{pid}");
-        let paused_child = format!("retention-wf-paused-child-{pid}");
+        let paused = "retention-wf-paused".to_string();
+        let paused_child = "retention-wf-paused-child".to_string();
         write_run(&paused, "parallel", "complete", None, 31);
         write_run(&paused_child, "single", STATE_PAUSED, Some(&paused), 31);
         // Recent finished run: kept.
-        let fresh = format!("retention-wf-fresh-{pid}");
-        let fresh_child = format!("retention-wf-fresh-child-{pid}");
+        let fresh = "retention-wf-fresh".to_string();
+        let fresh_child = "retention-wf-fresh-child".to_string();
         write_run(&fresh, "parallel", "complete", None, 10);
         write_run(&fresh_child, "single", "complete", Some(&fresh), 10);
 
-        cleanup_expired_runs();
+        sandbox.cleanup();
 
+        assert!(!runs_dir.join(&done).exists(), "finished run reclaimed");
         assert!(
-            !async_runs_dir().join(&done).exists(),
-            "finished run reclaimed"
-        );
-        assert!(
-            !async_runs_dir().join(&done_child).exists(),
+            !runs_dir.join(&done_child).exists(),
             "finished child reclaimed"
         );
         assert!(
-            !crate::recovery::launch_dir(&done).exists(),
+            !sandbox.launch_dir(&done).exists(),
             "launch folder reclaimed"
         );
+        assert!(runs_dir.join(&live).exists(), "kept while a child runs");
+        assert!(runs_dir.join(&live_child).exists());
         assert!(
-            async_runs_dir().join(&live).exists(),
-            "kept while a child runs"
-        );
-        assert!(async_runs_dir().join(&live_child).exists());
-        assert!(
-            async_runs_dir().join(&paused).exists(),
+            runs_dir.join(&paused).exists(),
             "kept while a child is resumable"
         );
-        assert!(async_runs_dir().join(&paused_child).exists());
-        assert!(async_runs_dir().join(&fresh).exists(), "recent run kept");
-        assert!(async_runs_dir().join(&fresh_child).exists());
-        for id in [
-            live.clone(),
-            live_child,
-            paused.clone(),
-            paused_child,
-            fresh,
-            fresh_child,
-        ] {
-            let _ = std::fs::remove_dir_all(async_runs_dir().join(id));
-        }
+        assert!(runs_dir.join(&paused_child).exists());
+        assert!(runs_dir.join(&fresh).exists(), "recent run kept");
+        assert!(runs_dir.join(&fresh_child).exists());
     }
 
     #[test]
     fn retention_uses_30_days_or_90_when_the_session_survives() {
-        let base = std::env::temp_dir().join(format!("rpi-retention-{}", std::process::id()));
+        let sandbox = RetentionSandbox::new("session-window");
+        let runs_dir = &sandbox.runs_dir;
+        let base = sandbox.root.join("sessions");
         std::fs::create_dir_all(&base).unwrap();
         let session = base.join("child.jsonl");
         std::fs::write(&session, "{}").unwrap();
 
-        let kept_run = format!("retention-keep-{}", std::process::id());
-        fake_run(&kept_run, Some(&session), 40);
-        let old_run = format!("retention-old-{}", std::process::id());
-        fake_run(&old_run, Some(&session), 91);
-        let no_session_run = format!("retention-nosession-{}", std::process::id());
-        fake_run(&no_session_run, None, 31);
-        let fresh_run = format!("retention-fresh-{}", std::process::id());
-        fake_run(&fresh_run, None, 29);
+        let kept_run = "retention-keep".to_string();
+        fake_run_in(runs_dir, &kept_run, Some(&session), 40);
+        let old_run = "retention-old".to_string();
+        fake_run_in(runs_dir, &old_run, Some(&session), 91);
+        let no_session_run = "retention-nosession".to_string();
+        fake_run_in(runs_dir, &no_session_run, None, 31);
+        let fresh_run = "retention-fresh".to_string();
+        fake_run_in(runs_dir, &fresh_run, None, 29);
 
-        cleanup_expired_runs();
+        sandbox.cleanup();
 
         assert!(
-            async_runs_dir().join(&kept_run).is_dir(),
+            runs_dir.join(&kept_run).is_dir(),
             "40-day run with a live session is kept"
         );
+        assert!(!runs_dir.join(&old_run).is_dir(), "91-day run is removed");
         assert!(
-            !async_runs_dir().join(&old_run).is_dir(),
-            "91-day run is removed"
-        );
-        assert!(
-            !async_runs_dir().join(&no_session_run).is_dir(),
+            !runs_dir.join(&no_session_run).is_dir(),
             "31-day run without a session is removed"
         );
-        assert!(
-            async_runs_dir().join(&fresh_run).is_dir(),
-            "29-day run is kept"
-        );
+        assert!(runs_dir.join(&fresh_run).is_dir(), "29-day run is kept");
 
         // The orphaned-launch-folder sweep must not delete the trusted record
         // of a run whose run folder is still retained (V19-03 S09/S42).
-        let kept_launch = crate::recovery::launch_dir(&kept_run);
+        let kept_launch = sandbox.launch_dir(&kept_run);
         std::fs::create_dir_all(&kept_launch).unwrap();
         let kept_record = kept_launch.join("recovery.json");
         std::fs::write(&kept_record, "{}").unwrap();
         backdate(&kept_record, 40);
         backdate(&kept_launch, 40);
 
-        let paused_run = format!("retention-paused-{}", std::process::id());
-        fake_run(&paused_run, None, 40);
-        let paused_status = async_runs_dir().join(&paused_run).join("status.json");
+        let paused_run = "retention-paused".to_string();
+        fake_run_in(runs_dir, &paused_run, None, 40);
+        let paused_status = runs_dir.join(&paused_run).join("status.json");
         let mut paused: Value =
             serde_json::from_str(&std::fs::read_to_string(&paused_status).unwrap()).unwrap();
         paused["state"] = json!("paused");
         std::fs::write(&paused_status, serde_json::to_string(&paused).unwrap()).unwrap();
         backdate(&paused_status, 40);
-        let paused_launch = crate::recovery::launch_dir(&paused_run);
+        let paused_launch = sandbox.launch_dir(&paused_run);
         std::fs::create_dir_all(&paused_launch).unwrap();
         let paused_record = paused_launch.join("recovery.json");
         std::fs::write(&paused_record, "{}").unwrap();
         backdate(&paused_record, 40);
         backdate(&paused_launch, 40);
 
-        let orphan_launch =
-            crate::recovery::launch_dir(&format!("retention-orphan-{}", std::process::id()));
+        let orphan_launch = sandbox.launch_dir("retention-orphan");
         std::fs::create_dir_all(&orphan_launch).unwrap();
         let orphan_record = orphan_launch.join("recovery.json");
         std::fs::write(&orphan_record, "{}").unwrap();
         backdate(&orphan_record, 31);
         backdate(&orphan_launch, 31);
 
-        cleanup_expired_runs();
+        sandbox.cleanup();
 
         assert!(
             kept_record.is_file(),
@@ -7624,11 +7667,5 @@ mod retention_tests {
             !orphan_launch.exists(),
             "a 31-day launch folder without a run folder is removed"
         );
-
-        for run in [&kept_run, &fresh_run, &paused_run] {
-            let _ = std::fs::remove_dir_all(async_runs_dir().join(run));
-            let _ = std::fs::remove_dir_all(crate::recovery::launch_dir(run));
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
