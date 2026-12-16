@@ -364,6 +364,8 @@ struct Fixture {
     session: rpi::core::agent_session::AgentSession,
     bridge: Arc<ScriptedBridge>,
     sandbox: Sandbox,
+    faux: Arc<FauxProvider>,
+    ai_provider: Arc<FauxAiProvider>,
 }
 
 async fn build_model_runtime(
@@ -371,21 +373,37 @@ async fn build_model_runtime(
     steps: Vec<FauxResponseStep>,
 ) -> (
     Arc<rpi::core::model_runtime::ModelRuntime>,
+    Arc<FauxProvider>,
+    Arc<FauxAiProvider>,
     rpi_ai::types::Model,
 ) {
     let provider = FauxProvider::new(FauxProviderOptions {
-        models: Some(vec![FauxModelDefinition {
-            id: "faux-1".to_owned(),
-            name: None,
-            reasoning: None,
-            input: None,
-            input_limits: None,
-            cost: None,
-            context_window: Some(200_000),
-            max_tokens: Some(8192),
-            rank: None,
-            label: None,
-        }]),
+        models: Some(vec![
+            FauxModelDefinition {
+                id: "faux-1".to_owned(),
+                name: Some("Faux One".to_owned()),
+                reasoning: None,
+                input: None,
+                input_limits: None,
+                cost: None,
+                context_window: Some(200_000),
+                max_tokens: Some(8192),
+                rank: None,
+                label: None,
+            },
+            FauxModelDefinition {
+                id: "faux-2".to_owned(),
+                name: Some("Faux Two".to_owned()),
+                reasoning: None,
+                input: None,
+                input_limits: None,
+                cost: None,
+                context_window: Some(200_000),
+                max_tokens: Some(8192),
+                rank: None,
+                label: None,
+            },
+        ]),
         ..Default::default()
     });
     provider.set_responses(steps);
@@ -401,11 +419,12 @@ async fn build_model_runtime(
         },
     )
     .await;
+    let ai_provider = Arc::new(FauxAiProvider::new(provider.clone()));
     runtime
-        .register_native_provider(Arc::new(FauxAiProvider::new(provider)))
+        .register_native_provider(ai_provider.clone())
         .await
         .expect("register faux provider");
-    (runtime, model)
+    (runtime, provider, ai_provider, model)
 }
 
 /// Boot the host with the real plugin and a real file-backed session.
@@ -442,7 +461,8 @@ async fn boot(
         rpi_ext_host::types::ExtensionMode::Tui,
     );
 
-    let (model_runtime, model) = build_model_runtime(&sandbox.agent_dir(), steps).await;
+    let (model_runtime, faux, ai_provider, model) =
+        build_model_runtime(&sandbox.agent_dir(), steps).await;
     let services = rpi::core::agent_session_services::create_agent_session_services(
         rpi::core::agent_session_services::CreateAgentSessionServicesOptions {
             cwd: sandbox.cwd(),
@@ -488,6 +508,8 @@ async fn boot(
         session,
         bridge,
         sandbox,
+        faux,
+        ai_provider,
     }
 }
 
@@ -688,6 +710,72 @@ async fn plan_toggle_hides_and_restores_the_boundary() {
     assert!(
         !fixture.bridge.widget_present("plan-mode-hint"),
         "the hint widget is removed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// V111-07 R3-E03 — plan mode keeps the live `<model>` section after a switch
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_mode_keeps_the_live_model_section_after_a_switch() {
+    if plugin_path().is_none() {
+        return;
+    }
+    let sandbox = Sandbox::new("model-switch");
+    let _env = EnvGuard::acquire(&sandbox.home());
+    let fixture = boot(sandbox, Vec::new(), vec![text_step("done")], true).await;
+    let session = &fixture.session;
+
+    // Enter Plan mode while model A is active.
+    enter_plan(&fixture).await;
+    let before = session.system_prompt();
+    assert!(
+        before.contains(
+            "<model>\nYou are powered by the model Faux One (id: faux-1, provider: faux)."
+        ),
+        "{before}"
+    );
+
+    // Switch to model B; the plan-mode `before_agent_start` handler must
+    // keep the host's live `model` option instead of replacing it.
+    let model_b = fixture.faux.get_model(Some("faux-2")).expect("faux-2");
+    session.set_model(model_b).await.expect("set_model");
+    let after = session.system_prompt();
+    assert!(
+        after.contains(
+            "<model>\nYou are powered by the model Faux Two (id: faux-2, provider: faux)."
+        ),
+        "{after}"
+    );
+
+    // Trigger a turn and inspect the actual request context sent to the
+    // provider: the system message must carry model B's `<model>` section.
+    turn(session, "check the model").await;
+    let contexts = fixture
+        .ai_provider
+        .contexts_seen()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let context = contexts.last().expect("provider request");
+    let serialized = serde_json::to_string(&context.messages).expect("serialize context");
+    assert!(
+        serialized.contains(
+            "<model>\\nYou are powered by the model Faux Two (id: faux-2, provider: faux)."
+        ),
+        "provider request system prompt must carry model B: {serialized}"
+    );
+    assert!(
+        !serialized.contains(
+            "<model>\\nYou are powered by the model Faux One (id: faux-1, provider: faux)."
+        ),
+        "stale model A section leaked into the provider request: {serialized}"
+    );
+    assert_eq!(
+        session.permission_mode(),
+        rpi::core::permission_mode::PermissionMode::Plan,
+        "the turn stays in Plan mode"
     );
 }
 
