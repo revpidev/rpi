@@ -2814,6 +2814,16 @@ impl InteractiveUi {
         // Re-install both keybinding globals (re-reads the config file,
         // keybindings.ts:354-357).
         install_global_keybindings();
+        // An invalid keybindings.json warns and the manager already reset to
+        // defaults (interactive-mode.ts:6865 @ 23b38e60).
+        if let Some(error) = crate::core::keybindings::get_keybindings()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_load_error()
+            .map(str::to_owned)
+        {
+            self.show_warning(&error);
+        }
         // Extension-command conflicts with built-ins
         // (interactive-mode.ts:710-723; upstream folds the diagnostics into
         // the loaded-resources block at :1944). The registered-command list

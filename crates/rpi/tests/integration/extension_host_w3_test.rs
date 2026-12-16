@@ -1148,6 +1148,67 @@ async fn w3_exec_runs_command_and_reports_timeout() {
 }
 
 // ---------------------------------------------------------------------------
+// V111-04 R2-B17: getAllTools().outputSchema serialization
+// ---------------------------------------------------------------------------
+
+/// A tool registered with an `outputSchema` exposes the same JSON schema
+/// through `pi.getAllTools()` (agent-session.ts:1465-1476 @ 23b38e60).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_get_all_tools_serializes_output_schema() {
+    let (host, slot) = host_with_api(Vec::new()).await;
+    let _fixture = session_fixture(Vec::new(), host, FauxProviderOptions::default()).await;
+    let api = slot_api(&slot);
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"]
+    });
+    api.register_tool(rpi_ext_host::types::ToolDefinition {
+        name: "structured".to_owned(),
+        label: "structured".to_owned(),
+        description: "structured tool".to_owned(),
+        prompt_snippet: None,
+        prompt_guidelines: None,
+        parameters: json!({"type": "object"}),
+        constrained_sampling: None,
+        render_shell: None,
+        prepare_arguments: None,
+        execution_mode: None,
+        execute: Arc::new(|_req, _ctx| {
+            Box::pin(async { Ok(rpi_agent::types::AgentToolResult::default()) })
+        }),
+        render_call: None,
+        render_result: None,
+        exposure: Default::default(),
+        namespace: None,
+        annotations: None,
+        output_schema: Some(schema.clone()),
+        default_active: None,
+        prepare_loadout: None,
+        reaches_tools: None,
+    })
+    .expect("register structured tool");
+    let all = api.get_all_tools().expect("getAllTools");
+    let tool = all
+        .iter()
+        .find(|tool| tool["name"] == "structured")
+        .expect("registered tool listed");
+    assert_eq!(tool["outputSchema"], schema);
+    // A tool without an outputSchema serializes it as null.
+    register_tool(
+        &api,
+        "plain",
+        Arc::new(|_req, _ctx| Box::pin(async { Ok(rpi_agent::types::AgentToolResult::default()) })),
+    );
+    let all = api.get_all_tools().expect("getAllTools");
+    let plain = all
+        .iter()
+        .find(|tool| tool["name"] == "plain")
+        .expect("plain tool listed");
+    assert_eq!(plain["outputSchema"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------
 // V111-04 R2-B05: pi.appendUsage() (native carrier)
 // ---------------------------------------------------------------------------
 

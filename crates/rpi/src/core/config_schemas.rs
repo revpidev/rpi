@@ -793,6 +793,15 @@ mod tests {
         );
     }
 
+    /// V111-04 R2-B18: the legacy `radiusIntroShown` key (from the upstream
+    /// 3D intro that v1.10.0 disabled) is tolerated as an unknown top-level
+    /// settings key rather than rejected.
+    #[test]
+    fn settings_schema_tolerates_legacy_radius_intro_shown() {
+        let document = serde_json::json!({"radiusIntroShown": true});
+        validate_settings_document(&document).expect("unknown legacy key accepted");
+    }
+
     #[test]
     fn settings_schema_contains_rpi_own_typed_keys() {
         let schema = settings_schema();

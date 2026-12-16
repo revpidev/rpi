@@ -44,14 +44,7 @@ fn file_mutexes() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
 /// 3. If canonicalize fails with `ENOENT` or `ENOTDIR` (or any other error),
 ///    fall back to the resolved path.
 fn get_mutation_queue_key(file_path: &Path) -> PathBuf {
-    // std::path::absolute resolves relative paths against the process cwd and
-    // normalises `.`/`..` components (equivalent to Node path.resolve).
-    let resolved = std::path::absolute(file_path).unwrap_or_else(|_| file_path.to_path_buf());
-
-    match std::fs::canonicalize(&resolved) {
-        Ok(canonical) => canonical,
-        Err(_) => resolved, // ENOENT, ENOTDIR, or any other → use resolved path
-    }
+    crate::tools::path_utils::canonical_path_key(file_path)
 }
 
 /// Serialize file mutation operations targeting the same file.

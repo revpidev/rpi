@@ -820,3 +820,48 @@ fn test_builtin_package_slice_resolve_includes_builtins() {
         ]
     );
 }
+
+// ---- V111-04 R2-B13: project autoload:false deltas are skipped ----
+
+#[test]
+fn test_update_and_check_skip_project_autoload_false_delta() {
+    let dirs = TestDirs::new();
+    write_installed_npm(&dirs, "foo", "1.0.0");
+    let runner = FakeRunner::new(|request| {
+        if request.args.first().map(String::as_str) == Some("view") {
+            return Ok(r#""1.1.0""#.to_string());
+        }
+        Ok(String::new())
+    });
+    let mut manager = manager(&dirs, runner.clone());
+    manager
+        .settings_manager
+        .set_packages(vec![PackageSource::Source("npm:foo".to_string())]);
+    manager
+        .settings_manager
+        .set_project_packages(vec![PackageSource::Filtered(PackageSourceFilter {
+            source: "npm:foo".to_string(),
+            autoload: Some(false),
+            ..Default::default()
+        })])
+        .expect("project packages");
+
+    let sources = manager.collect_update_sources(None).expect("sources");
+    assert_eq!(sources.len(), 1, "only the user entry updates: {sources:?}");
+    assert_eq!(sources[0].scope, SourceScope::User);
+    assert_eq!(sources[0].source, "npm:foo");
+
+    // Explicitly naming the package still matches (the project delta is
+    // recognized, not "no matching package").
+    let matched = manager
+        .collect_update_sources(Some("npm:foo"))
+        .expect("matched");
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].scope, SourceScope::User);
+
+    // checkForAvailableUpdates checks the user install once, not the delta.
+    let updates = manager.check_for_available_updates().expect("updates");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].source, "npm:foo");
+    assert_eq!(updates[0].scope, SourceScope::User);
+}

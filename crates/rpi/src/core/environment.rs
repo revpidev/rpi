@@ -98,6 +98,43 @@ pub fn package_dir_override() -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
+// WSL detection (utils/wsl.ts:1-22 @ 23b38e60)
+// ---------------------------------------------------------------------------
+
+/// `isWSL` (utils/wsl.ts:10-22 @ 23b38e60): Linux only; the WSL variables are
+/// set by shells started through `wsl.exe`, and the kernel release is the
+/// fallback for processes started by a systemd service.
+pub fn is_wsl() -> bool {
+    is_wsl_with(
+        cfg!(target_os = "linux"),
+        |key| std::env::var(key).is_ok_and(|value| !value.is_empty()),
+        || std::fs::read_to_string("/proc/version").ok(),
+    )
+}
+
+/// Test seam for [`is_wsl`]: injected platform, environment predicate and
+/// `/proc/version` reader.
+pub fn is_wsl_with(
+    is_linux: bool,
+    truthy: impl Fn(&str) -> bool,
+    proc_version: impl FnOnce() -> Option<String>,
+) -> bool {
+    if !is_linux {
+        return false;
+    }
+    if truthy("WSL_DISTRO_NAME") || truthy("WSL_INTEROP") || truthy("WSLENV") {
+        return true;
+    }
+    match proc_version() {
+        Some(release) => {
+            let lowered = release.to_lowercase();
+            lowered.contains("microsoft") || lowered.contains("wsl")
+        }
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Offline / version check (main.ts:95,476-479; utils/version-check.ts:71)
 // ---------------------------------------------------------------------------
 
@@ -556,5 +593,30 @@ mod tests {
             package_dir_override(),
             Some(PathBuf::from("/nix/store/abc-rpi"))
         );
+    }
+
+    // V111-04 R2-B14: shared WSL detection (wsl.ts:10-22 @ 23b38e60).
+    #[test]
+    fn is_wsl_uses_env_then_proc_version_on_linux_only() {
+        let none = |_: &str| false;
+        assert!(is_wsl_with(true, |key| key == "WSL_DISTRO_NAME", || None));
+        assert!(is_wsl_with(true, |key| key == "WSL_INTEROP", || None));
+        assert!(is_wsl_with(true, |key| key == "WSLENV", || None));
+        assert!(is_wsl_with(true, none, || {
+            Some("Linux version 6.6.0-microsoft-standard-WSL2".to_owned())
+        }));
+        assert!(is_wsl_with(true, none, || {
+            Some("Linux version 5.15.0-wsl".to_owned())
+        }));
+        assert!(!is_wsl_with(true, none, || {
+            Some("Linux version 6.8.0-generic".to_owned())
+        }));
+        assert!(!is_wsl_with(true, none, || None));
+        // Non-Linux platforms are never WSL, even with the variables set.
+        assert!(!is_wsl_with(
+            false,
+            |_| true,
+            || { Some("microsoft".to_owned()) }
+        ));
     }
 }

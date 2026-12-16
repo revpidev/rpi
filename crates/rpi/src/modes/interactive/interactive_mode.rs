@@ -7675,6 +7675,16 @@ impl InteractiveMode {
             self.ui_state.show_warning(&message);
         }
         self.show_startup_diagnostics();
+        // `keybindings.getLoadError()` (interactive-mode.ts:1367 @ 23b38e60):
+        // an invalid keybindings.json warns and falls back to defaults.
+        if let Some(error) = crate::core::keybindings::get_keybindings()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_load_error()
+            .map(str::to_owned)
+        {
+            self.ui_state.show_warning(&error);
+        }
 
         // Main interactive loop (interactive-mode.ts:910-919).
         loop {

@@ -291,6 +291,70 @@ async fn test_print_api_key_direct_output() {
     assert_eq!(credential, "sk-direct-output-key");
 }
 
+/// V111-04 R2-B15 (#12667): `print-api-key --model` without `--provider`
+/// resolves providers whose auth comes from the environment or models.json,
+/// not only stored auth.json credentials.
+#[tokio::test]
+async fn test_print_api_key_model_without_provider_uses_env_and_models_json_key() {
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => rpi_test_env::set_var("OPENAI_API_KEY", value),
+                None => rpi_test_env::remove_var("OPENAI_API_KEY"),
+            }
+        }
+    }
+
+    let _guard = rpi_test_env::lock_env();
+    let _restore = EnvRestore(std::env::var_os("OPENAI_API_KEY"));
+    rpi_test_env::set_var("OPENAI_API_KEY", "sk-env-print-key");
+    let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::in_memory(HashMap::new()));
+    let model_runtime = create_auth_check_model_runtime(store).await;
+    let _ = model_runtime
+        .get_available(None)
+        .await
+        .expect("availability");
+    let args = args_from(&["--model", "gpt-6.2-sol"]);
+    let credential =
+        resolve_credential_for_print(&args, &model_runtime, AuthCommandKind::ApiKey, None)
+            .await
+            .expect("env key resolves with --model and no --provider");
+    assert_eq!(credential, "sk-env-print-key");
+
+    // models.json `apiKey` (no stored credential, no env): resolved too.
+    rpi_test_env::remove_var("OPENAI_API_KEY");
+    let tmp = TempDir::new();
+    let agent_dir = tmp.root.join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let models_path = agent_dir.join("models.json");
+    std::fs::write(
+        &models_path,
+        r#"{"providers": {"openai": {"apiKey": "sk-models-json-key"}}}"#,
+    )
+    .expect("models.json");
+    let store: Arc<dyn CredentialStore> = Arc::new(FileCredentialStore::in_memory(HashMap::new()));
+    let model_runtime = rpi::core::model_runtime::ModelRuntime::create(
+        rpi::core::model_runtime::CreateModelRuntimeOptions {
+            credentials: Some(store),
+            auth_path: Some(agent_dir.join("auth.json")),
+            models_path: rpi::core::model_runtime::ModelsPathInput::Path(models_path),
+            allow_model_network: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _ = model_runtime
+        .get_available(None)
+        .await
+        .expect("availability");
+    let credential =
+        resolve_credential_for_print(&args, &model_runtime, AuthCommandKind::ApiKey, None)
+            .await
+            .expect("models.json key resolves with --model and no --provider");
+    assert_eq!(credential, "sk-models-json-key");
+}
+
 #[tokio::test]
 async fn test_print_api_key_no_credential_error_message_no_leak() {
     // G4 red line: when no credential is configured, the error message must

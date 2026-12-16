@@ -353,11 +353,53 @@ pub fn discover_extensions_in_dir(dir: &Path) -> Vec<PathBuf> {
     discovered
 }
 
-/// Canonical path for dedupe (`path.resolve` + `seen` set,
-/// loader.ts:684-692): canonicalize when possible, else fall back to the
-/// absolute-ish input so missing paths still dedupe consistently.
+/// `getResourcePathKey` (source-info.ts:46-48 @ 23b38e60): canonical path
+/// key for dedupe and the module cache — canonicalize when possible, fall
+/// back to the lexically resolved absolute path for missing paths, and
+/// case-fold on Windows (`getPathComparisonKey`). Synthetic paths stay as-is.
 pub(crate) fn canonical_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canonical_key_for(path, cfg!(windows))
+}
+
+/// [`canonical_key`] with an explicit Windows case-folding flag (test seam).
+pub(crate) fn canonical_key_for(path: &Path, windows_case_insensitive: bool) -> PathBuf {
+    if is_synthetic_path(&path.to_string_lossy()) {
+        return path.to_path_buf();
+    }
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        // Lexical `.`/`..` cleanup without touching the filesystem.
+        let mut cleaned = PathBuf::new();
+        for component in absolute.components() {
+            use std::path::Component;
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(cleaned.components().next_back(), Some(Component::Normal(_))) {
+                        cleaned.pop();
+                    } else if !matches!(
+                        cleaned.components().next_back(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    ) {
+                        cleaned.push("..");
+                    }
+                }
+                other => cleaned.push(other.as_os_str()),
+            }
+        }
+        cleaned
+    });
+    if windows_case_insensitive {
+        PathBuf::from(key.to_string_lossy().to_lowercase())
+    } else {
+        key
+    }
 }
 
 // ============================================================================
@@ -979,4 +1021,44 @@ fn wasm_capabilities_for(
         }
     }
     Ok(capabilities)
+}
+
+#[cfg(test)]
+mod canonical_key_tests {
+    use super::*;
+
+    /// V111-04 R2-B11: synthetic paths stay verbatim, existing paths follow
+    /// symlinks, missing paths use the lexical absolute key, and Windows
+    /// case-folds the comparison key.
+    #[test]
+    fn canonical_key_dedupes_symlinks_and_folds_windows_case() {
+        assert_eq!(
+            canonical_key_for(Path::new("builtin:mcp"), false),
+            PathBuf::from("builtin:mcp")
+        );
+        let root =
+            std::env::temp_dir().join(format!("rpi-loader-canonical-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let target = root.join("target.json");
+        std::fs::write(&target, "{}").expect("write");
+        let alias = root.join("alias.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+        #[cfg(not(unix))]
+        std::fs::write(&alias, "{}").expect("copy");
+        assert_eq!(
+            canonical_key_for(&target, false),
+            canonical_key_for(&alias, false)
+        );
+        assert_eq!(
+            canonical_key_for(&root.join("sub/../missing"), false),
+            canonical_key_for(&root.join("missing"), false)
+        );
+        assert_eq!(
+            canonical_key_for(&root.join("Case.TXT"), true),
+            canonical_key_for(&root.join("case.txt"), true)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

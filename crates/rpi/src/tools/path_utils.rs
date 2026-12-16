@@ -200,13 +200,19 @@ pub fn resolve_path(input: &str, base_dir: &Path) -> PathBuf {
 /// back to the lexically resolved path, case-folded on Windows. Use only for
 /// comparison, never for display or filesystem access.
 pub fn canonical_path_key(path: &Path) -> PathBuf {
+    canonical_path_key_for(path, cfg!(windows))
+}
+
+/// [`canonical_path_key`] with an explicit Windows case-folding flag (test
+/// seam for the cross-platform key logic).
+pub fn canonical_path_key_for(path: &Path, windows_case_insensitive: bool) -> PathBuf {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| {
         resolve_path(
             &path.to_string_lossy(),
             &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         )
     });
-    if cfg!(windows) {
+    if windows_case_insensitive {
         PathBuf::from(key.to_string_lossy().to_lowercase())
     } else {
         key
@@ -538,6 +544,40 @@ mod tests {
         assert_eq!(
             file_url_to_path("file:///path%20with%20spaces.txt"),
             "/path with spaces.txt"
+        );
+    }
+
+    /// V111-04 R2-B11: the comparison key follows symlinks when the path
+    /// exists and falls back to the lexically resolved path when it does not.
+    #[test]
+    fn canonical_path_key_follows_symlinks_and_falls_back_lexically() {
+        let tmp = TempDir::new();
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, "x").expect("write");
+        let alias = tmp.path().join("alias.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &alias).expect("symlink");
+        #[cfg(not(unix))]
+        std::fs::write(&alias, "x").expect("copy");
+        assert_eq!(
+            canonical_path_key(&target),
+            canonical_path_key(&alias),
+            "symlink alias shares the target key"
+        );
+        let missing = tmp.path().join("sub/../missing.txt");
+        assert_eq!(
+            canonical_path_key(&missing),
+            canonical_path_key(&tmp.path().join("missing.txt")),
+            "missing paths fall back to the lexical key"
+        );
+        // Windows folds case: C:\Temp\Demo and C:\Temp\demo compare equal.
+        assert_eq!(
+            canonical_path_key_for(Path::new(r"C:\Temp\Demo\File.TXT"), true),
+            canonical_path_key_for(Path::new(r"C:\Temp\demo\file.txt"), true)
+        );
+        assert_ne!(
+            canonical_path_key_for(Path::new("/tmp/Demo/File"), false),
+            canonical_path_key_for(Path::new("/tmp/demo/file"), false)
         );
     }
 }

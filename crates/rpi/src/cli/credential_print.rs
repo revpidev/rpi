@@ -76,7 +76,9 @@ pub async fn resolve_credential_for_print(
             .expect("validated: at least one of provider/model is Some");
         for provider in model_runtime.get_providers() {
             let provider_id = provider.id().to_owned();
-            if !credential_type_map.contains_key(&provider_id) {
+            if !credential_type_map.contains_key(&provider_id)
+                && !model_runtime.has_configured_auth(&provider_id)
+            {
                 continue;
             }
             let resolved = resolve_cli_model(ResolveCliModelOptions {

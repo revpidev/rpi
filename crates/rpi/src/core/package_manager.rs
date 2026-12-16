@@ -3559,25 +3559,47 @@ impl DefaultPackageManager {
         let identity = source.map(|source| self.get_package_identity(source, None));
         let mut matched = false;
         let mut update_sources: Vec<ConfiguredUpdateSource> = Vec::new();
+        let user_sources: Vec<(PackageSource, SourceScope)> = Self::packages_of(&global_settings)
+            .into_iter()
+            .map(|pkg| (pkg, SourceScope::User))
+            .collect();
 
-        for (settings, scope) in [
-            (&global_settings, SourceScope::User),
-            (&project_settings, SourceScope::Project),
-        ] {
-            for pkg in Self::packages_of(settings) {
-                let source_str = Self::package_source_string(&pkg);
-                if let Some(identity) = &identity
-                    && &self.get_package_identity(source_str, Some(scope)) != identity
-                {
-                    continue;
-                }
-                matched = true;
-                update_sources.push(ConfiguredUpdateSource {
-                    source: source_str.to_string(),
-                    scope,
-                    tracked: true,
-                });
+        for pkg in Self::packages_of(&global_settings) {
+            let source_str = Self::package_source_string(&pkg);
+            if let Some(identity) = &identity
+                && &self.get_package_identity(source_str, Some(SourceScope::User)) != identity
+            {
+                continue;
             }
+            matched = true;
+            update_sources.push(ConfiguredUpdateSource {
+                source: source_str.to_string(),
+                scope: SourceScope::User,
+                tracked: true,
+            });
+        }
+        for pkg in Self::packages_of(&project_settings) {
+            let source_str = Self::package_source_string(&pkg);
+            if let Some(identity) = &identity
+                && &self.get_package_identity(source_str, Some(SourceScope::Project)) != identity
+            {
+                continue;
+            }
+            matched = true;
+            // A filtering delta over a user package loads from the user
+            // install, which is updated above (package-manager.ts:1211-1213
+            // @ 23b38e60).
+            if self
+                .find_autoload_delta_base(&pkg, SourceScope::Project, &user_sources)
+                .is_some()
+            {
+                continue;
+            }
+            update_sources.push(ConfiguredUpdateSource {
+                source: source_str.to_string(),
+                scope: SourceScope::Project,
+                tracked: true,
+            });
         }
 
         // Untracked installs join the batch (deduped by identity against
@@ -4222,7 +4244,12 @@ impl DefaultPackageManager {
         // filter is upstream parity (package-manager.ts:1191-1195).
         let mut checks: Vec<(String, SourceScope)> = package_sources
             .iter()
-            .filter(|(_, scope)| *scope != SourceScope::Temporary)
+            .filter(|(pkg, scope)| {
+                *scope != SourceScope::Temporary
+                    && self
+                        .find_autoload_delta_base(pkg, *scope, &package_sources)
+                        .is_none()
+            })
             .map(|(pkg, scope)| (Self::package_source_string(pkg).to_string(), *scope))
             .collect();
         for discovered in self.discover_installed_extension_sources() {

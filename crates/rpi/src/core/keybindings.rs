@@ -591,14 +591,9 @@ pub fn use_windows_keybindings(is_windows: bool, is_linux: bool, wsl_env: Option
 }
 
 fn production_use_windows_keybindings() -> bool {
-    use_windows_keybindings(
-        cfg!(target_os = "windows"),
-        cfg!(target_os = "linux"),
-        std::env::var("WSL_DISTRO_NAME")
-            .or_else(|_| std::env::var("WSL_INTEROP"))
-            .ok()
-            .as_deref(),
-    )
+    // `useWindowsKeybindings()` (keybindings.ts:17-22 @ 23b38e60): win32 or
+    // WSL (shared `is_wsl`, including the `/proc/version` fallback).
+    cfg!(target_os = "windows") || crate::core::environment::is_wsl()
 }
 
 fn app_suspend_default() -> KeyBindingValue {
@@ -865,29 +860,64 @@ fn order_keybindings_config(
 // Config loading (keybindings.ts:329-367)
 // ===========================================================================
 
-/// Read and parse the raw JSON config from disk (keybindings.ts:329-338).
-///
-/// Returns `None` if the file does not exist or contains invalid JSON / a
-/// non-object.
-fn load_raw_config(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+enum RawConfigLoad {
+    Missing,
+    Config(serde_json::Map<String, serde_json::Value>),
+    Error(String),
+}
+
+/// Read and parse the raw JSON config from disk (`loadRawConfig`,
+/// keybindings.ts:322-338 @ 23b38e60): missing file = no error; a read/parse
+/// error, a non-object document or a schema violation is reported.
+fn load_raw_config(path: &Path) -> RawConfigLoad {
     if !path.exists() {
-        return None;
+        return RawConfigLoad::Missing;
     }
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => return RawConfigLoad::Error(error.to_string()),
+    };
     // #8337: BOM stripped before parse (keybindings.ts:363).
     let parsed: serde_json::Value =
-        serde_json::from_str(crate::tools::edit_diff::strip_bom(&content).1.as_str()).ok()?;
-    crate::core::config_schemas::validate_keybindings_document(&parsed).ok()?;
-    parsed.as_object().cloned()
+        match serde_json::from_str(crate::tools::edit_diff::strip_bom(&content).1.as_str()) {
+            Ok(parsed) => parsed,
+            Err(error) => return RawConfigLoad::Error(error.to_string()),
+        };
+    if !parsed.is_object() {
+        return RawConfigLoad::Error("expected a JSON object".to_owned());
+    }
+    if let Err(error) = crate::core::config_schemas::validate_keybindings_document(&parsed) {
+        return RawConfigLoad::Error(error);
+    }
+    RawConfigLoad::Config(parsed.as_object().cloned().unwrap_or_default())
+}
+
+/// `loadFromFile` (keybindings.ts:367-372): bindings plus the warning text
+/// for a file that could not be used (missing files carry no warning).
+fn load_from_file(path: &Path) -> (HashMap<String, Vec<String>>, Option<String>) {
+    match load_raw_config(path) {
+        RawConfigLoad::Missing => (HashMap::new(), None),
+        RawConfigLoad::Error(error) => (
+            HashMap::new(),
+            Some(format!(
+                "Invalid keybindings file {}: {error}",
+                path.display()
+            )),
+        ),
+        RawConfigLoad::Config(raw_map) => {
+            let (migrated, _) = migrate_keybindings_config(&raw_map);
+            (to_keybindings_config(&migrated), None)
+        }
+    }
 }
 
 /// Load, migrate, and type-filter a keybindings config file
 /// (keybindings.ts:363-367).
 pub fn load_keybindings_from_file(path: &Path) -> Result<HashMap<String, Vec<String>>, RpiError> {
-    let raw = load_raw_config(path);
-    match raw {
-        None => Ok(HashMap::new()),
-        Some(raw_map) => {
+    match load_raw_config(path) {
+        RawConfigLoad::Missing => Ok(HashMap::new()),
+        RawConfigLoad::Error(error) => Err(RpiError::Resource(error)),
+        RawConfigLoad::Config(raw_map) => {
             let (migrated, _) = migrate_keybindings_config(&raw_map);
             Ok(to_keybindings_config(&migrated))
         }
@@ -907,6 +937,9 @@ pub struct KeybindingsManager {
     keys_by_id: HashMap<String, Vec<String>>,
     conflicts: Vec<KeybindingConflict>,
     config_path: Option<PathBuf>,
+    /// `loadError` (keybindings.ts:339 @ 23b38e60): warning for a keybindings
+    /// file that could not be used; `None` when it loaded or does not exist.
+    load_error: Option<String>,
 }
 
 impl KeybindingsManager {
@@ -918,6 +951,7 @@ impl KeybindingsManager {
             keys_by_id: HashMap::new(),
             conflicts: Vec::new(),
             config_path: None,
+            load_error: None,
         };
         mgr.rebuild();
         mgr
@@ -931,6 +965,7 @@ impl KeybindingsManager {
             keys_by_id: HashMap::new(),
             conflicts: Vec::new(),
             config_path: None,
+            load_error: None,
         };
         mgr.rebuild();
         mgr
@@ -945,26 +980,35 @@ impl KeybindingsManager {
     /// Load from an explicit config file path (used by tests and custom
     /// agent dirs).
     pub fn create_from_path(config_path: &Path) -> Self {
-        let user_bindings = load_keybindings_from_file(config_path).unwrap_or_default();
+        let (user_bindings, load_error) = load_from_file(config_path);
         let mut mgr = Self {
             definitions: keybinding_definitions(),
             user_bindings,
             keys_by_id: HashMap::new(),
             conflicts: Vec::new(),
             config_path: Some(config_path.to_path_buf()),
+            load_error,
         };
         mgr.rebuild();
         mgr
     }
 
-    /// Re-read the config file and rebuild (keybindings.ts:354-357).
+    /// Re-read the config file and rebuild (keybindings.ts:353-357): a failed
+    /// reload resets the bindings to defaults and records the load error.
     pub fn reload(&mut self) {
-        if let Some(path) = &self.config_path
-            && let Ok(user_bindings) = load_keybindings_from_file(path)
-        {
+        if let Some(path) = &self.config_path {
+            let (user_bindings, load_error) = load_from_file(path);
             self.user_bindings = user_bindings;
+            self.load_error = load_error;
             self.rebuild();
         }
+    }
+
+    /// `getLoadError` (keybindings.ts:361-363 @ 23b38e60): warning for a
+    /// keybindings file that could not be used, or `None` when it loaded or
+    /// does not exist.
+    pub fn get_load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     /// Replace user bindings and rebuild (keybindings.ts:214-217).
@@ -1737,5 +1781,45 @@ mod windows_wsl_tests {
             .find(|(name, _)| name == "app.thinking.save")
             .expect("app.thinking.save defined");
         assert_eq!(definition.default_keys, s("ctrl+s"));
+    }
+
+    /// V111-04 R2-B12 (#12735): invalid keybindings.json records a load
+    /// error and falls back to defaults; /reload clears it after a fix and
+    /// resets to defaults again when the file breaks.
+    #[test]
+    fn invalid_keybindings_file_records_load_error_and_reload_recovers() {
+        let tmp = crate::tools::test_helpers::TempDir::new();
+        let path = tmp.path().join("keybindings.json");
+        // Trailing comma: invalid JSON.
+        std::fs::write(&path, r#"{"app.interrupt": "ctrl+x",}"#).expect("write");
+        let mut manager = KeybindingsManager::create_from_path(&path);
+        let error = manager.get_load_error().expect("load error");
+        assert!(error.starts_with("Invalid keybindings file "), "{error}");
+        assert_eq!(manager.get_keys("app.interrupt"), vec!["escape"]);
+
+        // JSON array: not an object.
+        std::fs::write(&path, r#"["app.interrupt"]"#).expect("write");
+        manager.reload();
+        let error = manager.get_load_error().expect("array error");
+        assert!(error.contains("expected a JSON object"), "{error}");
+        assert_eq!(manager.get_keys("app.interrupt"), vec!["escape"]);
+
+        // Fixed file: reload clears the error and applies the binding.
+        std::fs::write(&path, r#"{"app.interrupt": "ctrl+x"}"#).expect("write");
+        manager.reload();
+        assert_eq!(manager.get_load_error(), None);
+        assert_eq!(manager.get_keys("app.interrupt"), vec!["ctrl+x"]);
+
+        // Broken again: reload resets to defaults and records the error.
+        std::fs::write(&path, "{ not json").expect("write");
+        manager.reload();
+        assert!(manager.get_load_error().is_some());
+        assert_eq!(manager.get_keys("app.interrupt"), vec!["escape"]);
+
+        // Missing file: no error, defaults.
+        let missing = tmp.path().join("missing.json");
+        let missing_manager = KeybindingsManager::create_from_path(&missing);
+        assert_eq!(missing_manager.get_load_error(), None);
+        assert_eq!(missing_manager.get_keys("app.interrupt"), vec!["escape"]);
     }
 }

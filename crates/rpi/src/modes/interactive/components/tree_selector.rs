@@ -1526,6 +1526,14 @@ impl Component for TreeList {
         } else if read.matches_id(data, "app.tree.toggleLabelTimestamp") {
             self.show_label_timestamps = !self.show_label_timestamps;
         } else {
+            // CSI-u / modifyOtherKeys printable characters decode first
+            // (tree-selector.ts:1091-1098 @ 23b38e60).
+            if let Some(printable) = rpi_tui::keys::decode_printable_key(data) {
+                self.search_query.push(printable);
+                self.folded_nodes.clear();
+                self.apply_filter();
+                return;
+            }
             let has_control_chars = data.chars().any(|ch| {
                 let code = ch as u32;
                 code < 32 || code == 0x7f || (0x80..=0x9f).contains(&code)
@@ -3217,6 +3225,33 @@ mod tests {
             list.handle_input(&ch.to_string());
         }
         assert_eq!(filtered_ids(&list), vec!["m1"]);
+    }
+
+    /// V111-04 R2-B16 (#12727/#12728): CSI-u and modifyOtherKeys printable
+    /// input decodes into the search query.
+    #[test]
+    fn search_accepts_csi_u_and_modify_other_keys_printable_input() {
+        install_global_keybindings();
+        let root = node(user_msg("r", None, "root"), vec![], None);
+        let mut list = tree_list(vec![root], None, 5, None, TreeFilterMode::Default);
+        // modifyOtherKeys: Shift+E (`\x1b[27;2;69~`) -> 'E'.
+        list.handle_input("\x1b[27;2;69~");
+        assert_eq!(list.get_search_query(), "E");
+        // Another modifyOtherKeys letter: Shift+F (`\x1b[27;2;70~`) -> 'F'.
+        list.handle_input("\x1b[27;2;70~");
+        assert_eq!(list.get_search_query(), "EF");
+        // Kitty CSI-u with Shift: `\x1b[101;2u` -> 'e' (the terminal sends
+        // the base codepoint when no shifted key is provided).
+        assert_eq!(
+            rpi_tui::keys::decode_printable_key("\x1b[101;2u"),
+            Some('e')
+        );
+        list.handle_input("\x1b[101;2u");
+        assert_eq!(list.get_search_query(), "EFe");
+        // DEL stays the backspace keybinding (deletes one character, never
+        // inserts a control character).
+        list.handle_input("\x7f");
+        assert_eq!(list.get_search_query(), "EF");
     }
 
     #[test]

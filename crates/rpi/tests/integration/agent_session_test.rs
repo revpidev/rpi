@@ -2799,6 +2799,164 @@ async fn navigate_tree_during_manual_compaction_is_rejected_9179() {
     let _ = unsubscribe;
 }
 
+/// V111-04 R2-B17 (#12186): two prompts racing for an idle session claim
+/// the run once; the loser queues through `streamingBehavior` instead of
+/// starting a second run, and both turns land in the transcript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_prompts_on_idle_session_claim_once_and_queue_the_loser() {
+    use rpi::core::extensions::StreamingBehavior;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let fixture = session_fixture(
+        vec![assistant("first"), assistant("second")],
+        FauxProviderOptions::default(),
+        None,
+    )
+    .await;
+    fixture.provider.hold_next_response(gate.clone());
+    let releaser_session = fixture.session.clone();
+    let releaser_gate = gate.clone();
+    let releaser = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !releaser_session.is_streaming() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first prompt never started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        releaser_gate.notify_one();
+    });
+
+    let session = fixture.session.clone();
+    let second = async move {
+        session
+            .prompt(
+                "two",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    let (first_result, second_result) = tokio::join!(
+        fixture.session.prompt("one", PromptOptions::default()),
+        second,
+    );
+    releaser.await.expect("releaser");
+    first_result.expect("first prompt");
+    second_result.expect("second prompt queued");
+    fixture.session.wait_for_idle().await;
+
+    let user_texts: Vec<String> = fixture
+        .session
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::User(user) => {
+                Some(rpi_ai::utils::text::content_text_user(&user.content, ""))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["one".to_owned(), "two".to_owned()]);
+}
+
+/// V111-04 R2-B17: the same race without `streamingBehavior` rejects the
+/// loser with the actionable busy error instead of starting a second run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_prompt_without_streaming_behavior_is_rejected() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let fixture = session_fixture(
+        vec![assistant("first")],
+        FauxProviderOptions::default(),
+        None,
+    )
+    .await;
+    fixture.provider.hold_next_response(gate.clone());
+    let first_session = fixture.session.clone();
+    let first =
+        tokio::spawn(async move { first_session.prompt("one", PromptOptions::default()).await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !fixture.session.is_streaming() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first prompt never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let error = fixture
+        .session
+        .prompt("two", PromptOptions::default())
+        .await
+        .expect_err("busy prompt rejected");
+    assert!(
+        error
+            .raw_message()
+            .contains("Agent is already processing. Specify streamingBehavior"),
+        "{}",
+        error.raw_message()
+    );
+    gate.notify_one();
+    first.await.expect("join").expect("first prompt");
+    fixture.session.wait_for_idle().await;
+}
+
+/// V111-04 R2-B17: an authentication failure during prompt preflight
+/// releases the busy claim, so a retry reports the auth error rather than
+/// being treated as a streaming prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_auth_failure_releases_the_busy_claim() {
+    let model = rpi_ai::types::Model {
+        id: "m1".to_owned(),
+        name: "Missing Provider Model".to_owned(),
+        api: rpi_ai::types::ApiKind::from(rpi_ai::types::ApiKind::OPENAI_COMPLETIONS),
+        provider: "missing-provider".to_owned(),
+        base_url: "https://example.com/v1".to_owned(),
+        reasoning: false,
+        thinking_level_map: None,
+        input: vec![rpi_ai::types::InputModality::Text],
+        input_limits: None,
+        cost: Default::default(),
+        prompt_cache: None,
+        context_window: 128_000,
+        max_tokens: 8_192,
+        headers: None,
+        compat: None,
+        sampling_params: None,
+        sampling_params_by_thinking_level: None,
+        rank: None,
+        label: None,
+    };
+    let fixture = session_fixture_full(FixtureConfig {
+        model: FixtureModel::Explicit(Box::new(model)),
+        ..FixtureConfig::new(Vec::new(), FauxProviderOptions::default(), None)
+    })
+    .await;
+    let first = fixture
+        .session
+        .prompt("hello", PromptOptions::default())
+        .await
+        .expect_err("auth failure");
+    assert!(
+        first.raw_message().contains("No API key found"),
+        "{}",
+        first.raw_message()
+    );
+    assert!(!fixture.session.is_streaming(), "busy claim released");
+    let second = fixture
+        .session
+        .prompt("again", PromptOptions::default())
+        .await
+        .expect_err("still auth failure, not busy");
+    assert!(
+        second.raw_message().contains("No API key found"),
+        "retry reports auth failure rather than busy: {}",
+        second.raw_message()
+    );
+}
+
 /// V111-04 R2-B04 (`resolveTreeNavigationTarget`, agent-session.ts:402-412
 /// @ 23b38e60): selecting the leaf user or custom message moves the leaf to
 /// its parent and returns the text for the editor instead of being a no-op.

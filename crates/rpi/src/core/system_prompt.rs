@@ -161,6 +161,12 @@ fn canonicalize_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// `getResourcePathKey` (source-info.ts:46-48 @ 23b38e60): canonical path
+/// key with Windows case folding and a lexical fallback for missing paths.
+fn resource_path_key(path: &Path) -> PathBuf {
+    crate::tools::path_utils::canonical_path_key(path)
+}
+
 /// `loadProjectContextFiles` (resource-loader.ts:118-156, commit cced6a21d).
 ///
 /// Order: the global agent-dir context file first, then the ancestor chain
@@ -188,7 +194,7 @@ pub fn load_project_context_files(
 
     if include_global && let Some(global_context) = load_context_file_from_dir(&resolved_agent_dir)
     {
-        seen_paths.insert(global_context.path.clone());
+        seen_paths.insert(resource_path_key(&global_context.path));
         context_files.push(global_context);
     }
 
@@ -199,14 +205,18 @@ pub fn load_project_context_files(
     loop {
         let context_file = load_context_file_from_dir(&current_dir);
         let is_shadowed = match (&context_file, &shadowed_context_file) {
-            (Some(cf), Some(shadowed)) => canonicalize_path(&cf.path) == *shadowed,
+            (Some(cf), Some(shadowed)) => {
+                // Compare the directory's real path plus the candidate name
+                // (resource-loader.ts:288-293 @ 23b38e60).
+                resource_path_key(&cf.path) == resource_path_key(shadowed)
+            }
             _ => false,
         };
         if let Some(context_file) = context_file
             && !is_shadowed
-            && !seen_paths.contains(&context_file.path)
+            && !seen_paths.contains(&resource_path_key(&context_file.path))
         {
-            seen_paths.insert(context_file.path.clone());
+            seen_paths.insert(resource_path_key(&context_file.path));
             // unshift: ancestors end up root-first, cwd last.
             ancestor_context_files.insert(0, context_file);
         }
@@ -1225,5 +1235,27 @@ C:/Users/dev
             resolve_prompt_input(Some("definitely/not/a/real/path.md"), "system prompt"),
             Some("definitely/not/a/real/path.md".to_string())
         );
+    }
+
+    /// V111-04 R2-B11: a project context file that symlinks the global
+    /// agent-dir file is injected only once (resource-loader.ts:270-299).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_context_file_is_deduplicated() {
+        let tmp = crate::tools::test_helpers::TempDir::new();
+        let agent_dir = tmp.path().join("agent");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let global = agent_dir.join("AGENTS.md");
+        std::fs::write(&global, "shared rules").expect("global rules");
+        std::os::unix::fs::symlink(&global, repo.join("AGENTS.md")).expect("symlink");
+        let files = load_project_context_files(&repo, &agent_dir, true);
+        assert_eq!(
+            files.len(),
+            1,
+            "symlink alias must not duplicate: {files:?}"
+        );
+        assert_eq!(files[0].path, global);
     }
 }

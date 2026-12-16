@@ -102,7 +102,7 @@ impl ClipboardEnv {
             termux: truthy("TERMUX_VERSION"),
             wayland: truthy("WAYLAND_DISPLAY"),
             x11: truthy("DISPLAY"),
-            wsl: is_wsl(truthy),
+            wsl: crate::core::environment::is_wsl(),
             windows_terminal: truthy("WT_SESSION"),
         }
     }
@@ -112,21 +112,6 @@ impl ClipboardEnv {
 /// `PI_CLIPBOARD_OSC52`). Only the exact value `1` opts in.
 fn clipboard_osc52_forced() -> bool {
     std::env::var("RPI_CLIPBOARD_OSC52").as_deref() == Ok("1")
-}
-
-/// `isWSL` (wsl.ts:5-15, #9688 `6dff740fa`): env keys first, then the
-/// `/proc/version` probe (`/microsoft|wsl/i`).
-fn is_wsl(truthy: impl Fn(&str) -> bool) -> bool {
-    if truthy("WSL_DISTRO_NAME") || truthy("WSLENV") {
-        return true;
-    }
-    match std::fs::read_to_string("/proc/version") {
-        Ok(release) => {
-            let lowered = release.to_lowercase();
-            lowered.contains("microsoft") || lowered.contains("wsl")
-        }
-        Err(_) => false,
-    }
 }
 
 /// `emitOsc52` (clipboard.ts:24-30): build the OSC 52 write; `None` when
