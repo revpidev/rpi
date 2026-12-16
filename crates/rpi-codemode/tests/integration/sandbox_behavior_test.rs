@@ -270,6 +270,19 @@ async fn resolves_the_one_member_matching_by_case_and_punctuation() {
 }
 
 #[tokio::test]
+async fn allows_local_const_tools_and_console_declarations() {
+    let sandbox = sandbox_with(vec![echo()], vec![], 10_000);
+    let result = sandbox
+        .execute(
+            "const tools = 1; const console = 2; return [tools, console, typeof globalThis.tools.echo];",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(ok_value(result), serde_json::json!([1, 2, "function"]));
+}
+
+#[tokio::test]
 async fn says_when_the_scripts_own_declaration_hides_a_global() {
     let sandbox = sandbox_with(vec![], vec![], 10_000);
     let result = sandbox

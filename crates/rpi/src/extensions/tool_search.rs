@@ -195,7 +195,7 @@ pub fn create_tool_search_tool_definition(api: ExtensionApi) -> ToolDefinition {
                     let listing: Vec<String> = tools
                         .iter()
                         .map(|(name, description)| {
-                            let first_line = description.lines().next().unwrap_or("");
+                            let first_line = description.trim().lines().next().unwrap_or("");
                             format!("- {name}: {first_line}")
                         })
                         .collect();

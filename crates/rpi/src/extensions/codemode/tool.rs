@@ -326,6 +326,11 @@ mod tests {
     }
 
     #[test]
+    fn inline_budget_defaults_to_zero() {
+        assert_eq!(DEFAULT_CODEMODE_INLINE_BUDGET, 0);
+    }
+
+    #[test]
     fn reaches_tools_returns_an_empty_array() {
         let reaches = codemode_reaches_tools();
         assert_eq!(

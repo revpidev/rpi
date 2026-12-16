@@ -149,7 +149,14 @@ pub fn codemode_section(
         return None;
     }
     let mut namespaces: Vec<&DiscoveryNamespace> = catalog.namespaces.iter().collect();
-    namespaces.sort_by(|a, b| a.name.cmp(&b.name));
+    // JS `localeCompare` orders case-insensitively for ASCII names; sort by the
+    // lowercase code points first (ties keep code-point order).
+    namespaces.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut groups: Vec<Vec<SectionEntry>> = namespaces.iter().map(|_| Vec::new()).collect();
     let mut ungrouped: Vec<SectionEntry> = Vec::new();
     for tool in &catalog.tools {
@@ -1900,6 +1907,27 @@ mod tests {
                 "Tools scripts can call: read_notes\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- mcp__docs\n- mcp__github: GitHub server"
             )
         );
+    }
+
+    #[test]
+    fn section_sorts_namespaces_case_insensitively() {
+        let catalog = DiscoveryCatalog {
+            tools: vec![],
+            namespaces: vec![
+                DiscoveryNamespace {
+                    name: "mcp__Docs".to_owned(),
+                    ..Default::default()
+                },
+                DiscoveryNamespace {
+                    name: "alpha".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let section = codemode_section(&catalog, 0, &HashSet::new()).expect("section");
+        let lines: Vec<&str> = section.lines().collect();
+        assert_eq!(lines[1], "- alpha");
+        assert_eq!(lines[2], "- mcp__Docs");
     }
 
     #[test]

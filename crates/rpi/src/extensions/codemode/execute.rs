@@ -1263,7 +1263,11 @@ fn create_execute_pending(
                 rows.fail(row, &error, &signal);
                 return Err(error);
             }
-            let tools = callable_tools(&api);
+            let prefix = format!("{namespace}__");
+            let tools: Vec<ToolInfo> = callable_tools(&api)
+                .into_iter()
+                .filter(|tool| tool.name.starts_with(&prefix))
+                .collect();
             let Some(tool) = find_tool_named(&tools, &name, |tool| tool.name.as_str()).cloned()
             else {
                 let error = pending.unavailable(&name, &entry, &api);

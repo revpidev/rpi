@@ -143,6 +143,7 @@ pub fn describe_script_call(tool: &ToolInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extensions::codemode::tool::DEFAULT_CODEMODE_INLINE_BUDGET;
     use futures::FutureExt as _;
     use rpi_ext_host::types::PendingNamespace;
     use serde_json::json;
@@ -201,8 +202,14 @@ mod tests {
                 Some(json!({ "type": "string" })),
             ),
         ];
-        let section = create_codemode_section(&tools, &[], &HashSet::new(), CodemodeMode::On, 0)
-            .expect("section");
+        let section = create_codemode_section(
+            &tools,
+            &[],
+            &HashSet::new(),
+            CodemodeMode::On,
+            DEFAULT_CODEMODE_INLINE_BUDGET,
+        )
+        .expect("section");
         assert_eq!(
             section,
             "Tools scripts can call: note_add\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- notes: Shared notes"
