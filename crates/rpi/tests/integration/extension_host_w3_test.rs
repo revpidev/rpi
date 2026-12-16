@@ -88,6 +88,7 @@ fn slot_api(slot: &ApiSlot) -> ExtensionApi {
 struct SessionFixture {
     session: AgentSession,
     provider: Arc<FauxProvider>,
+    host: Arc<NativeExtensionHost>,
     _tmp: TempDir,
 }
 
@@ -202,6 +203,7 @@ async fn session_fixture_full(
     SessionFixture {
         session: created.session,
         provider,
+        host,
         _tmp: tmp,
     }
 }
@@ -1143,6 +1145,134 @@ async fn w3_exec_runs_command_and_reports_timeout() {
         .await
         .expect("exec missing");
     assert_eq!(result.code, 1);
+}
+
+// ---------------------------------------------------------------------------
+// V111-04 R2-B01: `<model>` section follows model switches
+// ---------------------------------------------------------------------------
+
+/// Switching models after the last prompt rebuild must refresh the `<model>`
+/// section everywhere: `session.system_prompt()`, `before_agent_start`
+/// (`systemPrompt` and `systemPromptOptions.model`), `getSystemPromptOptions()`
+/// and the incremental system prompt patch (agent-session.ts:1584-1602,
+/// 1864, 1888 @ 23b38e60).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_model_section_follows_model_switch() {
+    let (host, slot) = host_with_api(Vec::new()).await;
+    let payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = payloads.clone();
+    slot_api(&slot)
+        .on(
+            "before_agent_start",
+            Arc::new(move |payload, _ctx| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(payload);
+                    Ok(Value::Null)
+                })
+            }),
+        )
+        .expect("register before_agent_start handler");
+
+    let provider_options = FauxProviderOptions {
+        models: Some(vec![
+            FauxModelDefinition {
+                id: "faux-1".to_owned(),
+                name: Some("Faux One".to_owned()),
+                reasoning: Some(true),
+                input: None,
+                input_limits: None,
+                cost: None,
+                context_window: Some(200_000),
+                max_tokens: Some(8192),
+                rank: None,
+                label: None,
+            },
+            FauxModelDefinition {
+                id: "faux-2".to_owned(),
+                name: Some("Faux Two".to_owned()),
+                reasoning: Some(true),
+                input: None,
+                input_limits: None,
+                cost: None,
+                context_window: Some(200_000),
+                max_tokens: Some(8192),
+                rank: None,
+                label: None,
+            },
+        ]),
+        ..Default::default()
+    };
+    let fixture = session_fixture(vec![text_step("done")], host, provider_options).await;
+
+    let initial = fixture.session.system_prompt();
+    assert!(
+        initial.contains(
+            "<model>\nYou are powered by the model Faux One (id: faux-1, provider: faux)."
+        ),
+        "{initial}"
+    );
+
+    let target = fixture
+        .provider
+        .get_model(Some("faux-2"))
+        .expect("second model");
+    fixture.session.set_model(target).await.expect("set_model");
+
+    let switched = fixture.session.system_prompt();
+    assert!(
+        switched.contains(
+            "<model>\nYou are powered by the model Faux Two (id: faux-2, provider: faux)."
+        ),
+        "{switched}"
+    );
+    let options = fixture
+        .host
+        .runtime()
+        .context_actions()
+        .expect("context actions bound")
+        .get_system_prompt_options();
+    assert_eq!(options["model"]["id"], json!("faux-2"), "{options}");
+    assert_eq!(options["model"]["name"], json!("Faux Two"), "{options}");
+    assert_eq!(options["model"]["provider"], json!("faux"), "{options}");
+
+    fixture
+        .session
+        .prompt("hi", rpi::core::agent_session::PromptOptions::default())
+        .await
+        .expect("prompt");
+    fixture.session.wait_for_idle().await;
+
+    let payload = payloads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned()
+        .expect("before_agent_start payload");
+    assert_eq!(
+        payload["systemPromptOptions"]["model"]["id"],
+        json!("faux-2")
+    );
+    let system_prompt = payload["systemPrompt"].as_str().unwrap_or_default();
+    assert!(
+        system_prompt
+            .contains("You are powered by the model Faux Two (id: faux-2, provider: faux)."),
+        "{system_prompt}"
+    );
+
+    // The incremental patch written into the transcript carries the new model section.
+    let model_patch = fixture
+        .session
+        .messages()
+        .iter()
+        .filter_map(|message| serde_json::to_value(message).ok())
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["sections"]["model"].as_str().map(str::to_owned))
+        .find(|section| section.contains("Faux Two"));
+    assert!(
+        model_patch.is_some(),
+        "transcript system patch should carry the switched <model> section"
+    );
 }
 
 // ---------------------------------------------------------------------------

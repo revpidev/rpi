@@ -1052,6 +1052,7 @@ impl AgentSession {
                 prompt_guidelines: Vec::new(),
                 append_system_prompt: None,
                 sections: None,
+                model: None,
                 cwd: PathBuf::new(),
                 context_files: Vec::new(),
                 skills_xml: None,
@@ -2781,7 +2782,22 @@ impl AgentSession {
     pub fn system_prompt(&self) -> String {
         let run = lock(&self.inner.run_system_prompt_options).clone();
         let base = lock(&self.inner.base_system_prompt_options).clone();
-        build_system_prompt(&run.unwrap_or(base))
+        let mut options = run.unwrap_or(base);
+        // The model may have changed since the options were built; the
+        // `<model>` section always names the model the next request goes to.
+        options.model = self.prompt_model();
+        build_system_prompt(&options)
+    }
+
+    /// `_promptModel` (agent-session.ts:1589-1592 @ 23b38e60): the model
+    /// section's identity, always the model the next request goes to.
+    fn prompt_model(&self) -> Option<crate::core::system_prompt::SystemPromptModel> {
+        let model = self.model()?;
+        Some(crate::core::system_prompt::SystemPromptModel {
+            id: model.id,
+            name: model.name,
+            provider: model.provider,
+        })
     }
 
     /// `get retryAttempt` (agent-session.ts:891-893).
@@ -3793,6 +3809,7 @@ impl AgentSession {
             prompt_guidelines: Vec::new(),
             append_system_prompt,
             sections: None,
+            model: self.prompt_model(),
             cwd: PathBuf::from(&self.inner.cwd),
             context_files,
             skills_xml,
@@ -3836,6 +3853,11 @@ impl AgentSession {
         // (#10343): the builder filters the tool list and rules itself.
         let hidden = lock(&self.inner.hidden_declarations).clone();
         options.hidden_tools = Some(hidden.into_iter().collect());
+        // The model may have changed since the options were built (`setModel`,
+        // `cycleModel`, extensions): refresh the `<model>` section so the
+        // incremental patch reflects the switch (agent-session.ts:1888 @
+        // 23b38e60).
+        options.model = self.prompt_model();
 
         let replay_messages: Vec<rpi_ai::types::Message> = messages
             .unwrap_or(&self.inner.agent.state().messages)
@@ -4457,17 +4479,22 @@ impl AgentSession {
                     .map(str::to_owned)
                     .to_vec()
             });
-        let base_options = lock(&self.inner.base_system_prompt_options).clone();
+        let mut base_options = lock(&self.inner.base_system_prompt_options).clone();
+        // `_currentBaseSystemPromptOptions` (agent-session.ts:1599-1602 @
+        // 23b38e60): name the model the next request goes to so
+        // `before_agent_start` and `getSystemPromptOptions()` follow a model
+        // switch instead of showing the model of the last rebuild.
+        base_options.model = self.prompt_model();
+        {
+            lock(&self.inner.base_system_prompt_options).model = base_options.model.clone();
+        }
         let result = self
             .runner()
             .emit_before_agent_start(trigger, &base_options)
             .await;
         let (mut options, result_messages) = match result {
             Some(combined) => (combined.system_prompt_options, combined.messages),
-            None => (
-                lock(&self.inner.base_system_prompt_options).clone(),
-                Vec::new(),
-            ),
+            None => (base_options, Vec::new()),
         };
         // Handlers may edit `event.systemPromptOptions.selectedTools` or
         // call `setActiveTools()`, which updates the live loadout instead.
@@ -6877,6 +6904,12 @@ impl AgentSession {
             "cwd": options.cwd.to_string_lossy(),
         });
         if let Some(map) = json.as_object_mut() {
+            if let Some(model) = self.prompt_model() {
+                map.insert(
+                    "model".to_owned(),
+                    serde_json::to_value(model).unwrap_or(serde_json::Value::Null),
+                );
+            }
             if let Some(custom) = &options.custom_prompt {
                 map.insert("customPrompt".to_owned(), custom.clone().into());
             }

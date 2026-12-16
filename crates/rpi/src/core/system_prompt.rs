@@ -319,6 +319,26 @@ pub struct DocPaths {
     pub examples_path: String,
 }
 
+/// Identity of the model a system prompt is sent to (`SystemPromptModel`,
+/// system-prompt.ts:45-49 @ 23b38e60).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SystemPromptModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+}
+
+/// `renderModel` (system-prompt.ts:140-143 @ 23b38e60).
+fn render_model(model: &SystemPromptModel) -> String {
+    let details = if model.name == model.id {
+        format!("provider: {}", model.provider)
+    } else {
+        format!("id: {}, provider: {}", model.id, model.provider)
+    };
+    format!("You are powered by the model {} ({details}).", model.name)
+}
+
 /// `BuildSystemPromptOptions` (system-prompt.ts:8-30 @ #9548), with `skills`
 /// replaced by the pre-formatted [`Self::skills_xml`] slot and the bundled
 /// doc paths made explicit via [`Self::doc_paths`] (see module header).
@@ -357,6 +377,11 @@ pub struct BuildSystemPromptOptions {
     /// object keeps insertion order (`preserve_order`), matching upstream's
     /// `Record<string, string>` enumeration order (system-prompt.ts:171-176).
     pub sections: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Model the prompt is sent to, rendered as the `model` section
+    /// (system-prompt.ts:35 @ 23b38e60). Agent sessions set it from the
+    /// request's model so it follows model switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<SystemPromptModel>,
     /// Working directory.
     pub cwd: PathBuf,
     /// Pre-loaded context files.
@@ -599,6 +624,11 @@ pub fn build_system_prompt_sections(options: &BuildSystemPromptOptions) -> Syste
             .filter(|s| !s.is_empty()),
     ) {
         prompt_sections.push(("skills".to_owned(), skills_xml.to_owned()));
+    }
+    // Some models (Qwen4) reason far less on agent turns when the prompt
+    // does not name them (system-prompt.ts:170-171 @ 23b38e60).
+    if let Some(model) = &options.model {
+        prompt_sections.push(("model".to_owned(), render_model(model)));
     }
     prompt_sections.push((
         "cwd".to_owned(),
@@ -1123,6 +1153,65 @@ C:/Users/dev
     }
 
     // ---- resolve_prompt_input ----------------------------------------------
+
+    #[test]
+    fn model_section_renders_before_cwd() {
+        let options = BuildSystemPromptOptions {
+            custom_prompt: Some("C".to_string()),
+            model: Some(SystemPromptModel {
+                id: "qwen4-max".to_string(),
+                name: "Qwen4 Max".to_string(),
+                provider: "qwen".to_string(),
+            }),
+            cwd: PathBuf::from("/repo"),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_prompt(&options),
+            "C\n\n<model>\nYou are powered by the model Qwen4 Max (id: qwen4-max, provider: qwen).\n</model>\n\n<cwd>\n/repo\n</cwd>"
+        );
+    }
+
+    #[test]
+    fn model_section_omits_id_when_name_equals_id() {
+        let options = BuildSystemPromptOptions {
+            custom_prompt: Some("C".to_string()),
+            model: Some(SystemPromptModel {
+                id: "claude-opus-5-5".to_string(),
+                name: "claude-opus-5-5".to_string(),
+                provider: "anthropic".to_string(),
+            }),
+            cwd: PathBuf::from("/repo"),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_prompt(&options),
+            "C\n\n<model>\nYou are powered by the model claude-opus-5-5 (provider: anthropic).\n</model>\n\n<cwd>\n/repo\n</cwd>"
+        );
+    }
+
+    #[test]
+    fn model_field_serializes_camel_case_and_round_trips() {
+        let options = BuildSystemPromptOptions {
+            model: Some(SystemPromptModel {
+                id: "m1".to_string(),
+                name: "Model One".to_string(),
+                provider: "acme".to_string(),
+            }),
+            cwd: PathBuf::from("/repo"),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&options).expect("serialize");
+        assert_eq!(
+            json["model"],
+            serde_json::json!({"id": "m1", "name": "Model One", "provider": "acme"})
+        );
+        let parsed: BuildSystemPromptOptions = serde_json::from_value(json).expect("parse");
+        assert_eq!(parsed.model, options.model);
+        // Absent model stays absent in JSON.
+        let empty = serde_json::to_value(BuildSystemPromptOptions::default()).expect("serialize");
+        assert!(empty.get("model").is_none());
+    }
 
     #[test]
     fn resolve_prompt_input_falsy() {

@@ -1852,6 +1852,7 @@ async fn runner_before_agent_start_options_merge_key_level() {
             "systemPromptOptions": {
                 "cwd": "/test-cwd",
                 "appendSystemPrompt": "extra",
+                "model": {"id": "m1", "name": "Model One", "provider": "acme"},
                 "sections": {"a": "alpha"},
                 "toolSnippets": {"bash": "bash base", "read": "read base"},
                 "toolGuidelines": {"bash": ["old bash rule"]}
@@ -1867,6 +1868,11 @@ async fn runner_before_agent_start_options_merge_key_level() {
     assert!(options["sections"].get("a").is_none());
     // Top-level null clears the key.
     assert!(options.get("appendSystemPrompt").is_none());
+    // Untouched fields survive the partial merges (the plan-mode handler
+    // relies on this to keep `model`).
+    assert_eq!(options["model"]["id"], "m1");
+    assert_eq!(options["model"]["name"], "Model One");
+    assert_eq!(options["model"]["provider"], "acme");
 }
 
 #[tokio::test]

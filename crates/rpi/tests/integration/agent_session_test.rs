@@ -543,9 +543,12 @@ async fn system_declaration_written_once_and_reused_across_prompts() {
     let AgentMessage::System(head) = &messages[0] else {
         panic!("head is the system declaration");
     };
-    // rpi has no bundled docs: preamble, tools, rules, cwd.
+    // rpi has no bundled docs: preamble, tools, rules, model, cwd.
     let section_names: Vec<&str> = head.iter_sections().map(|(name, _)| name).collect();
-    assert_eq!(section_names, ["preamble", "tools", "rules", "cwd"]);
+    assert_eq!(
+        section_names,
+        ["preamble", "tools", "rules", "model", "cwd"]
+    );
     assert!(matches!(
         &head.content,
         rpi_ai::types::SystemContent::Text(text) if text.is_empty()
@@ -696,7 +699,7 @@ async fn old_session_without_system_entries_backfills_on_first_request() {
             .iter_sections()
             .map(|(name, _)| name)
             .collect::<Vec<_>>(),
-        ["preamble", "tools", "rules", "cwd"]
+        ["preamble", "tools", "rules", "model", "cwd"]
     );
     assert!(
         declaration

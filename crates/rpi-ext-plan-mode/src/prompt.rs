@@ -222,6 +222,26 @@ mod injection_tests {
     }
 
     #[test]
+    fn plan_mode_keeps_the_model_option_for_the_host_merge() {
+        let _guard = serialized();
+        crate::__reset_state();
+        let host = plan_host();
+        host.set_mode("plan");
+        // The host merges the partial options key-level, so the returned
+        // payload must not carry a `model` key that would replace the live
+        // model the session set (V111-04 R2-B01/R3-E03).
+        let payload = json!({"systemPromptOptions": {
+            "promptGuidelines": ["foreign line"],
+            "model": {"id": "model-b", "name": "Model B", "provider": "acme"},
+        }});
+        let result = handle_before_agent_start(&host, &payload);
+        let options = &result["systemPromptOptions"];
+        assert!(options.get("model").is_none(), "{result}");
+        assert_eq!(options["promptGuidelines"][0], "foreign line");
+        assert!(options["sections"][PLAN_SECTION].is_string(), "{result}");
+    }
+
+    #[test]
     fn already_injected_options_answer_null() {
         let _guard = serialized();
         crate::__reset_state();

@@ -152,8 +152,20 @@ fn detect_miss(
         missed_tokens,
         missed_cost: missed_tokens as f64 * (paid_per_token - read_per_token).max(0.0),
         idle_ms: (message.timestamp - prev.timestamp).max(0),
-        model_changed: format!("{}/{}", message.provider, message.model) != prev.model_key,
+        model_changed: served_model_key(message) != prev.model_key,
     })
+}
+
+/// The model that served the request (cache-stats.ts:92-99 @ 23b38e60). Cache
+/// entries belong to it, and cache-warm usage entries record it, so configured
+/// and served IDs spelled differently (e.g. `claude-opus-5.5` vs
+/// `claude-opus-5-5`) do not read as a model switch.
+fn served_model_key(message: &AssistantMessage) -> String {
+    format!(
+        "{}/{}",
+        message.provider,
+        message.response_model.as_deref().unwrap_or(&message.model)
+    )
 }
 
 fn as_previous_request(
@@ -167,7 +179,7 @@ fn as_previous_request(
     }
     Some(PreviousRequest {
         prompt_tokens: prompt,
-        model_key: format!("{}/{}", message.provider, message.model),
+        model_key: served_model_key(message),
         timestamp: message.timestamp,
         reported_cache: reported_cache || usage.cache_read + usage.cache_write > 0,
     })
@@ -520,6 +532,36 @@ mod tests {
         );
         assert_eq!(totals.missed_tokens, 100_000);
         assert_eq!(totals.miss_count, 1);
+    }
+
+    /// #13009/#13024 (cache-stats.ts:92-99 @ 23b38e60): cache misses compare
+    /// the served model (`provider/(responseModel ?? model)`), so a provider
+    /// spelling the served ID differently from the configured one does not
+    /// read as a model switch.
+    #[test]
+    fn served_model_key_ignores_configured_vs_served_spelling() {
+        let mut first = turn1();
+        first.model = "claude-opus-5.5".to_owned();
+        first.response_model = Some("claude-opus-5-5".to_owned());
+        let mut second = assistant(AssistantOptions {
+            cache_write: 100_000,
+            cost: UsageCost {
+                cache_write: 0.375,
+                ..zero_cost()
+            },
+            model: Some("claude-opus-5-5"),
+            timestamp: 60_000,
+            ..Default::default()
+        });
+        second.response_model = Some("claude-opus-5-5".to_owned());
+        let misses =
+            collect_cache_misses(&[entry("t1", first), entry("t2", second)], &TestPriceSource);
+        let miss = misses
+            .iter()
+            .map(|(_, miss)| miss)
+            .next()
+            .expect("a counted miss");
+        assert!(!miss.model_changed, "served IDs match");
     }
 
     #[test]
