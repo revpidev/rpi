@@ -114,6 +114,9 @@ pub struct McpServerCommon {
     /// Per-request timeout in seconds (default 60).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
+    /// MCP protocol revision to use: `"auto"` or `"2026-07-28"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 
 /// `McpStdioServerConfig` (mcp-servers.ts).
@@ -201,6 +204,15 @@ impl McpServerConfig {
             .filter(|timeout| *timeout > 0.0)
             .map(|timeout| (timeout * 1000.0) as u64)
             .unwrap_or(60_000)
+    }
+
+    /// Configured protocol mode; `None` means the field was not set (the
+    /// stdio auto-restart only applies then).
+    pub fn protocol(&self) -> Option<rpi_mcp::McpProtocolMode> {
+        self.common()
+            .protocol
+            .as_deref()
+            .and_then(rpi_mcp::McpProtocolMode::parse)
     }
 
     /// URL for HTTP servers.
@@ -959,6 +971,72 @@ mod tests {
             validate_mcp_server_config("s", &json!({"url": "https://x", "directTools": "nope"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn accepts_protocol_and_streamable_http_types() {
+        let stateless = validate_mcp_server_config(
+            "s",
+            &json!({"url": "https://x", "type": "streamable-http", "protocol": "2026-07-28"}),
+        )
+        .unwrap();
+        assert_eq!(
+            stateless.protocol(),
+            Some(rpi_mcp::McpProtocolMode::Stateless20260728)
+        );
+        let auto =
+            validate_mcp_server_config("s", &json!({"command": "x", "protocol": "auto"})).unwrap();
+        assert_eq!(auto.protocol(), Some(rpi_mcp::McpProtocolMode::Auto));
+        let unset = validate_mcp_server_config("s", &json!({"command": "x"})).unwrap();
+        assert_eq!(unset.protocol(), None);
+        let error = validate_mcp_server_config("s", &json!({"command": "x", "protocol": "legacy"}))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "server \"s\": protocol must be \"auto\" or \"2026-07-28\""
+        );
+    }
+
+    #[test]
+    fn published_mcp_schema_agrees_with_the_loader() {
+        let schema = crate::core::config_schemas::mcp_schema();
+        let validator = jsonschema::Validator::new(&schema).expect("mcp schema");
+        let document = |raw: &Value| json!({"mcpServers": {"server": raw}});
+        for raw in [
+            json!({"command": "npx", "args": ["-y", "server"], "env": {"KEY": "value"}, "cwd": "./tools"}),
+            json!({"type": "stdio", "command": "server", "description": "Local tools", "enabled": false, "timeout": 30, "protocol": "auto"}),
+        ] {
+            validate_mcp_server_config("server", &raw).unwrap();
+            assert!(validator.validate(&document(&raw)).is_ok(), "{raw}");
+        }
+        for raw in [
+            json!({"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer x"}}),
+            json!({"type": "streamable-http", "url": "https://example.com/mcp", "protocol": "2026-07-28"}),
+            json!({"url": "https://example.com/mcp", "oauth": {"clientId": "client", "callbackUrl": "http://127.0.0.1:8080/cb", "callbackPort": 8080, "scope": "read write", "clientName": "app", "clientRegistration": "dcr", "authServerMetadataUrl": "https://example.okta.com/.well-known/openid-configuration"}}),
+        ] {
+            validate_mcp_server_config("server", &raw).unwrap();
+            assert!(validator.validate(&document(&raw)).is_ok(), "{raw}");
+        }
+        for raw in [
+            json!({"command": "server", "timeout": 0}),
+            json!({"command": "server", "args": "-y server"}),
+            json!({"command": "server", "env": {"KEY": 42}}),
+            json!({"command": "server", "protocol": "legacy"}),
+            json!({"url": "ftp://example.com/mcp"}),
+            json!({"url": "https://example.com/mcp", "oauth": {"callbackPort": 0}}),
+            json!({"url": "https://example.com/mcp", "oauth": {"callbackUrl": "http://example.com/cb"}}),
+            json!({"url": "https://example.com/mcp", "oauth": {"clientName": "  "}}),
+            json!({"url": "https://example.com/mcp", "oauth": {"clientRegistration": "manual"}}),
+            json!({"url": "https://example.com/mcp", "oauth": {"authServerMetadataUrl": "http://example.com/metadata"}}),
+        ] {
+            assert!(validate_mcp_server_config("server", &raw).is_err(), "{raw}");
+            assert!(validator.validate(&document(&raw)).is_err(), "{raw}");
+        }
+        // The closed published schema rejects unknown fields the loader keeps
+        // for applications.
+        let unknown = json!({"command": "server", "unknownField": true});
+        validate_mcp_server_config("server", &unknown).unwrap();
+        assert!(validator.validate(&document(&unknown)).is_err());
     }
 
     #[test]

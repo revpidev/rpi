@@ -85,6 +85,84 @@ pub fn has_indirect_tools(entry: &McpServerEntry) -> bool {
     exposures.contains(&McpExposure::Codemode) || exposures.contains(&McpExposure::Deferred)
 }
 
+/// `isDemoted` (index.ts:154): a tool configured `direct` with parameter
+/// names providers reject would make every request fail if declared, so it
+/// gets tool exposure `codemode`: callable from scripts, never declared, not
+/// even by tool_search.
+pub fn is_demoted(entry: &McpServerEntry, tool: &rpi_mcp::types::Tool) -> bool {
+    super::config::get_mcp_tool_exposure(&entry.config, &tool.name) == McpExposure::Direct
+        && !rpi_mcp::is_mcp_input_schema_declarable(&tool.input_schema)
+}
+
+/// Exposure a tool is registered with: a demoted `direct` tool gets
+/// `codemode` exposure.
+pub fn tool_exposure_for(entry: &McpServerEntry, tool: &rpi_mcp::types::Tool) -> McpExposure {
+    if is_demoted(entry, tool) {
+        McpExposure::Codemode
+    } else {
+        super::config::get_mcp_tool_exposure(&entry.config, &tool.name)
+    }
+}
+
+/// Whether a server's tools include one demoted to codemode, so the codemode
+/// tool must be activated when it connects.
+pub fn has_demoted_tools(entry: &McpServerEntry, tools: &[rpi_mcp::types::Tool]) -> bool {
+    tools.iter().any(|tool| is_demoted(entry, tool))
+}
+
+/// The startup warning for a server's demoted tools (`index.ts:715-720`).
+fn demoted_tools_warning(entry: &McpServerEntry, tools: &[rpi_mcp::types::Tool]) -> Option<String> {
+    let demoted: Vec<String> = tools
+        .iter()
+        .filter(|tool| is_demoted(entry, tool))
+        .map(|tool| tool.name.clone())
+        .collect();
+    if demoted.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}: {} only reachable from codemode (parameter names providers reject)",
+            entry.name,
+            demoted.join(", ")
+        ))
+    }
+}
+
+/// Namespaces of the registered tools the `codemode` section lists, taken
+/// from `pi.getAllTools()` JSON. Only computed when the event carries a
+/// `codemode` section (`index.ts:1262-1272`).
+fn codemode_listed_namespaces(event: &Value, tools: &[Value]) -> HashSet<String> {
+    let present = event
+        .get("systemPromptOptions")
+        .and_then(|options| options.get("sections"))
+        .and_then(Value::as_object)
+        .is_some_and(|sections| {
+            sections
+                .get(super::super::codemode::tool::CODEMODE_TOOL_NAME)
+                .is_some_and(|section| !section.is_null())
+        });
+    if !present {
+        return HashSet::new();
+    }
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let object = tool.as_object()?;
+            let exposure = object
+                .get("exposure")
+                .and_then(|value| serde_json::from_value::<ToolExposure>(value.clone()).ok())?;
+            if !matches!(exposure, ToolExposure::Codemode | ToolExposure::Deferred) {
+                return None;
+            }
+            let namespace = object
+                .get("namespace")
+                .filter(|value| !value.is_null())
+                .and_then(|value| serde_json::from_value::<ToolNamespace>(value.clone()).ok())?;
+            Some(namespace.name)
+        })
+        .collect()
+}
+
 /// `serversSectionIntro` (index.ts:165).
 fn servers_section_intro(reaches_codemode: bool, reaches_tool_search: bool) -> String {
     let mut intro = "MCP servers whose tools are not declared to you.".to_owned();
@@ -114,18 +192,12 @@ pub struct McpServerListing {
     pub instructions: Option<String>,
 }
 
-/// `serverSummary` (index.ts:199).
+/// `serverSummary` (index.ts:199): delegates to `mcpServerSummary`.
 fn server_summary(listing: &McpServerListing) -> String {
-    let text = listing
-        .entry
-        .config
-        .common()
-        .description
-        .clone()
-        .filter(|description| !description.trim().is_empty())
-        .or_else(|| listing.instructions.clone())
-        .unwrap_or_default();
-    first_line(&text).trim().to_owned()
+    rpi_mcp::mcp_server_summary(
+        listing.entry.config.common().description.as_deref(),
+        listing.instructions.as_deref(),
+    )
 }
 
 /// `renderServersSection` (index.ts:209): the `mcp_servers` section, or
@@ -567,6 +639,15 @@ impl McpBuiltinState {
                         }
                     }
                 }
+                if let Some(connection) = server
+                    .connection
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                    && has_demoted_tools(&entry, &connection.tools())
+                {
+                    exposures.insert(McpExposure::Codemode);
+                }
             }
         }
         let needs_codemode = exposures.contains(&McpExposure::Codemode);
@@ -716,7 +797,7 @@ impl McpBuiltinState {
                 server: server_name.clone(),
                 tool: tool.clone(),
                 name: name.clone(),
-                exposure: super::config::get_mcp_tool_exposure(&entry.config, &tool.name),
+                exposure: tool_exposure_for(&entry, &tool),
                 namespace: namespace.clone(),
                 timeout_ms: connection.timeout_ms(),
                 get_client: {
@@ -1173,26 +1254,44 @@ impl McpBuiltinState {
                     .map(|error| format!("config: {error}")),
             );
         }
+        let push_demoted =
+            |lines: &mut Vec<String>, entry: &McpServerEntry, server: &Arc<McpServer>| {
+                let connection = server
+                    .connection
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                let Some(connection) = connection else {
+                    return;
+                };
+                if let Some(warning) = demoted_tools_warning(entry, &connection.tools()) {
+                    lines.push(warning);
+                }
+            };
         match only {
             Some(only) => {
                 for server in only {
                     let entry = lock(&server.entry);
-                    if entry.config.enabled()
-                        && let Some(message) = describe_state(server)
-                    {
+                    if !entry.config.enabled() {
+                        continue;
+                    }
+                    if let Some(message) = describe_state(server) {
                         lines.push(format!("{}: {message}", entry.name));
                     }
+                    push_demoted(&mut lines, &entry, server);
                 }
             }
             None => {
                 let servers = lock(&self.servers).clone();
                 for server in servers {
                     let entry = lock(&server.entry);
-                    if entry.config.enabled()
-                        && let Some(message) = describe_state(&server)
-                    {
+                    if !entry.config.enabled() {
+                        continue;
+                    }
+                    if let Some(message) = describe_state(&server) {
                         lines.push(format!("{}: {message}", entry.name));
                     }
+                    push_demoted(&mut lines, &entry, &server);
                 }
             }
         }
@@ -1960,13 +2059,20 @@ impl McpBuiltinState {
         }
     }
 
-    /// `before_agent_start` handler (index.ts:1002).
+    /// `before_agent_start` handler (index.ts:1002). When codemode wrote its
+    /// `codemode` section, which lists the namespaces of the registered
+    /// tools scripts can call, `mcp_servers` lists only the other servers
+    /// (failed, or waiting for a sign-in).
     async fn on_before_agent_start(
         self: &Arc<Self>,
         event: Value,
         ctx: &ExtensionContext,
     ) -> Result<Value, String> {
+        let listed =
+            codemode_listed_namespaces(&event, &self.api.get_all_tools().unwrap_or_default());
         self.wait_for_direct_servers(ctx).await;
+        // A connected server's demoted tools need codemode.
+        self.ensure_discovery_active(ctx);
         // Snapshot first — see `pending_servers` for the lock-order rationale.
         let servers = lock(&self.servers).clone();
         let listings: Vec<McpServerListing> = servers
@@ -1980,6 +2086,7 @@ impl McpBuiltinState {
                     .as_ref()
                     .and_then(|connection| connection.instructions()),
             })
+            .filter(|listing| !listed.contains(&mcp_namespace(&listing.entry.name)))
             .collect();
         let section = render_servers_section(&listings);
         // Tools a resumed loadout named must have been re-registered by the
@@ -3106,6 +3213,158 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod v111_mcp_ui_tests {
+    use super::*;
+    use crate::extensions::mcp::config::validate_mcp_server_config;
+
+    fn entry(name: &str, config: Value) -> McpServerEntry {
+        McpServerEntry {
+            name: name.to_owned(),
+            config: validate_mcp_server_config(name, &config).unwrap(),
+            source: "test".to_owned(),
+            scope: Some(McpScope::Global),
+            override_path: None,
+        }
+    }
+
+    fn tool(name: &str, input_schema: Value) -> rpi_mcp::types::Tool {
+        rpi_mcp::types::Tool {
+            name: name.to_owned(),
+            title: None,
+            description: None,
+            input_schema,
+            output_schema: None,
+            annotations: None,
+            execution: None,
+            meta: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn summary_skips_colon_headings() {
+        let listing = McpServerListing {
+            entry: entry("azure", json!({"command": "x"})),
+            instructions: Some(
+                "Azure MCP server usage rules:\n- Use azd for deployments.".to_owned(),
+            ),
+        };
+        assert_eq!(server_summary(&listing), "- Use azd for deployments.");
+        let section = render_servers_section(&[listing]).unwrap();
+        assert!(
+            section.contains("- mcp__azure (codemode): - Use azd"),
+            "{section}"
+        );
+        let description = McpServerListing {
+            entry: entry(
+                "docs",
+                json!({"command": "x", "description": "Docs search.\nMore."}),
+            ),
+            instructions: Some("Ignored.".to_owned()),
+        };
+        assert_eq!(server_summary(&description), "Docs search.");
+    }
+
+    #[test]
+    fn direct_tools_with_provider_rejected_names_are_demoted() {
+        let direct = entry("s", json!({"command": "x", "exposure": "direct"}));
+        let bad = tool(
+            "vector",
+            json!({"type": "object", "properties": {"$vectorSearch": {}}}),
+        );
+        let bad_nested = tool(
+            "range",
+            json!({"type": "object", "properties": {"filter": {"properties": {"StartTime<": {}}}}}),
+        );
+        let good = tool(
+            "query",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        );
+        assert!(is_demoted(&direct, &bad));
+        assert!(is_demoted(&direct, &bad_nested));
+        assert!(!is_demoted(&direct, &good));
+        assert_eq!(tool_exposure_for(&direct, &bad), McpExposure::Codemode);
+        assert_eq!(tool_exposure_for(&direct, &good), McpExposure::Direct);
+        assert!(has_demoted_tools(&direct, &[good.clone(), bad.clone()]));
+        assert!(!has_demoted_tools(&direct, std::slice::from_ref(&good)));
+        assert_eq!(
+            demoted_tools_warning(&direct, &[bad.clone(), good.clone()]),
+            Some(
+                "s: vector only reachable from codemode (parameter names providers reject)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            demoted_tools_warning(&direct, std::slice::from_ref(&good)),
+            None
+        );
+
+        let codemode = entry("s", json!({"command": "x"}));
+        assert!(!is_demoted(&codemode, &bad));
+        let override_direct = entry(
+            "s",
+            json!({"command": "x", "toolExposure": {"vector": "direct"}}),
+        );
+        assert!(is_demoted(&override_direct, &bad));
+        let definition = create_mcp_tool_definition(CreateMcpToolOptions {
+            server: "s".to_owned(),
+            tool: bad,
+            name: "mcp__s__vector".to_owned(),
+            exposure: tool_exposure_for(
+                &direct,
+                &tool(
+                    "vector",
+                    json!({"type": "object", "properties": {"$vectorSearch": {}}}),
+                ),
+            ),
+            namespace: ToolNamespace {
+                name: "mcp__s".to_owned(),
+                aliases: Some(vec!["s".to_owned()]),
+                description: None,
+                instructions: None,
+            },
+            timeout_ms: 1_000,
+            get_client: Arc::new(|| Box::pin(async { Err("unused".to_owned()) })),
+            readable_resources: None,
+        });
+        assert_eq!(definition.exposure, ToolExposure::Codemode);
+    }
+
+    #[test]
+    fn codemode_section_hides_its_namespaces_from_mcp_servers() {
+        let tools = vec![
+            json!({
+                "name": "mcp__docs__search",
+                "exposure": "codemode",
+                "namespace": {"name": "mcp__docs"}
+            }),
+            json!({
+                "name": "mcp__pending__list",
+                "exposure": "deferred",
+                "namespace": {"name": "mcp__pending"}
+            }),
+            json!({
+                "name": "mcp__direct__run",
+                "exposure": "direct",
+                "namespace": {"name": "mcp__direct"}
+            }),
+        ];
+        let with_section = json!({
+            "systemPromptOptions": {"sections": {"codemode": "MCP namespaces"}}
+        });
+        let listed = codemode_listed_namespaces(&with_section, &tools);
+        assert!(listed.contains("mcp__docs"));
+        assert!(listed.contains("mcp__pending"));
+        assert!(!listed.contains("mcp__direct"));
+        assert_eq!(listed.len(), 2);
+        let without_section = json!({
+            "systemPromptOptions": {"sections": {"codemode": null}}
+        });
+        assert!(codemode_listed_namespaces(&without_section, &tools).is_empty());
+        assert!(codemode_listed_namespaces(&json!({}), &tools).is_empty());
+    }
+}
 #[cfg(test)]
 mod reachability_tests {
     use super::*;

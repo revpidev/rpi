@@ -479,3 +479,352 @@ fn test_entries_validate() {
 fn authorization_error_classification() {
     assert!(McpError::AuthorizationRequired.is_authorization_required());
 }
+
+// -- V111-02 R2-M01: stateless MCP 2026-07-28 connections -------------------
+
+struct StatelessFixture {
+    client: Arc<InMemoryTransport>,
+    server: Arc<InMemoryTransport>,
+    _subscription: rpi_mcp::Unsubscribe,
+}
+
+async fn stateless_fixture(
+    mode: &'static str,
+    list_changed: bool,
+    requests: Arc<Mutex<Vec<Value>>>,
+) -> StatelessFixture {
+    let (client, server) = create_in_memory_transport_pair();
+    let rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let subscription = {
+        let transport = server.clone();
+        let rejected = rejected.clone();
+        server
+            .events()
+            .on_message(Arc::new(move |message: &rpi_mcp::JsonRpcMessage| {
+                let rpi_mcp::JsonRpcMessage::Request { id, method, .. } = message else {
+                    return;
+                };
+                requests.lock().unwrap().push(message.to_json());
+                let id = id.clone();
+                let method = method.clone();
+                let transport = transport.clone();
+                let rejected = rejected.clone();
+                tokio::spawn(async move {
+                    if rejected.load(std::sync::atomic::Ordering::SeqCst) {
+                        match mode {
+                            "exit" => {
+                                let _ = transport.close().await;
+                                return;
+                            }
+                            "refuse" => {
+                                let _ = transport
+                                    .send(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32600,
+                                            "message": "This connection serves the handshake protocol era"
+                                        }
+                                    }))
+                                    .await;
+                                return;
+                            }
+                            "ignore" => return,
+                            _ => {}
+                        }
+                    }
+                    let response = match method.as_str() {
+                        "initialize" => {
+                            rejected.store(true, std::sync::atomic::Ordering::SeqCst);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32022,
+                                    "message": "Unsupported protocol version",
+                                    "data": {"supported": ["2026-07-28"]}
+                                }
+                            })
+                        }
+                        "server/discover" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": {"tools": {"listChanged": list_changed}}
+                            }
+                        }),
+                        "subscriptions/listen" => json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/subscriptions/acknowledged",
+                            "params": {
+                                "_meta": {"io.modelcontextprotocol/subscriptionId": id},
+                                "notifications": {"toolsListChanged": true}
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{"name": "echo", "inputSchema": {"type": "object"}}]
+                            }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "content": [{"type": "text", "text": "ok"}]
+                            }
+                        }),
+                    };
+                    let _ = transport.send(response).await;
+                });
+            }))
+    };
+    server.start().await.unwrap();
+    StatelessFixture {
+        client,
+        server,
+        _subscription: subscription,
+    }
+}
+
+fn connection_with(
+    entry: McpServerEntry,
+    factory: McpTransportFactory,
+    log: Option<Arc<rpi::extensions::mcp::log::McpServerLog>>,
+) -> Arc<McpServerConnection> {
+    Arc::new(McpServerConnection::new(McpServerConnectionOptions {
+        entry,
+        cwd: "/tmp".to_owned(),
+        create_transport: factory,
+        credentials: Arc::new(McpOAuthCredentialStore::new(std::path::Path::new(
+            "/tmp/rpi-mcp-test",
+        ))),
+        provider_token: None,
+        on_tools: Arc::new(|_| {}),
+        on_change: None,
+        log,
+    }))
+}
+
+fn methods(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
+    requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request["method"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn stateless_restarts_a_stdio_server_once_when_initialize_is_rejected() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first = stateless_fixture("exit", false, requests.clone()).await;
+    let second = stateless_fixture("exit", false, requests.clone()).await;
+    let (factory, queue) = queued_factory(vec![
+        first.client.clone() as Arc<dyn McpTransport>,
+        second.client.clone() as Arc<dyn McpTransport>,
+    ]);
+    let connection = connection_with(stdio_entry("fake"), factory, None);
+    let client = connection.get_client().await.unwrap();
+    assert_eq!(
+        client.protocol_version().as_deref(),
+        Some(rpi_mcp::STATELESS_PROTOCOL_VERSION)
+    );
+    assert_eq!(connection.tools().len(), 1);
+    assert!(queue.lock().unwrap().is_empty(), "both transports used");
+    assert_eq!(
+        methods(&requests),
+        [
+            "initialize",
+            "server/discover",
+            "server/discover",
+            "tools/list"
+        ]
+    );
+    connection.close().await;
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn stateless_restarts_a_stdio_server_when_it_refuses_stateless_requests_on_that_process() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first = stateless_fixture("refuse", false, requests.clone()).await;
+    let second = stateless_fixture("refuse", false, requests.clone()).await;
+    let (factory, queue) = queued_factory(vec![
+        first.client.clone() as Arc<dyn McpTransport>,
+        second.client.clone() as Arc<dyn McpTransport>,
+    ]);
+    let connection = connection_with(stdio_entry("fake"), factory, None);
+    let client = connection.get_client().await.unwrap();
+    assert_eq!(
+        client.protocol_version().as_deref(),
+        Some(rpi_mcp::STATELESS_PROTOCOL_VERSION)
+    );
+    assert!(queue.lock().unwrap().is_empty(), "both transports used");
+    assert_eq!(
+        methods(&requests),
+        [
+            "initialize",
+            "server/discover",
+            "server/discover",
+            "tools/list"
+        ]
+    );
+    connection.close().await;
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn stateless_reports_the_first_failure_and_does_not_restart_after_a_timeout() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first = stateless_fixture("refuse", false, requests.clone()).await;
+    let second = ScriptedServer::start().await;
+    let (factory, queue) = queued_factory(vec![
+        first.client.clone() as Arc<dyn McpTransport>,
+        second.transport.clone(),
+    ]);
+    let connection = connection_with(stdio_entry("fake"), factory, None);
+    let error = match connection.get_client().await {
+        Ok(_) => panic!("expected a connection failure"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("This connection serves the handshake protocol era"),
+        "{error}"
+    );
+    assert!(queue.lock().unwrap().is_empty(), "restarted once");
+
+    let ignoring = stateless_fixture("ignore", false, Arc::new(Mutex::new(Vec::new()))).await;
+    let (factory, queue) = queued_factory(vec![ignoring.client.clone() as Arc<dyn McpTransport>]);
+    let mut entry = stdio_entry("fake");
+    if let McpServerConfig::Stdio(config) = &mut entry.config {
+        config.common.timeout = Some(0.05);
+    }
+    let connection = connection_with(entry, factory, None);
+    let error = match connection.get_client().await {
+        Ok(_) => panic!("expected a connection failure"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("MCP request timed out after 50ms"),
+        "{error}"
+    );
+    assert!(queue.lock().unwrap().is_empty(), "no restart after timeout");
+    drop((first, second, ignoring));
+}
+
+#[tokio::test]
+async fn stateless_connection_asks_for_log_messages_and_follows_tool_changes() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fixture = stateless_fixture("stay", true, requests.clone()).await;
+    let (factory, _queue) = queued_factory(vec![fixture.client.clone() as Arc<dyn McpTransport>]);
+    let log_path =
+        std::env::temp_dir().join(format!("rpi-mcp-v111-test-{}.log", std::process::id()));
+    let log = Arc::new(rpi::extensions::mcp::log::McpServerLog::new(&log_path));
+    let connection = connection_with(stdio_entry("fake"), factory, Some(log));
+    connection.get_client().await.unwrap();
+    let discover = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|request| request["method"] == "server/discover")
+        .cloned()
+        .expect("discover sent");
+    assert_eq!(
+        discover["params"]["_meta"]["io.modelcontextprotocol/logLevel"],
+        "info"
+    );
+    assert_eq!(
+        discover["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["name"],
+        "rpi"
+    );
+    for _ in 0..100 {
+        if methods(&requests)
+            .iter()
+            .any(|method| method == "subscriptions/listen")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        methods(&requests)
+            .iter()
+            .any(|method| method == "subscriptions/listen")
+    );
+    let listen = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|request| request["method"] == "subscriptions/listen")
+        .cloned()
+        .unwrap();
+    assert_eq!(listen["params"]["notifications"]["toolsListChanged"], true);
+    let _ = fixture
+        .server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed",
+            "params": {}
+        }))
+        .await;
+    for _ in 0..100 {
+        if methods(&requests)
+            .iter()
+            .filter(|method| *method == "tools/list")
+            .count()
+            == 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        methods(&requests)
+            .iter()
+            .filter(|method| *method == "tools/list")
+            .count(),
+        2
+    );
+    connection.close().await;
+    let _ = std::fs::remove_file(log_path);
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn explicit_stateless_protocol_skips_initialize_and_legacy_does_not_restart() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fixture = stateless_fixture("stay", false, requests.clone()).await;
+    let (factory, _queue) = queued_factory(vec![fixture.client.clone() as Arc<dyn McpTransport>]);
+    let entry = McpServerEntry {
+        name: "pinned".to_owned(),
+        config: validate_mcp_server_config(
+            "pinned",
+            &json!({"command": "unused", "protocol": "2026-07-28"}),
+        )
+        .unwrap(),
+        source: "test".to_owned(),
+        scope: Some(McpScope::Global),
+        override_path: None,
+    };
+    let connection = connection_with(entry, factory, None);
+    connection.get_client().await.unwrap();
+    assert_eq!(methods(&requests), ["server/discover", "tools/list"]);
+    connection.close().await;
+    drop(fixture);
+
+    let legacy = ScriptedServer::start().await;
+    let (factory, queue) = queued_factory(vec![legacy.transport.clone()]);
+    let connection = connection_with(stdio_entry("legacy"), factory, None);
+    connection.get_client().await.unwrap();
+    assert!(queue.lock().unwrap().is_empty());
+    connection.close().await;
+    drop(legacy);
+}

@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex, Weak};
 use rpi_mcp::oauth::{OAuthChallenge, parse_www_authenticate};
 use rpi_mcp::types::{CallToolResult, ListPage, Resource, ResourceTemplate, Tool as McpTool};
 use rpi_mcp::{
-    AuthProvider, ClientState, McpClient, McpClientOptions, McpError, McpRequestOptions,
-    McpTransport, Root, StderrMode, StdioTransport, StdioTransportOptions, StreamableHttpTransport,
-    StreamableHttpTransportOptions,
+    AuthProvider, ClientState, LoggingLevel, McpClient, McpClientOptions, McpError,
+    McpProtocolMode, McpRequestOptions, McpTransport, Root, STATELESS_PROTOCOL_VERSION, StderrMode,
+    StdioTransport, StdioTransportOptions, StreamableHttpTransport, StreamableHttpTransportOptions,
+    SubscriptionFilter,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -34,6 +35,13 @@ const STDERR_TAIL_CHARS: usize = 2_000;
 /// Delays between attempts to connect to an HTTP server that failed with a
 /// transient error (`CONNECT_RETRY_DELAYS_MS`, runtime.ts:50).
 const CONNECT_RETRY_DELAYS_MS: [u64; 2] = [250, 1_000];
+/// Delays before reopening the tool change subscription of a server on MCP
+/// 2026-07-28 after it ended, by the number of ends in a row
+/// (`LISTEN_RETRY_DELAYS_MS`, runtime.ts:60).
+const LISTEN_RETRY_DELAYS_MS: [u64; 3] = [1_000, 5_000, 30_000];
+/// Bounds `server/discover` of a stdio server started again after it
+/// rejected `initialize` (`RESTART_CONNECT_TIMEOUT_MS`, runtime.ts:67).
+const RESTART_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
 /// `ServerState` (runtime.ts:56).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,17 +545,43 @@ impl McpServerConnection {
         } else {
             &[]
         };
+        let configured = self.entry.config.protocol();
+        let mut protocol = configured.unwrap_or(McpProtocolMode::Auto);
+        // Set once a stdio server was started again with the stateless
+        // revision; reported if that fails too.
+        let mut rejected: Option<McpError> = None;
         let mut attempt = 0;
         loop {
             *lock(&self.stderr_tail) = None;
-            match self.connect_once().await {
+            let connect_timeout_ms = rejected
+                .as_ref()
+                .map(|_| RESTART_CONNECT_TIMEOUT_MS.min(self.timeout_ms()));
+            match self.connect_once(protocol, connect_timeout_ms).await {
                 Ok(client) => return Ok(client),
                 Err(error) => {
+                    // A stdio server that only speaks the stateless revision
+                    // may exit after rejecting `initialize`, or refuse it on
+                    // that process; start it once more with that revision.
+                    // Not after a timeout: that server ignores requests it
+                    // does not know.
+                    let restart = configured.is_none()
+                        && rejected.is_none()
+                        && self.entry.config.url().is_none()
+                        && error.is_initialize_rejected()
+                        && !error
+                            .initialize_rejected_discover_error()
+                            .is_some_and(McpError::is_timeout);
+                    if restart && !self.is_closed() {
+                        rejected = Some(error);
+                        protocol = McpProtocolMode::Stateless20260728;
+                        continue;
+                    }
+                    let reported = rejected.clone().unwrap_or_else(|| error.clone());
                     let Some(delay) = retries.get(attempt) else {
-                        return Err(self.connect_failed(error));
+                        return Err(self.connect_failed(reported));
                     };
                     if self.is_closed() || !error.is_transient() {
-                        return Err(self.connect_failed(error));
+                        return Err(self.connect_failed(reported));
                     }
                     attempt += 1;
                     // The wait between retries is cancelled by `close()`
@@ -557,7 +591,7 @@ impl McpServerConnection {
                         () = self.shutdown.cancelled() => {}
                     }
                     if self.is_closed() {
-                        return Err(self.connect_failed(error));
+                        return Err(self.connect_failed(reported));
                     }
                 }
             }
@@ -572,17 +606,28 @@ impl McpServerConnection {
     }
 
     /// `connectOnce` (runtime.ts:442).
-    async fn connect_once(self: &Arc<Self>) -> Result<Arc<McpClient>, McpError> {
+    async fn connect_once(
+        self: &Arc<Self>,
+        protocol: McpProtocolMode,
+        connect_timeout_ms: Option<u64>,
+    ) -> Result<Arc<McpClient>, McpError> {
         let transport = (self.create_transport)(&self.entry, &self.cwd, self.transport_auth())
             .map_err(McpError::Transport)?;
         let mut options = McpClientOptions::new("rpi", crate::config::VERSION);
+        options.protocol = protocol;
         options.request_timeout_ms = Some(self.timeout_ms());
+        options.connect_timeout_ms = connect_timeout_ms;
         options.roots = vec![Root {
             uri: path_to_file_url(&self.cwd),
             name: Path::new(&self.cwd)
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
         }];
+        if self.log.is_some() {
+            // Servers on the stateless revision send log messages only for
+            // requests that ask for them.
+            options.log_level = Some(LoggingLevel::Info);
+        }
         let client = McpClient::new(options);
         if let Some(log) = &self.log {
             let log = log.clone();
@@ -682,6 +727,20 @@ impl McpServerConnection {
             *lock(&self.error) = None;
             (self.on_tools)(self);
             self.changed();
+            if setup_client.protocol_version().as_deref() == Some(STATELESS_PROTOCOL_VERSION)
+                && capabilities
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.tools.as_ref())
+                    .and_then(|tools| tools.get("listChanged"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                let connection = self.clone();
+                let client = setup_client.clone();
+                tokio::spawn(async move {
+                    connection.watch_tool_changes(client, generation).await;
+                });
+            }
             Ok(())
         };
         tokio::pin!(setup);
@@ -698,6 +757,75 @@ impl McpServerConnection {
             Ok(()) => Ok(client),
             Err(error) => Err(error),
         }
+    }
+
+    /// `watchToolChanges` (runtime.ts:475): servers on MCP 2026-07-28 send
+    /// tool list changes only on a `subscriptions/listen` stream. Keep one
+    /// open while `client` is the connection, reopen it when it ends, and
+    /// refresh the tools after reopening: changes in between were missed.
+    async fn watch_tool_changes(self: &Arc<Self>, client: Arc<McpClient>, generation: u64) {
+        let last_delay = LISTEN_RETRY_DELAYS_MS[LISTEN_RETRY_DELAYS_MS.len() - 1];
+        let mut ends = 0usize;
+        let mut opened = 0usize;
+        while self.is_current_client(&client).await {
+            let opened_at = tokio::time::Instant::now();
+            match client
+                .listen(
+                    SubscriptionFilter {
+                        tools_list_changed: Some(true),
+                        ..Default::default()
+                    },
+                    Some(self.shutdown.clone()),
+                )
+                .await
+            {
+                Ok(subscription) => {
+                    if subscription.notifications.tools_list_changed != Some(true) {
+                        subscription.close();
+                        return;
+                    }
+                    if opened > 0 {
+                        let connection = self.clone();
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            connection.refresh_tools(client, generation).await;
+                        });
+                    }
+                    let _ = subscription.closed().await;
+                }
+                Err(_) => {
+                    // A failed subscription is reopened below, like one that
+                    // ended.
+                }
+            }
+            ends = if opened_at.elapsed() > std::time::Duration::from_millis(last_delay) {
+                1
+            } else {
+                ends + 1
+            };
+            opened += 1;
+            let Some(delay) = LISTEN_RETRY_DELAYS_MS.get(ends - 1).copied() else {
+                return;
+            };
+            if !self.is_current_client(&client).await {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                () = self.shutdown.cancelled() => return,
+            }
+        }
+    }
+
+    async fn is_current_client(&self, client: &Arc<McpClient>) -> bool {
+        !self.is_closed()
+            && client.connection_state() == ClientState::Connected
+            && self
+                .client
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, client))
     }
 
     /// `refreshTools` (runtime.ts:517).
@@ -1057,6 +1185,7 @@ impl From<McpCallOptions> for McpRequestOptions {
             signal: options.signal,
             timeout_ms: options.timeout_ms,
             on_progress: options.on_progress,
+            on_extension_result: None,
         }
     }
 }

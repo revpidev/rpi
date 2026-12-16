@@ -95,6 +95,9 @@ fn text_of(content: &[ToolResultContent]) -> String {
 /// compact type with the fields scripts read most.
 fn content_block_schema() -> Value {
     json!({
+        // Code mode's `api()` declares a titled type once per answer instead
+        // of repeating it in every signature (result-schema.ts:11 @ v1.10.0).
+        "title": "McpContent",
         "type": "object",
         "properties": {
             "type": {"enum": ["text", "image", "audio", "resource_link", "resource"]},
@@ -754,6 +757,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn result_schema_titles_the_content_block_mcp_content() {
+        let schema = create_mcp_result_schema(None);
+        assert_eq!(
+            schema["properties"]["content"]["items"]["title"],
+            "McpContent"
+        );
+        assert_eq!(content_block_schema()["title"], "McpContent");
+    }
 
     #[test]
     fn names_sanitize_and_hash() {
