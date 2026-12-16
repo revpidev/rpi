@@ -10,8 +10,8 @@
 .pi-subagents/
 .rpi-subagents/
 
-# Local V19 MSRV toolchain cache (RUSTUP_HOME=.v19-cache/rustup)
-.v19-cache/
+# Local build tools and gate/evidence logs (coding-standards §15.6)
+/build/
 
 # Machine-local cargo env (wreq/btls-sys LIBCLANG_PATH etc. — absolute
 # host paths, each machine configures its own; never commit)

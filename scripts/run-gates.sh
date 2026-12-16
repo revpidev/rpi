@@ -19,7 +19,8 @@
 #   bash scripts/run-gates.sh [options]
 #
 # Options:
-#   --out-dir <dir>       Directory for logs and summary.txt (default: mktemp)
+#   --out-dir <dir>       Directory for logs and summary.txt (default: build/logs/gates-<UTC>;
+#                         relative paths resolve against the repository root)
 #   --diff-base <ref>     Enable diff-aware skipping relative to git ref (e.g. HEAD~1, origin/v0.1.10-baseline)
 #   --full                Run every gate unconditionally (tests, doctests, installers)
 #   --runner <mode>       Test runner: parallel (default), cargo-test, or nextest
@@ -31,7 +32,6 @@ set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-PARENT_ROOT=$(cd "$REPO_ROOT/.." && pwd)
 
 OUT_DIR=""
 DIFF_BASE="${RPI_GATES_DIFF_BASE:-}"
@@ -79,10 +79,14 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$OUT_DIR" ]; then
-    OUT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rpi-gates-XXXXXX")
+    OUT_DIR="$REPO_ROOT/build/logs/gates-$(date -u +%Y%m%dT%H%M%SZ)"
 else
-    mkdir -p "$OUT_DIR"
+    case "$OUT_DIR" in
+        /*) ;;
+        *) OUT_DIR="$REPO_ROOT/$OUT_DIR" ;;
+    esac
 fi
+mkdir -p "$OUT_DIR"
 
 cd "$REPO_ROOT"
 unset RPI_NO_GLOBAL_CONTEXT RPI_SUBAGENT_CHILD AI_AGENT
@@ -155,8 +159,8 @@ fi
 PWSH_BIN=""
 if command -v pwsh >/dev/null 2>&1; then
     PWSH_BIN=$(command -v pwsh)
-elif [ -x "$PARENT_ROOT/.v19-cache/pwsh-7.6.9/pwsh" ]; then
-    PWSH_BIN="$PARENT_ROOT/.v19-cache/pwsh-7.6.9/pwsh"
+elif [ -x "$REPO_ROOT/build/tools/pwsh-7.6.9/pwsh" ]; then
+    PWSH_BIN="$REPO_ROOT/build/tools/pwsh-7.6.9/pwsh"
 fi
 
 OVERALL_RC=0
@@ -221,8 +225,8 @@ record_step verify-upstream "$rc" "$(( $(date +%s) - t0 ))"
 DENY_BIN=""
 if command -v cargo-deny >/dev/null 2>&1; then
     DENY_BIN=$(command -v cargo-deny)
-elif [ -x "$PARENT_ROOT/.v19-cache/cargo-tools/bin/cargo-deny" ]; then
-    DENY_BIN="$PARENT_ROOT/.v19-cache/cargo-tools/bin/cargo-deny"
+elif [ -x "$REPO_ROOT/build/tools/cargo-tools/bin/cargo-deny" ]; then
+    DENY_BIN="$REPO_ROOT/build/tools/cargo-tools/bin/cargo-deny"
 fi
 if [ -n "$DENY_BIN" ]; then
     t0=$(date +%s)
@@ -293,7 +297,7 @@ if [ "$RUN_INSTALL_PS1" -eq 1 ]; then
     if [ -n "$PWSH_BIN" ]; then
         DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 "$PWSH_BIN" -NoProfile -File scripts/test-install-ps1.ps1 > "$OUT_DIR/install-ps1.log" 2>&1; rc=$?
     else
-        echo "pwsh not found in PATH or ../.v19-cache/pwsh-7.6.9/pwsh" > "$OUT_DIR/install-ps1.log"
+        echo "pwsh not found in PATH or build/tools/pwsh-7.6.9/pwsh" > "$OUT_DIR/install-ps1.log"
         rc=127
     fi
     record_step install-ps1 "$rc" "$(( $(date +%s) - t0 ))"

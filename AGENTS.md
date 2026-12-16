@@ -96,6 +96,7 @@ it is in scope.
 | `scripts/` | Quality-gate runner (`run-gates.sh`, `run-test-binaries-parallel.py`), disk cleanup (`clean-workspace-disk.py`), parity harnesses (`subagents-parity`, `mcp-parity`, `interactive-ui-parity`, …), and release tooling (`unwrap-release-notes.py`). |
 | `changes/` | Per-version release notes — the changelog single source of truth. |
 | `docs/` | Public protocol/reference contracts (`json-rpc.md`, `codemode.md`). |
+| `build/` | **Gitignored local-only** (`/build/`): `build/tools/` holds machine-local gate tools (e.g. `pwsh-7.6.9/`, `cargo-tools/bin/cargo-deny`); `build/logs/` holds gate logs and task evidence. Never commit it (coding-standards §15.6). |
 
 ## Non-negotiable rules
 
@@ -121,6 +122,7 @@ it is in scope.
      The script automatically strips `RPI_NO_GLOBAL_CONTEXT`,
      `RPI_SUBAGENT_CHILD`, and `AI_AGENT` and checks the `/tmp` free-space
      floor.
+   - Gate logs go under the gitignored `build/logs/` directory (`--out-dir build/logs/<task>-<purpose>`, or the default `build/logs/gates-<UTC>`); local tools live in `build/tools/` (coding-standards §15.6).
    - During iteration or review-fix rounds, `bash scripts/run-gates.sh --diff-base <ref>`
      skips untouched surfaces (untouched installers; docs-only commits skip
      Rust tests and installers). Final merges run the full suite (do not

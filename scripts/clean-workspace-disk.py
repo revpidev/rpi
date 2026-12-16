@@ -11,7 +11,7 @@ Dry-run by default: reports reclaimable bytes across:
   3. Stale test scratch directories in /tmp owned by the current user older
      than --tmp-hours.
   4. Optional --prune-cache-targets: temporary Cargo target/ build trees under
-     ../.v19-cache/ (preserving baseline/candidate/oracle evidence and pwsh).
+     the gitignored build/tools/ directory (preserving pwsh and cargo-tools).
 
 Pass --apply to delete the reported entries.
 """
@@ -247,7 +247,7 @@ def main() -> int:
     parser.add_argument("--target-days", type=float, default=7.0, help="Age threshold in days for stale target/ hashes (default: 7)")
     parser.add_argument("--artifact-days", type=float, default=7.0, help="Age threshold in days for subagent artifacts (default: 7)")
     parser.add_argument("--tmp-hours", type=float, default=24.0, help="Age threshold in hours for user /tmp test scratch (default: 24)")
-    parser.add_argument("--prune-cache-targets", action="store_true", help="Also remove temporary Cargo target/ trees inside ../.v19-cache/")
+    parser.add_argument("--prune-cache-targets", action="store_true", help="Also remove temporary Cargo target/ trees inside build/tools/")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -261,7 +261,7 @@ def main() -> int:
         ("/tmp test scratch", collect_tmp_entries(Path(os.environ.get("TMPDIR", "/tmp")), now - args.tmp_hours * 3600.0)),
     ]
     if args.prune_cache_targets:
-        buckets.append((".v19-cache temporary targets", collect_cache_targets(workspace_root / ".v19-cache")))
+        buckets.append(("build/tools temporary targets", collect_cache_targets(repo_root / "build/tools")))
 
     grand_count = 0
     grand_bytes = 0

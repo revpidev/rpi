@@ -34,5 +34,5 @@ function runs for every guest with data segments; a host that grants no fuel
 before instantiating traps with `instantiate: wasm trap: all fuel consumed by
 WebAssembly` (KI-18, fixed by rpi `5b821e5b`). On Linux the startup function is
 skipped for this guest; adding a `start` function to the WAT reproduces the
-trap there (`.v19-cache/v1110-ki/red/carrier-probe-red.log`: the script fails
+trap there (`build/logs/v1110-ki/red/carrier-probe-red.log`: the script fails
 with the trap text; `green/carrier-probe-green.log`: passes with the fix).
