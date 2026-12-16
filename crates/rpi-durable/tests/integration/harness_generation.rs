@@ -356,6 +356,85 @@ async fn retryable_error_retries_then_succeeds() {
     );
 }
 
+/// V111-06 R2-D03: a retry backoff stores both when it was scheduled (`from`)
+/// and when it is due (`at`), with `from <= at`.
+#[tokio::test]
+async fn retry_backoff_records_from_and_at() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Timer {
+        armed: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    }
+    impl Timer {
+        fn set_timer(self: &Arc<Self>) -> rpi_durable::harness::SetTimer {
+            let timer = Arc::clone(self);
+            Arc::new(
+                move |callback, _delay_ms, _options: rpi_durable::harness::TimerOptions| {
+                    timer.armed.lock().expect("armed").push(callback);
+                    Some(Arc::new(|| {}))
+                },
+            )
+        }
+        fn fire(&self) {
+            let callbacks = std::mem::take(&mut *self.armed.lock().expect("armed"));
+            for callback in callbacks {
+                callback();
+            }
+        }
+    }
+
+    let clock = Arc::new(AtomicU64::new(5_000));
+    let now_clock = Arc::clone(&clock);
+    let timer = Arc::new(Timer::default());
+    let settings = HarnessSettings {
+        retry: Some(ConversationRetryPolicyPatch {
+            base_delay_ms: Some(1_000),
+            max_retries: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let opened = open_with_timing(
+        Arc::new(rpi_durable::storage::MemoryStorage::new()),
+        Vec::new(),
+        Some(settings.into()),
+        test_models(vec![
+            Script::Message(error_message("transient", "Please retry your request")),
+            Script::Message(text_message("ok", StopReason::Stop)),
+        ])
+        .into(),
+        None,
+        Some(Arc::new(move || now_clock.load(Ordering::SeqCst) as f64)),
+        Some(timer.set_timer()),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    let conversation_id = conversation.id();
+    let mut retry = None;
+    for _ in 0..200 {
+        let live = generation_support::live_state(&opened.harness, &conversation_id).await;
+        retry = live.generation.and_then(|generation| generation.retry);
+        if retry.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let retry = retry.expect("retry backoff");
+    assert_eq!(retry.from, 5_000.0);
+    assert_eq!(retry.at, 6_000.0);
+    assert!(retry.from <= retry.at);
+    clock.store(6_000, Ordering::SeqCst);
+    timer.fire();
+    let settled = tokio::time::timeout(Duration::from_secs(5), submission.wait(&context()))
+        .await
+        .expect("settles after backoff")
+        .expect("wait");
+    assert_eq!(settled.status(), "done");
+    opened.harness.close(&context()).await.expect("close");
+}
+
 /// upstream: "fails model_error on a context overflow without compaction".
 #[tokio::test]
 async fn overflow_without_compaction_fails_model_error() {
@@ -1361,6 +1440,7 @@ fn echo_extension() -> Extension {
                 parameters: serde_json::json!({ "type": "object", "properties": {} }),
                 constrained_sampling: None,
             },
+            namespace: None,
             replay: ToolReplay::Unsafe,
             execution_mode: None,
             prepare_arguments: None,
@@ -1842,6 +1922,7 @@ fn controlled_extension(
                 parameters: serde_json::json!({ "type": "object", "properties": {} }),
                 constrained_sampling: None,
             },
+            namespace: None,
             replay: ToolReplay::Safe,
             execution_mode: None,
             prepare_arguments: None,
@@ -2124,6 +2205,7 @@ fn blocking_extension(
                 parameters: serde_json::json!({ "type": "object", "properties": {} }),
                 constrained_sampling: None,
             },
+            namespace: None,
             replay: ToolReplay::Safe,
             execution_mode: None,
             prepare_arguments: None,
@@ -2561,6 +2643,7 @@ fn picture_extension() -> Extension {
                 }),
                 constrained_sampling: None,
             },
+            namespace: None,
             replay: ToolReplay::Unsafe,
             execution_mode: None,
             prepare_arguments: None,

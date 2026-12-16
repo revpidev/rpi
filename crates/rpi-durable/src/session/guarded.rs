@@ -14,8 +14,10 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 
 use crate::chord::context::Context;
-use crate::errors::{StorageError, StorageResult};
-use crate::ids::{ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId};
+use crate::errors::{StorageError, StorageRequestError, StorageResult};
+use crate::ids::{
+    ConversationId, DocumentId, EntryId, Identity, Seq, SubmissionId, TaskId, identity_problem,
+};
 use crate::session::session::SessionImpl;
 use crate::types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentPoint, DocumentQuery,
@@ -144,6 +146,18 @@ impl GuardedStorage {
     }
 }
 
+/// Refuses a read of an identity no backend can keep (`identity_problem`): an
+/// invalid request, failing that read only.
+fn check_read_identity(what: Identity, value: Option<&str>) -> StorageResult<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    match identity_problem(what, value) {
+        Some(problem) => Err(StorageError::Request(StorageRequestError::new(problem))),
+        None => Ok(()),
+    }
+}
+
 #[async_trait]
 impl Storage for GuardedStorage {
     async fn commit(
@@ -247,10 +261,11 @@ impl Storage for GuardedStorage {
         cursor: Option<Cursor>,
         context: &Context,
     ) -> StorageResult<Page<TaskRecord>> {
-        self.call(
-            Some(context),
-            self.inner.scan_tasks(query, limit, cursor, context),
-        )
+        let checked = check_read_identity(Identity::TaskKind, query.kind.as_deref());
+        self.call(Some(context), async move {
+            checked?;
+            self.inner.scan_tasks(query, limit, cursor, context).await
+        })
         .await
     }
 
@@ -283,11 +298,13 @@ impl Storage for GuardedStorage {
         request_id: &str,
         context: &Context,
     ) -> StorageResult<Option<Arc<SubmissionRecord>>> {
-        self.call(
-            Some(context),
+        let checked = check_read_identity(Identity::RequestId, Some(request_id));
+        self.call(Some(context), async move {
+            checked?;
             self.inner
-                .submission_by_request(conversation_id, request_id, context),
-        )
+                .submission_by_request(conversation_id, request_id, context)
+                .await
+        })
         .await
     }
 
@@ -297,10 +314,12 @@ impl Storage for GuardedStorage {
         at: DocumentPoint,
         context: &Context,
     ) -> StorageResult<Option<DocumentRecord>> {
-        self.call(
-            Some(context),
-            self.inner.find_document(address, at, context),
-        )
+        let checked = check_read_identity(Identity::DocumentKind, Some(&address.kind))
+            .and_then(|()| check_read_identity(Identity::DocumentKey, address.key.as_deref()));
+        self.call(Some(context), async move {
+            checked?;
+            self.inner.find_document(address, at, context).await
+        })
         .await
     }
 
@@ -321,10 +340,13 @@ impl Storage for GuardedStorage {
         cursor: Option<Cursor>,
         context: &Context,
     ) -> StorageResult<Page<DocumentRecord>> {
-        self.call(
-            Some(context),
-            self.inner.scan_documents(query, limit, cursor, context),
-        )
+        let checked = check_read_identity(Identity::DocumentKind, query.kind.as_deref());
+        self.call(Some(context), async move {
+            checked?;
+            self.inner
+                .scan_documents(query, limit, cursor, context)
+                .await
+        })
         .await
     }
 

@@ -294,6 +294,15 @@ pub struct SqliteDatabaseOptions {
 }
 
 /// Default SQLite WAL auto-checkpoint threshold (`node.ts:16`).
+/// A statement's limit as a parameter: `LIMIT +?`. SQLite's planner reads the
+/// value bound to a bare `LIMIT ?`, so every bind of it expires the prepared
+/// statement and each run compiles it again; the unary plus keeps the limit a
+/// parameter the planner does not read, and the statement prepared once
+/// (D83, ERNDL-1297). Callers that bind a limit write this instead of
+/// `LIMIT ?`; a limit that is a constant of the statement stays a literal in
+/// its text.
+pub const BOUND_LIMIT: &str = "LIMIT +?";
+
 pub const DEFAULT_WAL_AUTO_CHECKPOINT_PAGES: i64 = 1_000;
 /// Default busy timeout (`node.ts:17`).
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -822,5 +831,69 @@ impl SqliteDatabase {
             .map_err(|error| StorageError::message(format!("SQLite close failed: {error}")))?;
         reset.disarm();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bound_limit_tests {
+    use super::BOUND_LIMIT;
+    use rusqlite::{Connection, StatementStatus, params};
+
+    fn reprepares(conn: &Connection, sql: &str, limits: &[i64]) -> i32 {
+        // Settle the cached statement on its first bind, then count reparses
+        // caused by later limit values.
+        {
+            let mut statement = conn.prepare_cached(sql).expect("prepare");
+            let mut rows = statement.query(params![4i64, 1i64]).expect("query");
+            while rows.next().expect("row").is_some() {}
+        }
+        let before = conn
+            .prepare_cached(sql)
+            .expect("prepare")
+            .get_status(StatementStatus::RePrepare);
+        for limit in limits {
+            let mut statement = conn.prepare_cached(sql).expect("prepare");
+            let mut rows = statement.query(params![4i64, *limit]).expect("query");
+            while rows.next().expect("row").is_some() {}
+        }
+        let after = conn
+            .prepare_cached(sql)
+            .expect("prepare")
+            .get_status(StatementStatus::RePrepare);
+        after - before
+    }
+
+    #[test]
+    fn bound_limit_limits_rows_and_prepares_once_while_bare_limit_reprepares() {
+        assert_eq!(BOUND_LIMIT, "LIMIT +?");
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE numbers (n INTEGER PRIMARY KEY);
+             INSERT INTO numbers VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);",
+        )
+        .expect("setup");
+        let rows = |sql: &str, limit: i64| -> Vec<i64> {
+            let mut statement = conn.prepare_cached(sql).expect("prepare");
+            let mut query = statement.query(params![4i64, limit]).expect("query");
+            let mut values = Vec::new();
+            while let Some(row) = query.next().expect("row") {
+                values.push(row.get(0).expect("number"));
+            }
+            values
+        };
+        let bound = format!("SELECT n FROM numbers WHERE n >= ? ORDER BY n {BOUND_LIMIT}");
+        let bare = "SELECT n FROM numbers WHERE n >= ? ORDER BY n LIMIT ?";
+        assert_eq!(rows(&bound, 2), vec![4, 5]);
+        assert_eq!(rows(&bound, -1), vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(rows(&bound, 0), rows(bare, 0));
+        assert_eq!(
+            reprepares(&conn, &bound, &[1, 1, 5, -1]),
+            0,
+            "LIMIT +? keeps the statement prepared across binds"
+        );
+        assert!(
+            reprepares(&conn, bare, &[1, 1, 5, -1]) > 0,
+            "a bare LIMIT ? expires the statement when its value changes"
+        );
     }
 }

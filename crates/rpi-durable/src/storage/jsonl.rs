@@ -244,6 +244,11 @@ pub struct JsonlStorage {
     memory: MemoryStorage,
     current_only_documents: Mutex<HashSet<DocumentId>>,
     live_task_sidecars: Mutex<HashSet<TaskId>>,
+    /// The sidecar files whose names are on disk with `fsync`: listed at open,
+    /// or created by a commit that flushed the directory. A file a reclamation
+    /// renamed or removed leaves it, so the next commit that appends to it
+    /// flushes the directory before its marker.
+    durable_sidecars: Mutex<HashSet<String>>,
     closed: AtomicBool,
     poison_error: Mutex<Option<String>>,
 }
@@ -261,9 +266,24 @@ impl JsonlStorage {
             .await
             .map_err(|error| error_from_file("path resolution", error))?;
         if !options.read_only {
+            let made = if options.fsync {
+                missing_directories(fs.as_ref(), &absolute, context).await?
+            } else {
+                Vec::new()
+            };
             fs.create_dir(&absolute, true, context)
                 .await
                 .map_err(|error| error_from_file("directory creation", error))?;
+            // A directory the open made has its name in its parent, which only
+            // a flush of the parent puts on disk. An open that stopped between
+            // creating and flushing leaves those names to the system's own
+            // write-back.
+            for dir in made {
+                let parent = parent_of(fs.as_ref(), &dir, context).await?;
+                fs.flush_dir(&parent, context)
+                    .await
+                    .map_err(|error| error_from_file("flush of a new directory's parent", error))?;
+            }
         }
         let main_path = fs
             .join_path(&[absolute.as_str(), MAIN_FILE], context)
@@ -278,6 +298,7 @@ impl JsonlStorage {
             memory: MemoryStorage::new(),
             current_only_documents: Mutex::new(HashSet::new()),
             live_task_sidecars: Mutex::new(HashSet::new()),
+            durable_sidecars: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
             poison_error: Mutex::new(None),
         };
@@ -563,6 +584,11 @@ impl JsonlStorage {
         else {
             return;
         };
+        // Its name on disk may be the old one after a power loss until the
+        // directory is flushed again.
+        if let Ok(mut durable) = self.durable_sidecars.lock() {
+            durable.remove(file);
+        }
         if content.is_empty() {
             let _ = self.fs.remove(&path, true, context).await;
             return;
@@ -622,6 +648,27 @@ impl JsonlStorage {
             .map(|info| info.name.clone())
             .collect();
         sidecar_files.sort();
+        if self.fsync && !self.read_only {
+            // `main.jsonl` made now, before the flush below, so its name is on
+            // disk before any marker: a reclamation destroys records on the
+            // strength of markers in it.
+            self.fs
+                .append_file(&self.main_path, "", context)
+                .await
+                .map_err(|error| error_from_file(&format!("creation of {MAIN_FILE}"), error))?;
+            // A name listed here may be only in memory (a process crash before
+            // a commit flushed the directory): one flush now puts every listed
+            // name on disk, after recovery's removals above.
+            self.fs
+                .flush_dir(&self.directory, context)
+                .await
+                .map_err(|error| error_from_file("flush of the storage directory", error))?;
+            if let Ok(mut durable) = self.durable_sidecars.lock() {
+                for file in &sidecar_files {
+                    durable.insert(file.clone());
+                }
+            }
+        }
 
         let mut parsed_files: Vec<ParsedFile<SidecarRecord>> = Vec::new();
         let mut record_by_key: HashMap<String, ParsedLine<SidecarRecord>> = HashMap::new();
@@ -1099,6 +1146,63 @@ impl JsonlStorage {
     }
 }
 
+/// The directories from `path` up that do not exist yet, deepest first.
+async fn missing_directories(
+    fs: &dyn FileSystem,
+    path: &str,
+    context: &Context,
+) -> StorageResult<Vec<String>> {
+    let mut missing = Vec::new();
+    let mut dir = path.to_string();
+    loop {
+        let exists = fs
+            .exists(&dir, context)
+            .await
+            .map_err(|error| error_from_file("directory check", error))?;
+        if exists {
+            return Ok(missing);
+        }
+        missing.push(dir.clone());
+        let parent = parent_of(fs, &dir, context).await?;
+        if parent == dir {
+            return Ok(missing);
+        }
+        dir = parent;
+    }
+}
+
+/// The absolute path of `dir`'s parent (`dir` itself at a root).
+async fn parent_of(fs: &dyn FileSystem, dir: &str, context: &Context) -> StorageResult<String> {
+    let joined = fs
+        .join_path(&[dir, ".."], context)
+        .await
+        .map_err(|error| error_from_file("path join", error))?;
+    let absolute = fs
+        .absolute_path(&joined, context)
+        .await
+        .map_err(|error| error_from_file("path resolution", error))?;
+    Ok(normalize_path(&absolute))
+}
+
+/// Collapse `.` and `..` components lexically (upstream `absolutePath`
+/// normalizes before comparing a directory with its parent).
+fn normalize_path(path: &str) -> String {
+    use std::path::{Component, PathBuf};
+    let mut normalized = PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
 #[async_trait]
 impl Storage for JsonlStorage {
     async fn commit(
@@ -1144,6 +1248,33 @@ impl Storage for JsonlStorage {
                             return Err(
                                 self.poison(error_from_file(&format!("flush of {file}"), error))
                             );
+                        }
+                    }
+                    // A sidecar this commit created (or one a reclamation
+                    // replaced) has its content on disk, its name not yet: a
+                    // marker that survived it would make the next open fail as
+                    // corrupt.
+                    let needs_flush = {
+                        let durable = self
+                            .durable_sidecars
+                            .lock()
+                            .map_err(|_| StorageError::message("sidecar lock"))?;
+                        sidecars
+                            .iter()
+                            .any(|(file, _)| !durable.contains(file.as_str()))
+                    };
+                    if needs_flush {
+                        let result = self.fs.flush_dir(&self.directory, context).await;
+                        if let Err(error) = result {
+                            return Err(self
+                                .poison(error_from_file("flush of the storage directory", error)));
+                        }
+                        let mut durable = self
+                            .durable_sidecars
+                            .lock()
+                            .map_err(|_| StorageError::message("sidecar lock"))?;
+                        for (file, _) in &sidecars {
+                            durable.insert(file.clone());
                         }
                     }
                 }

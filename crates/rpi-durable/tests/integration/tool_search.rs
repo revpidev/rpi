@@ -48,6 +48,7 @@ fn inner_tool(runs: Arc<AtomicUsize>) -> ToolRegistration {
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,

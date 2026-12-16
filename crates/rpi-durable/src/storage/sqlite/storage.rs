@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::chord::context::Context;
 use crate::chord::delta::{Op, apply_immutable_batches};
 use crate::chord::json::{JsonObject, JsonValue};
-use crate::chord::sqlite::database::{SqliteDatabase, SqliteTransaction, SqliteValue};
+use crate::chord::sqlite::database::{BOUND_LIMIT, SqliteDatabase, SqliteTransaction, SqliteValue};
 use crate::errors::{StorageError, StorageResult};
 use crate::ids::{ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId};
 use crate::storage::scan::{ScanStart, scan_start};
@@ -30,12 +30,6 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 pub(super) fn encode_json<T: serde::Serialize>(value: &T) -> StorageResult<String> {
     Ok(serde_json::to_string(value)?)
-}
-
-/// Some SQLite bindings replace lone UTF-16 surrogates. JSON encoding keeps
-/// indexed identities lossless.
-pub(super) fn encode_indexed_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
 }
 
 struct ScopeColumns {
@@ -73,11 +67,11 @@ pub(super) struct AddressParts {
 pub(super) fn address_parts(kind: &str, scope: &DocumentScope, key: Option<&str>) -> AddressParts {
     let scope = scope_columns(scope);
     AddressParts {
-        kind: encode_indexed_string(kind),
+        kind: kind.to_string(),
         scope_kind: scope.scope_kind,
         owner_id: scope.owner_id,
         family: if key.is_some() { 1 } else { 0 },
-        key_value: encode_indexed_string(key.unwrap_or("")),
+        key_value: key.unwrap_or("").to_string(),
     }
 }
 
@@ -390,7 +384,7 @@ impl SqliteStorage {
             }
             params.push((limit + 1 - values.len()).into());
             let sql = format!(
-                "SELECT record FROM {} WHERE {} ORDER BY id DESC LIMIT ?",
+                "SELECT record FROM {} WHERE {} ORDER BY id DESC {BOUND_LIMIT}",
                 self.schema.tables.entries,
                 clauses.join(" AND ")
             );
@@ -469,7 +463,7 @@ impl SqliteStorage {
             }
             params.push((limit + 1 - values.len()).into());
             let sql = format!(
-                "SELECT record FROM {} WHERE {} ORDER BY id ASC LIMIT ?",
+                "SELECT record FROM {} WHERE {} ORDER BY id ASC {BOUND_LIMIT}",
                 self.schema.tables.entries,
                 clauses.join(" AND ")
             );
@@ -804,7 +798,7 @@ impl Storage for SqliteStorage {
         }
         params.push((limit + 1).into());
         let sql = format!(
-            "SELECT record FROM {} WHERE {} ORDER BY id {} LIMIT ?",
+            "SELECT record FROM {} WHERE {} ORDER BY id {} {BOUND_LIMIT}",
             self.schema.tables.conversations,
             clauses.join(" AND "),
             direction
@@ -895,7 +889,7 @@ impl Storage for SqliteStorage {
         }
         if let Some(kind) = &query.kind {
             clauses.push("kind = ?".to_string());
-            params.push(encode_indexed_string(kind).into());
+            params.push(kind.clone().into());
         }
         if let Some(status) = query.status {
             clauses.push("status = ?".to_string());
@@ -911,7 +905,7 @@ impl Storage for SqliteStorage {
         }
         params.push((limit + 1).into());
         let sql = format!(
-            "SELECT record FROM {} WHERE {} ORDER BY id {} LIMIT ?",
+            "SELECT record FROM {} WHERE {} ORDER BY id {} {BOUND_LIMIT}",
             self.schema.tables.tasks,
             clauses.join(" AND "),
             direction
@@ -966,7 +960,7 @@ impl Storage for SqliteStorage {
         }
         params.push((limit + 1).into());
         let sql = format!(
-            "SELECT record FROM {} WHERE {} ORDER BY id {} LIMIT ?",
+            "SELECT record FROM {} WHERE {} ORDER BY id {} {BOUND_LIMIT}",
             self.schema.tables.submissions,
             clauses.join(" AND "),
             direction
@@ -994,10 +988,7 @@ impl Storage for SqliteStorage {
                     "SELECT record FROM {} WHERE conversation_id = ? AND request_id = ?",
                     self.schema.tables.submissions
                 ),
-                vec![
-                    conversation_id.get().into(),
-                    encode_indexed_string(request_id).into(),
-                ],
+                vec![conversation_id.get().into(), request_id.into()],
             )
             .await?;
         Ok(value.map(Arc::new))
@@ -1084,7 +1075,7 @@ impl Storage for SqliteStorage {
         ];
         if let Some(kind) = &query.kind {
             clauses.push("kind = ?".to_string());
-            params.push(encode_indexed_string(kind).into());
+            params.push(kind.clone().into());
         }
         if query.at.is_current() {
             clauses.push("retired_at IS NULL".to_string());
@@ -1096,7 +1087,7 @@ impl Storage for SqliteStorage {
         }
         params.push((limit + 1).into());
         let sql = format!(
-            "SELECT record FROM {} WHERE {} ORDER BY id LIMIT ?",
+            "SELECT record FROM {} WHERE {} ORDER BY id {BOUND_LIMIT}",
             self.schema.tables.documents,
             clauses.join(" AND ")
         );

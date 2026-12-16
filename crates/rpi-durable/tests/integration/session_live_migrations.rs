@@ -1,4 +1,4 @@
-//! LIVE_DOC v1/v2 to v3 migration fixtures for every storage backend.
+//! LIVE_DOC v1/v2/v3 to v4 migration fixtures for every storage backend.
 
 use super::test_support;
 
@@ -54,12 +54,25 @@ async fn seed(storage: &Arc<dyn Storage>, version: u64) {
         "run": {
             "taskId": 3,
             "inputs": [],
-            "turns": (version == 3).then_some(7),
+            "turns": (version >= 3).then_some(7),
+        },
+        "generation": {
+            "attempt": 1,
+            "retry": if version < 4 {
+                serde_json::json!({ "at": 123, "error": "retry" })
+            } else {
+                serde_json::json!({ "from": 100, "at": 123, "error": "retry" })
+            },
         },
         "compactions": [{
             "taskId": 4,
             "reason": (version == 1).then_some("threshold"),
             "trigger": (version != 1).then_some("threshold"),
+            "retry": if version < 4 {
+                serde_json::json!({ "at": 456, "error": "compaction retry" })
+            } else {
+                serde_json::json!({ "from": 400, "at": 456, "error": "compaction retry" })
+            },
         }],
         "compactionFailure": {
             "taskId": 5,
@@ -114,8 +127,18 @@ async fn verify(storage: Arc<dyn Storage>, version: u64) {
         .await
         .expect("migrated snapshot")
         .expect("document");
-    assert_eq!(first["run"]["turns"], if version == 3 { 7 } else { 0 });
+    assert_eq!(first["run"]["turns"], if version >= 3 { 7 } else { 0 });
+    assert_eq!(
+        first["generation"]["retry"]["from"],
+        if version < 4 { 123 } else { 100 }
+    );
+    assert_eq!(first["generation"]["retry"]["at"], 123);
     assert_eq!(first["compactions"][0]["trigger"], "threshold");
+    assert_eq!(
+        first["compactions"][0]["retry"]["from"],
+        if version < 4 { 456 } else { 400 }
+    );
+    assert_eq!(first["compactions"][0]["retry"]["at"], 456);
     assert!(first["compactions"][0].get("reason").is_none());
     assert_eq!(
         first["compactionFailure"]["trigger"], "overflow",
@@ -160,7 +183,7 @@ async fn verify(storage: Arc<dyn Storage>, version: u64) {
         .await
         .expect("stored")
         .expect("document");
-    assert_eq!(stored.version, 3);
+    assert_eq!(stored.version, 4);
     assert!(
         create_session(Arc::clone(&storage), None)
             .snapshot(
@@ -176,14 +199,14 @@ async fn verify(storage: Arc<dyn Storage>, version: u64) {
 
 #[tokio::test]
 async fn live_versions_migrate_in_memory() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         verify(Arc::new(MemoryStorage::new()), version).await;
     }
 }
 
 #[tokio::test]
 async fn live_versions_migrate_in_jsonl() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         let _cleanup = test_support::TempCleanupGuard("live-jsonl");
         let temp = TempDir::new("live-jsonl");
         let fs: Arc<dyn FileSystem> = Arc::new(StdFileSystem::new(temp.path()));
@@ -204,7 +227,7 @@ async fn live_versions_migrate_in_jsonl() {
 
 #[tokio::test]
 async fn live_versions_migrate_in_sqlite() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         let _cleanup = test_support::TempCleanupGuard("live-sqlite");
         let temp = TempDir::new("live-sqlite");
         let storage = open_node_sqlite_storage(

@@ -545,3 +545,62 @@ async fn the_graph_reports_too_old_and_missing_migration() {
         .await
         .expect("close");
 }
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D10: task-graph mount consistency regression
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn remounting_after_the_last_observer_leaves_reflects_changes_made_while_unmounted() {
+    let (harness, _scheduler) = open_recording().await;
+    let context = context();
+    let conversation = root(&harness).await;
+    let task = create_task(&harness, conversation, "pi.generation").await;
+    let first = harness
+        .observe_task_graph(
+            Arc::new(GraphObserver {
+                values: Arc::new(Mutex::new(Vec::new())),
+                ends: Arc::new(Mutex::new(Vec::new())),
+                panic_on_advance: false,
+            }),
+            &context,
+        )
+        .await
+        .expect("first observe");
+    assert_eq!(
+        first.value.tasks[&task.get().to_string()].state,
+        rpi_durable::harness::task_graph::TaskGraphState::Pending {
+            phase: "prepare".to_string(),
+        }
+    );
+    first.detach.unsubscribe();
+    // Change the task while no observer holds the mount.
+    set_state(
+        &harness,
+        task,
+        TaskState::Running {
+            checkpoint: serde_json::json!({ "phase": "request" }),
+            wake: None,
+        },
+    )
+    .await;
+    let second = harness
+        .observe_task_graph(
+            Arc::new(GraphObserver {
+                values: Arc::new(Mutex::new(Vec::new())),
+                ends: Arc::new(Mutex::new(Vec::new())),
+                panic_on_advance: false,
+            }),
+            &context,
+        )
+        .await
+        .expect("second observe");
+    assert_eq!(
+        second.value.tasks[&task.get().to_string()].state,
+        rpi_durable::harness::task_graph::TaskGraphState::Running {
+            phase: "request".to_string(),
+        }
+    );
+    second.detach.unsubscribe();
+    harness.close(&context).await.expect("close");
+}

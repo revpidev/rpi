@@ -29,7 +29,7 @@ v19-benchmark = ["rpi-tui/v19-benchmark"]
 [dependencies]
 rpi-ai.workspace = true
 rpi-agent.workspace = true
-rpi-codemode.workspace = true
+rpi-codemode = { workspace = true, features = ["sandbox"] }
 rpi-mcp.workspace = true
 rpi-tui.workspace = true
 # Cross-writer settings-file coordination (ADR-0040): the A+B lock protocol

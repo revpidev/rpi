@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::chord::delta::Op;
 use crate::chord::json::JsonObject;
-use crate::ids::{ConversationId, DocumentId, TaskId};
+use crate::ids::{ConversationId, DocumentId, Identity, TaskId, check_identity};
 use crate::types::{
     DocumentAddress, DocumentCreate, DocumentFork, DocumentHistory, DocumentRecord, DocumentScope,
     StoredDocument,
@@ -114,6 +114,9 @@ pub fn define_doc_family(mut definition: DocDefinition) -> DocToken {
 }
 
 fn validate_definition(definition: &DocDefinition) {
+    if let Err(problem) = check_identity(Identity::DocumentKind, &definition.kind) {
+        panic!("{problem}");
+    }
     assert!(
         definition.version >= 1,
         "Document {} version must be a positive integer",
@@ -164,6 +167,9 @@ pub enum DocumentError {
         /// Stored version.
         stored: u64,
     },
+    /// The kind or family key is not a valid identity.
+    #[error("{0}")]
+    Identity(String),
 }
 
 /// Owner argument of document resolution (upstream overload arguments).
@@ -204,6 +210,7 @@ pub fn resolve_address(
     definition: &DocDefinition,
     target: DocTarget<'_>,
 ) -> Result<ResolvedAddress, DocumentError> {
+    check_identity(Identity::DocumentKind, &definition.kind).map_err(DocumentError::Identity)?;
     let address = match (definition.scope, target) {
         (DocScope::Session, DocTarget::Session) => DocumentAddress {
             kind: definition.kind.clone(),
@@ -252,7 +259,10 @@ fn validate_key(
     key: Option<&str>,
 ) -> Result<Option<String>, DocumentError> {
     match (definition.family, key) {
-        (true, Some(key)) => Ok(Some(key.to_string())),
+        (true, Some(key)) => {
+            check_identity(Identity::DocumentKey, key).map_err(DocumentError::Identity)?;
+            Ok(Some(key.to_string()))
+        }
         (true, None) => Err(DocumentError::Target(format!(
             "Document {} requires a family key",
             definition.kind
@@ -508,6 +518,34 @@ mod tests {
             .is_err(),
             "family requires a key"
         );
+    }
+
+    #[test]
+    fn identity_validation_rejects_nul_kinds_and_empty_or_nul_keys() {
+        let mut nul_kind = definition(DocScope::Session, false);
+        nul_kind.kind = "bad\0kind".to_string();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| define_doc(nul_kind)))
+                .is_err(),
+            "define_doc rejects NUL in a document kind"
+        );
+        let mut nul_family = definition(DocScope::Session, true);
+        nul_family.kind = "bad\0kind".to_string();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| define_doc_family(
+                nul_family
+            )))
+            .is_err(),
+            "define_doc_family rejects NUL in a document kind"
+        );
+
+        let family = definition(DocScope::Session, true);
+        let empty = resolve_address(&family, DocTarget::SessionFamily(""));
+        assert!(
+            matches!(empty, Err(DocumentError::Identity(message)) if message.contains("must not be empty"))
+        );
+        let nul = resolve_address(&family, DocTarget::SessionFamily("key\0"));
+        assert!(matches!(nul, Err(DocumentError::Identity(message)) if message.contains("NUL")));
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod harness;
 pub mod inbox;
 pub mod json;
 pub mod live;
+pub mod namespaces;
 pub mod output;
 pub mod parks;
 pub mod prompt;
@@ -60,7 +61,9 @@ pub use context::{
     ContextBounds, ContextRange, MISSING_RESULT_TEXT, active_entries, capture_context_bounds,
     derive_context, is_excluded_stop_reason, order_tool_results, read_context, read_context_from,
 };
-pub use define::{define_extension, define_tool, hook, section, wrap_section, wrap_tool};
+pub use define::{
+    define_extension, define_task, define_tool, hook, section, wrap_section, wrap_tool,
+};
 pub use generation::{GenerationTask, hand_over, start_run};
 pub use harness::{
     BoundConversation, ConversationImpl, HarnessImpl, bound_conversation, open_harness,
@@ -79,9 +82,10 @@ pub use live::{
     compaction_status, end_run, finish_slot, remove_compaction_status, remove_nested_slots,
     settle_scheduler_outcome, tool_slot, tool_slot_mut, tool_slot_snapshot,
 };
+pub use namespaces::{declared_namespaces, pending_namespaces};
 pub use output::{OutputBuffer, Progress, bound_output, sanitize_output};
 pub use parks::{ParkCarrier, is_composite, is_park, park_error, wrap_composite};
-pub use prompt::{plan_system_entries, render_sections, replay_sections};
+pub use prompt::{plan_system_entry, render_sections, replay_sections};
 pub use provider::{PROVIDER_DOC, ProviderState, ensure_provider_session_id};
 pub use registry::{
     BUILTIN_TASK_NAMES, COMPACTION_TASK_NAME, GENERATION_TASK_NAME, RegistryImpl, RegistryState,

@@ -22,7 +22,7 @@ pub mod models;
 pub mod output;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
@@ -45,12 +45,11 @@ use crate::session::{DocOwner, Transaction};
 use crate::tools::tool_error;
 use crate::types::{DocumentFork, DocumentHistory};
 
-use describe::namespaces_of as tool_namespaces_of;
 pub use describe::{
     CodemodeCatalog, CodemodeDeclaration, CodemodeGlobalInfo, CodemodeNamespaceInfo,
     CodemodeToolInfo, DEFAULT_CODEMODE_INLINE_BUDGET, DEFAULT_SEARCH_LIMIT, ToolNamespace,
-    codemode_description, codemode_section, declaration_of, declared_namespaces, sample_of,
-    schema_to_type, to_codemode_identifier,
+    codemode_description, codemode_section, declaration_of, declared_namespaces, discovery_catalog,
+    sample_of, schema_to_type, to_codemode_identifier,
 };
 pub use models::{
     CATALOG_GLOBALS, CLASSIFY_TOOL, CODEMODE_INTERNAL_PREFIX, GENERATE_IMAGES_TOOL,
@@ -64,7 +63,7 @@ pub use output::{
 };
 
 /// Version of the stored script contract; a different version refuses replay.
-pub const CODEMODE_MODULE_VERSION: u64 = 2;
+pub const CODEMODE_MODULE_VERSION: u64 = 3;
 /// Name of the tool.
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 /// The code mode tool's own output bounds (upstream `OUTPUT_LIMITS`): the
@@ -76,8 +75,11 @@ const CODEMODE_OUTPUT_LIMITS: crate::harness::types::OutputLimits =
         max_lines: Some(100_000),
         retain: None,
     };
-/// Globals for finding tools, answered from start data.
-pub const DISCOVERY_GLOBALS: [&str; 3] = ["searchTools", "describeTool", "describeNamespace"];
+/// Globals for finding tools, answered from the live discovery catalog.
+pub use rpi_codemode::discovery::DISCOVERY_GLOBALS;
+
+const MAX_TRUNCATION_EXAMPLES: usize = 5;
+const MAX_TRUNCATION_MESSAGE_CHARS: usize = 2048;
 
 fn default_max_output_tokens() -> u64 {
     DEFAULT_MAX_OUTPUT_TOKENS
@@ -122,11 +124,10 @@ pub struct CodemodeStart {
     /// Tools the script can call.
     #[serde(default)]
     pub tools: Vec<CodemodeToolInfo>,
-    /// The namespaces the selected extensions declare (`Extension.namespace`),
-    /// with their tools, as `describeNamespace()` and `searchTools()` see them;
-    /// a namespace without tools yet is listed too.
+    /// Namespaces whose tools may still arrive (`ToolNamespace.pending`): the
+    /// script calls their tools by name.
     #[serde(default)]
-    pub namespaces: Vec<CodemodeNamespaceInfo>,
+    pub pending_namespaces: Vec<String>,
     /// Globals the sandbox exposes.
     #[serde(default)]
     pub globals: Vec<CodemodeGlobalInfo>,
@@ -148,7 +149,7 @@ impl Default for CodemodeStart {
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             store: default_store(),
             tools: Vec::new(),
-            namespaces: Vec::new(),
+            pending_namespaces: Vec::new(),
             globals: Vec::new(),
         }
     }
@@ -829,41 +830,7 @@ fn count_generated_images(value: Option<&JsonValue>) -> usize {
 }
 
 fn agent_tools(agent: &Agent) -> Vec<ToolRegistration> {
-    let mut seen = BTreeSet::new();
-    let mut tools = Vec::new();
-    for tool in agent.callable.iter().chain(agent.deferred.iter()) {
-        if seen.insert(tool.name().to_string()) {
-            tools.push(tool.clone());
-        }
-    }
-    tools
-}
-
-/// The start data's namespaces: every namespace the selected extensions
-/// declare, with the callable tools that belong to each (a namespace without
-/// tools yet is listed with none).
-pub fn namespaces_of(
-    tools: &[ToolRegistration],
-    extensions: &[Arc<Extension>],
-) -> Vec<CodemodeNamespaceInfo> {
-    let tool_namespaces = tool_namespaces_of(extensions);
-    declared_namespaces(extensions)
-        .into_iter()
-        .map(|namespace| CodemodeNamespaceInfo {
-            tools: tools
-                .iter()
-                .filter(|tool| {
-                    tool_namespaces
-                        .get(tool.name())
-                        .is_some_and(|own| own.name == namespace.name)
-                })
-                .map(|tool| tool.name().to_string())
-                .collect(),
-            name: namespace.name,
-            description: namespace.description,
-            instructions: namespace.instructions,
-        })
-        .collect()
+    agent.callable.clone()
 }
 
 fn globals_of(options_models: bool, globals: &[CodemodeGlobalSpec]) -> Vec<CodemodeGlobalInfo> {
@@ -908,7 +875,7 @@ fn start_for(
     options: &CodemodeSourceOptions,
     store: JsonObject,
     tools: Vec<CodemodeToolInfo>,
-    namespaces: Vec<CodemodeNamespaceInfo>,
+    pending_namespaces: Vec<String>,
     globals: Vec<CodemodeGlobalInfo>,
 ) -> CodemodeStart {
     CodemodeStart {
@@ -927,7 +894,7 @@ fn start_for(
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
         store: Value::Object(store),
         tools,
-        namespaces,
+        pending_namespaces,
         globals,
     }
 }
@@ -999,7 +966,11 @@ struct DurableHost<'a> {
     context: Context,
     start_reply: Mutex<JsonValue>,
     rows: Mutex<Vec<(String, CodemodeNestedCall)>>,
-    catalog: CodemodeCatalog,
+    declared_tools: BTreeSet<String>,
+    pending_namespaces: Vec<String>,
+    truncations: Mutex<Vec<(u64, String)>>,
+    truncated_calls: AtomicUsize,
+    stopped: AtomicBool,
     generated_images: AtomicUsize,
 }
 
@@ -1033,9 +1004,87 @@ impl<'a> DurableHost<'a> {
             context: context.clone(),
             start_reply: Mutex::new(start_reply.unwrap_or(JsonValue::Null)),
             rows: Mutex::new(Vec::new()),
-            catalog: CodemodeCatalog::new(start.tools.clone(), start.namespaces.clone()),
+            declared_tools: start.tools.iter().map(|tool| tool.name.clone()).collect(),
+            pending_namespaces: start.pending_namespaces.clone(),
+            truncations: Mutex::new(Vec::new()),
+            truncated_calls: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
             generated_images: AtomicUsize::new(0),
         }
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Keep the tool's own truncation and spill notices off the script value
+    /// and on the outer result.
+    fn note_truncation(&self, call_id: u64, name: &str, diagnostics: &[ToolDiagnostic]) {
+        let Some(truncated) = diagnostics
+            .iter()
+            .find(|note| note.code.as_deref() == Some("truncated"))
+        else {
+            return;
+        };
+        self.truncated_calls.fetch_add(1, Ordering::SeqCst);
+        let mut truncations = match self.truncations.lock() {
+            Ok(truncations) => truncations,
+            Err(_) => return,
+        };
+        if truncations.len() == MAX_TRUNCATION_EXAMPLES {
+            let Some(last) = truncations.last() else {
+                return;
+            };
+            if call_id > last.0 {
+                return;
+            }
+            truncations.pop();
+        }
+        let spill = diagnostics
+            .iter()
+            .find(|note| note.code.as_deref() == Some("full_output"));
+        let mut message = cut(
+            &format!(
+                "tools.{}: {}",
+                to_codemode_identifier(name),
+                truncated.message
+            ),
+            MAX_TRUNCATION_MESSAGE_CHARS,
+        );
+        if let Some(spill) = spill {
+            message.push('\n');
+            message.push_str(&cut(&spill.message, MAX_TRUNCATION_MESSAGE_CHARS));
+        }
+        truncations.push((call_id, message));
+        truncations.sort_by_key(|(id, _)| *id);
+    }
+
+    fn truncation_diagnostics(&self) -> Vec<ToolDiagnostic> {
+        let truncations = self
+            .truncations
+            .lock()
+            .map(|truncations| truncations.clone())
+            .unwrap_or_default();
+        let mut diagnostics: Vec<ToolDiagnostic> = truncations
+            .into_iter()
+            .map(|(_, message)| ToolDiagnostic {
+                severity: DiagnosticSeverity::Warn,
+                code: Some("nested_output_truncated".to_string()),
+                message,
+            })
+            .collect();
+        let omitted = self
+            .truncated_calls
+            .load(Ordering::SeqCst)
+            .saturating_sub(diagnostics.len());
+        if omitted > 0 {
+            diagnostics.push(ToolDiagnostic {
+                severity: DiagnosticSeverity::Warn,
+                code: Some("nested_output_truncated".to_string()),
+                message: format!("Additional nested calls with truncated output: {omitted}."),
+            });
+        }
+        diagnostics
     }
 
     /// Images `models.generateImages()` returned in this run, shown or not.
@@ -1440,46 +1489,12 @@ impl<'a> DurableHost<'a> {
 
     async fn discover(&self, name: &str, args: &Value) -> Result<JsonValue, String> {
         let list = args.as_array().cloned().unwrap_or_default();
-        match name {
-            "describeTool" => {
-                let Some(Value::String(name)) = list.first() else {
-                    return Err("describeTool() expects a tool name".to_string());
-                };
-                Ok(self.catalog.describe_tool(name).unwrap_or(Value::Null))
-            }
-            "describeNamespace" => {
-                let Some(Value::String(name)) = list.first() else {
-                    return Err("describeNamespace() expects a namespace name".to_string());
-                };
-                Ok(self.catalog.describe_namespace(name).unwrap_or(Value::Null))
-            }
-            "searchTools" => {
-                let Some(Value::String(query)) = list.first() else {
-                    return Err("searchTools() expects a query string".to_string());
-                };
-                let options = list.get(1).and_then(Value::as_object);
-                let limit = match options.and_then(|options| options.get("limit")) {
-                    None | Some(Value::Null) => DEFAULT_SEARCH_LIMIT,
-                    Some(value) => match value.as_u64() {
-                        Some(limit) if limit > 0 => limit as usize,
-                        _ => {
-                            return Err(
-                                "searchTools() limit must be a positive integer".to_string()
-                            );
-                        }
-                    },
-                };
-                let namespace = match options.and_then(|options| options.get("namespace")) {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(namespace)) => Some(namespace.as_str()),
-                    Some(_) => {
-                        return Err("searchTools() namespace must be a string".to_string());
-                    }
-                };
-                Ok(Value::Array(self.catalog.search(query, limit, namespace)))
-            }
-            other => Err(format!("Unknown discovery global {other}")),
-        }
+        let agent = self
+            .api
+            .agent(&self.context)
+            .await
+            .map_err(|error| error.to_string())?;
+        rpi_codemode::discovery::discover(&discovery_catalog(&agent), name, &list)
     }
 }
 
@@ -1510,7 +1525,7 @@ impl CodemodeHost for DurableHost<'_> {
             return Err(self.replay_divergence(message));
         }
         self.wait_for_call(key).await?;
-        self.begin_row(key, name, &args);
+        let call_id = self.begin_row(key, name, &args);
         let stored = {
             let journal = self
                 .journal
@@ -1526,6 +1541,12 @@ impl CodemodeHost for DurableHost<'_> {
             };
             self.finish_row(key, &stored);
             self.observe_generated_images(name, &stored);
+            if !self.stopped.load(Ordering::SeqCst)
+                && stored.structured != Some(true)
+                && !stored.diagnostics.is_empty()
+            {
+                self.note_truncation(call_id, name, &stored.diagnostics);
+            }
             self.context.telemetry().add_event(
                 "pi.durable.replay",
                 json!({ "tool.name": name })
@@ -1535,6 +1556,13 @@ impl CodemodeHost for DurableHost<'_> {
             );
             return Ok(stored);
         }
+        // A tool the script started without is a pending namespace's, which
+        // may still arrive.
+        let namespace = if self.declared_tools.contains(name) {
+            None
+        } else {
+            rpi_codemode::pending_namespace_of(name, &self.pending_namespaces).map(str::to_string)
+        };
         let result = self
             .api
             .execute_tool(
@@ -1544,12 +1572,19 @@ impl CodemodeHost for DurableHost<'_> {
                 NestedCallOptions {
                     key: Some(key.to_string()),
                     progress: None,
+                    namespace,
                 },
             )
             .await
             .map_err(|error| self.replay_divergence(error.to_string()))?;
         self.finish_row(key, &result);
         self.observe_generated_images(name, &result);
+        if !self.stopped.load(Ordering::SeqCst)
+            && result.structured != Some(true)
+            && !result.diagnostics.is_empty()
+        {
+            self.note_truncation(call_id, name, &result.diagnostics);
+        }
         let at = self.now()?;
         let stored = result.clone();
         self.record_journal(|journal| journal.record(key, name, &args, at, stored))
@@ -1627,19 +1662,45 @@ impl CodemodeHost for DurableHost<'_> {
         limit: usize,
         namespace: Option<&str>,
     ) -> Result<Vec<JsonValue>, String> {
-        Ok(self.catalog.search(query, limit, namespace))
+        let mut options = serde_json::Map::new();
+        options.insert("limit".to_string(), json!(limit));
+        if let Some(namespace) = namespace {
+            options.insert("namespace".to_string(), json!(namespace));
+        }
+        let value = self
+            .discover("searchTools", &json!([query, Value::Object(options)]))
+            .await?;
+        Ok(value.as_array().cloned().unwrap_or_default())
     }
 
     async fn describe_tool(&self, name: &str) -> Result<Option<JsonValue>, String> {
-        Ok(self.catalog.describe_tool(name))
+        let value = self.discover("describeTool", &json!([name])).await?;
+        Ok((!value.is_null()).then_some(value))
     }
 
     async fn describe_namespace(&self, name: &str) -> Result<Option<JsonValue>, String> {
-        Ok(self.catalog.describe_namespace(name))
+        let value = self.discover("describeNamespace", &json!([name])).await?;
+        Ok((!value.is_null()).then_some(value))
     }
 
     async fn all_tools(&self) -> Result<Vec<JsonValue>, String> {
-        Ok(self.catalog.all_tools())
+        let agent = self
+            .api
+            .agent(&self.context)
+            .await
+            .map_err(|error| error.to_string())?;
+        let catalog = discovery_catalog(&agent);
+        Ok(catalog
+            .tools
+            .into_iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "jsName": to_codemode_identifier(&tool.name),
+                    "description": tool.description.unwrap_or_default(),
+                })
+            })
+            .collect())
     }
 
     async fn call_global(
@@ -1802,7 +1863,7 @@ impl ToolExecute for CodemodeTool {
             .map_err(|error| tool_error(error.to_string()))?;
         let tools = agent_tools(&agent);
         let declared: Vec<CodemodeToolInfo> = tools.iter().map(CodemodeToolInfo::of).collect();
-        let namespaces = namespaces_of(&tools, &agent.extensions);
+        let pending = crate::harness::namespaces::pending_namespaces(&agent.extensions);
         let globals = globals_of(self.models, &self.globals);
         let task_id = api.task_id();
         let conversation_id = api.conversation_id();
@@ -1814,13 +1875,13 @@ impl ToolExecute for CodemodeTool {
             let code = code.clone();
             let fingerprint = fingerprint.clone();
             let declared = declared.clone();
-            let namespaces = namespaces.clone();
+            let pending = pending.clone();
             let globals = globals.clone();
             let commit: ToolCommitFn = Arc::new(move |tx: &mut Transaction| {
                 let code = code.clone();
                 let fingerprint = fingerprint.clone();
                 let declared = declared.clone();
-                let namespaces = namespaces.clone();
+                let pending = pending.clone();
                 let globals = globals.clone();
                 let source_options = source_options_for_commit.clone();
                 Box::pin(async move {
@@ -1858,7 +1919,7 @@ impl ToolExecute for CodemodeTool {
                                 &source_options,
                                 store.values,
                                 declared,
-                                namespaces,
+                                pending,
                                 globals,
                             );
                             state.start = Some(start.clone());
@@ -1948,7 +2009,9 @@ impl ToolExecute for CodemodeTool {
             host.set_start_reply(reply.clone());
             self.store_start_reply(api, task_id, reply, context).await?;
         }
-        let outcome = match self.sandbox.run(start.clone(), &host, context).await {
+        let run_result = self.sandbox.run(start.clone(), &host, context).await;
+        host.stop();
+        let outcome = match run_result {
             Ok(outcome) => {
                 // A host close or caller abort is not the script's result.
                 if context
@@ -1995,13 +2058,15 @@ impl ToolExecute for CodemodeTool {
             full_output_path: formatted.full_output_path.clone(),
             structured_output: outcome.structured_output.clone(),
         };
+        let mut diagnostics = outcome.diagnostics.clone();
+        diagnostics.extend(host.truncation_diagnostics());
         let result = ToolExecutionResult {
             output: Some(formatted.content),
             is_error: Some(outcome.is_error),
             details: Some(
                 serde_json::to_value(&details).unwrap_or_else(|_| json!({ "calls": [] })),
             ),
-            diagnostics: Some(outcome.diagnostics.clone()),
+            diagnostics: Some(diagnostics),
             ..Default::default()
         };
         // As upstream: a failed script does not commit its store writes.
@@ -2101,6 +2166,7 @@ pub fn create_codemode_tool(options: CodemodeToolOptions) -> ToolRegistration {
             parameters: parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Safe,
         execution_mode: None,
         prepare_arguments: None,
@@ -2127,14 +2193,34 @@ pub fn create_codemode_extension(options: CodemodeToolOptions) -> Extension {
     }
     let render: PromptRender = Arc::new(move |input, _context| {
         let extensions = input.agent.extensions.clone();
-        let tools: Vec<ToolRegistration> = input
+        let callable: Vec<ToolRegistration> = input
             .agent
             .callable
             .iter()
             .filter(|tool| !is_internal(tool.name()) && !tool.deferred)
             .cloned()
             .collect();
-        Box::pin(async move { codemode_section(&tools, &extensions, inline_budget) })
+        let offered: Vec<ToolRegistration> = callable
+            .iter()
+            .filter(|tool| {
+                input
+                    .agent
+                    .tools
+                    .iter()
+                    .any(|candidate| candidate.name() == tool.name())
+            })
+            .cloned()
+            .collect();
+        let tools: Vec<ToolRegistration> = callable
+            .iter()
+            .filter(|tool| {
+                !offered
+                    .iter()
+                    .any(|candidate| candidate.name() == tool.name())
+            })
+            .cloned()
+            .collect();
+        Box::pin(async move { codemode_section(&tools, &extensions, inline_budget, &offered) })
     });
     define_extension(Extension {
         name: "codemode".to_string(),
@@ -2152,6 +2238,7 @@ mod tests {
         NestedToolExecutionResult {
             task_id: TaskId::from_number(1),
             structured_output: Some(json!({ "value": value })),
+            structured: None,
             is_error: false,
             details: None,
             diagnostics: Vec::new(),

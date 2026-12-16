@@ -66,6 +66,8 @@ pub struct NodeExecutionEnv {
     shell_env: BTreeMap<String, String>,
     watch_options: NodeWatchOptions,
     active_children: Mutex<HashSet<u32>>,
+    /// Whether Windows bash transports apply; `cfg!(windows)` outside tests.
+    windows_shell: bool,
 }
 
 impl NodeExecutionEnv {
@@ -84,6 +86,7 @@ impl NodeExecutionEnv {
             shell_env: options.shell_env,
             watch_options: options.watch,
             active_children: Mutex::new(HashSet::new()),
+            windows_shell: cfg!(windows),
         }
     }
 
@@ -321,16 +324,29 @@ fn invalid(message: &str, path: &str) -> FileError {
 // Shell configuration
 // ---------------------------------------------------------------------------
 
+/// Environment variable carrying the command when [`CommandTransport::Env`]
+/// is selected (ADR-0001/ADR-0054 decision 4: `RPI_BASH_COMMAND`).
+pub const SHELL_COMMAND_ENV_VAR: &str = "RPI_BASH_COMMAND";
+
+/// Runner passed to Windows bash builds (`bash -c <runner>`): the command
+/// arrives whole in `RPI_BASH_COMMAND` instead of the Cygwin-truncated
+/// command line (#12340). `unset` shares the command's first line so
+/// `$LINENO` matches `bash -c`; a missing variable fails explicitly; `--`
+/// keeps a command starting with `-` from being read as an `eval` option;
+/// child processes do not inherit the variable.
+const WINDOWS_ENV_COMMAND_RUNNER: &str = ": \"${RPI_BASH_COMMAND?rpi: the command was not passed in RPI_BASH_COMMAND}\"; eval -- \"unset RPI_BASH_COMMAND; $RPI_BASH_COMMAND\"";
+
 struct ShellConfig {
     shell: String,
     args: Vec<String>,
     command_transport: CommandTransport,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandTransport {
     Argv,
     Stdin,
+    Env,
 }
 
 /// Whether `path` is the legacy WSL `bash.exe` launcher. With `SystemRoot`
@@ -374,12 +390,57 @@ fn is_absolute_windows_root(root: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+fn normalize_windows_path(path: &str) -> String {
+    let unified = path.replace('/', "\\");
+    let mut segments: Vec<&str> = Vec::new();
+    for (index, segment) in unified.split('\\').enumerate() {
+        match segment {
+            "" if index == 0 => segments.push(""),
+            "." | "" => {}
+            ".." => {
+                if segments.len() > 1 {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    segments.join("\\").to_lowercase()
+}
+
+/// Whether `path` is a Windows bash build (Git Bash, MSYS2, Cygwin). Launchers
+/// under `WindowsApps` (the `bash.exe` alias and its package directories)
+/// start WSL, which does not receive Windows environment variables, so they
+/// keep the argv transport (`isWindowsBashPath`, node.ts:240-244 @ 23b38e60).
+fn is_windows_bash_path(path: &str) -> bool {
+    let normalized = normalize_windows_path(path);
+    let segments: Vec<&str> = normalized.split('\\').collect();
+    let Some((name, parents)) = segments.split_last() else {
+        return false;
+    };
+    (*name == "bash.exe" || *name == "bash") && !parents.contains(&"windowsapps")
+}
+
 fn shell_config_with_root(shell: &str, system_root: Option<&str>) -> ShellConfig {
+    shell_config_with_root_platform(shell, system_root, cfg!(windows))
+}
+
+fn shell_config_with_root_platform(
+    shell: &str,
+    system_root: Option<&str>,
+    windows: bool,
+) -> ShellConfig {
     if is_legacy_wsl_bash_path_with_root(shell, system_root) {
         ShellConfig {
             shell: shell.to_string(),
             args: vec!["-s".to_string()],
             command_transport: CommandTransport::Stdin,
+        }
+    } else if windows && is_windows_bash_path(shell) {
+        ShellConfig {
+            shell: shell.to_string(),
+            args: vec!["-c".to_string(), WINDOWS_ENV_COMMAND_RUNNER.to_string()],
+            command_transport: CommandTransport::Env,
         }
     } else {
         ShellConfig {
@@ -399,10 +460,17 @@ fn path_exists_blocking(path: &str) -> bool {
     std::fs::metadata(path).is_ok()
 }
 
-fn resolve_shell_config(custom_shell_path: &Option<String>) -> Result<ShellConfig, ExecutionError> {
+fn resolve_shell_config(
+    custom_shell_path: &Option<String>,
+    windows: bool,
+) -> Result<ShellConfig, ExecutionError> {
     if let Some(custom) = custom_shell_path {
         if path_exists_blocking(custom) {
-            return Ok(bash_shell_config(custom));
+            return Ok(shell_config_with_root_platform(
+                custom,
+                std::env::var("SystemRoot").ok().as_deref(),
+                windows,
+            ));
         }
         return Err(ExecutionError::new(
             ExecutionErrorCode::ShellUnavailable,
@@ -763,15 +831,20 @@ impl NodeExecutionEnv {
 
         // A string runs through the shell; an argv runs its program directly,
         // without shell parsing.
-        let (program, args, stdin_command) = match &command {
+        let (program, args, stdin_command, env_command) = match &command {
             ShellCommand::Shell(command) => {
-                let config = resolve_shell_config(&self.shell_path)?;
-                let from_stdin = config.command_transport == CommandTransport::Stdin;
+                let config = resolve_shell_config(&self.shell_path, self.windows_shell)?;
+                let transport = config.command_transport;
                 let mut args = config.args;
-                if !from_stdin {
+                if transport == CommandTransport::Argv {
                     args.push(command.clone());
                 }
-                (config.shell, args, from_stdin.then(|| command.clone()))
+                (
+                    config.shell,
+                    args,
+                    (transport == CommandTransport::Stdin).then(|| command.clone()),
+                    (transport == CommandTransport::Env).then(|| command.clone()),
+                )
             }
             ShellCommand::Argv(argv) => {
                 let Some(first) = argv.first() else {
@@ -780,7 +853,7 @@ impl NodeExecutionEnv {
                         "Empty argv: no program to run",
                     ));
                 };
-                (first.clone(), argv[1..].to_vec(), None)
+                (first.clone(), argv[1..].to_vec(), None, None)
             }
         };
 
@@ -791,7 +864,10 @@ impl NodeExecutionEnv {
             ));
         }
 
-        let environment = shell_env(&self.shell_env, &options.env, options.inherit_env);
+        let mut environment = shell_env(&self.shell_env, &options.env, options.inherit_env);
+        if let Some(env_command) = env_command {
+            environment.insert(SHELL_COMMAND_ENV_VAR.to_string(), env_command);
+        }
         let mut child = self
             .spawn_child(
                 &program,
@@ -1520,6 +1596,13 @@ impl FileSystem for NodeExecutionEnv {
         file.sync_all()
             .await
             .map_err(|error| to_file_error(&error, Some(&resolved)))
+    }
+
+    async fn flush_dir(&self, path: &str, context: &Context) -> Result<(), FileError> {
+        abort_result(context, None)?;
+        let resolved = self.resolve(path);
+        let fs = crate::fs::StdFileSystem::new(self.cwd_string());
+        crate::fs::FileSystem::flush_dir(&fs, &resolved, context).await
     }
 
     async fn rename_file(
@@ -2357,5 +2440,159 @@ mod legacy_wsl_tests {
             "\\server\\share\\windows\\system32\\bash.exe",
             None
         ));
+    }
+}
+
+#[cfg(test)]
+mod v111_06_shell_tests {
+    use super::*;
+    use crate::chord::context::BACKGROUND_CONTEXT;
+
+    #[test]
+    fn is_windows_bash_path_matches_git_bash_msys_and_cygwin_but_not_wsl_aliases() {
+        assert!(is_windows_bash_path(r"C:\Program Files\Git\bin\bash.exe"));
+        assert!(is_windows_bash_path("C:/Program Files/Git/usr/bin/bash"));
+        assert!(is_windows_bash_path(r"C:\msys64\usr\bin\bash.exe"));
+        assert!(!is_windows_bash_path(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe"
+        ));
+        assert!(!is_windows_bash_path(r"C:\Program Files\Git\bin\sh.exe"));
+        assert!(!is_windows_bash_path(
+            r"C:\Program Files\Git\bin\bash.exe.bak"
+        ));
+    }
+
+    #[test]
+    fn windows_git_bash_selects_the_env_transport_and_keeps_other_transports() {
+        let git_bash =
+            shell_config_with_root_platform(r"C:\Program Files\Git\bin\bash.exe", None, true);
+        assert_eq!(git_bash.command_transport, CommandTransport::Env);
+        assert_eq!(git_bash.args.len(), 2);
+        assert_eq!(git_bash.args[0], "-c");
+        assert_eq!(git_bash.args[1], WINDOWS_ENV_COMMAND_RUNNER);
+        assert_eq!(SHELL_COMMAND_ENV_VAR, "RPI_BASH_COMMAND");
+        assert_eq!(
+            WINDOWS_ENV_COMMAND_RUNNER,
+            ": \"${RPI_BASH_COMMAND?rpi: the command was not passed in RPI_BASH_COMMAND}\"; eval -- \"unset RPI_BASH_COMMAND; $RPI_BASH_COMMAND\""
+        );
+
+        let unix_style =
+            shell_config_with_root_platform(r"C:\Program Files\Git\bin\bash.exe", None, false);
+        assert_eq!(unix_style.command_transport, CommandTransport::Argv);
+
+        let legacy = shell_config_with_root_platform(
+            r"C:\Windows\System32\bash.exe",
+            Some(r"C:\Windows"),
+            true,
+        );
+        assert_eq!(legacy.command_transport, CommandTransport::Stdin);
+        assert_eq!(legacy.args, vec!["-s".to_string()]);
+
+        let windows_apps = shell_config_with_root_platform(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            None,
+            true,
+        );
+        assert_eq!(windows_apps.command_transport, CommandTransport::Argv);
+        assert_eq!(windows_apps.args, vec!["-c".to_string()]);
+    }
+
+    #[cfg(unix)]
+    fn run_env_runner(command: Option<&str>) -> std::process::Output {
+        let mut process = std::process::Command::new("/bin/bash");
+        process
+            .arg("-c")
+            .arg(WINDOWS_ENV_COMMAND_RUNNER)
+            .env_remove(SHELL_COMMAND_ENV_VAR);
+        if let Some(command) = command {
+            process.env(SHELL_COMMAND_ENV_VAR, command);
+        }
+        process.output().expect("run bash runner")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_runner_preserves_commands_and_isolates_the_variable() {
+        let output = run_env_runner(Some("printf 'a\\nb\\n'"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "a\nb\n");
+
+        let payload = "x".repeat(12_000);
+        let output = run_env_runner(Some(&format!("printf '%s' '{payload}'")));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).len(), 12_000);
+
+        let output = run_env_runner(None);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("RPI_BASH_COMMAND"), "{stderr}");
+
+        let output = run_env_runner(Some("-e"));
+        assert!(!output.status.success(), "eval -- protects leading -");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("-e"), "{stderr}");
+
+        let output = run_env_runner(Some("echo $LINENO\necho $LINENO"));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n2\n");
+
+        let output = run_env_runner(Some(
+            "sh -c 'if [ \"${RPI_BASH_COMMAND+x}\" = x ]; then echo inherited; else echo isolated; fi'",
+        ));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "isolated\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_execution_env_uses_the_env_transport_for_windows_bash() {
+        let mut env = NodeExecutionEnv::new(NodeExecutionEnvOptions {
+            cwd: Some("/tmp".to_string()),
+            shell_path: Some("/bin/bash".to_string()),
+            ..Default::default()
+        });
+        env.windows_shell = true;
+        let captured = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&captured);
+        let on_output: crate::env::types::ShellOutputCallback<'_> =
+            Arc::new(move |text, _context, _info| {
+                if let Ok(mut output) = sink.lock() {
+                    output.push_str(text);
+                }
+            });
+        let result = env
+            .exec(
+                ShellCommand::Shell("printf 'ok\\n'; echo $LINENO".to_string()),
+                Some(ShellExecOptions {
+                    on_output: Some(on_output),
+                    ..Default::default()
+                }),
+                &BACKGROUND_CONTEXT,
+            )
+            .await
+            .expect("exec through env transport");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            captured.lock().expect("output").as_str(),
+            "ok\n1\n",
+            "the env runner preserves the command and its $LINENO"
+        );
+        // The runner receives the command through RPI_BASH_COMMAND; the
+        // command itself cannot see the variable and `$LINENO` matches bash -c.
+        let output = run_env_runner(Some("printf 'ok\\n'; echo $LINENO"));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n1\n");
+
+        let missing = run_env_runner(None);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("RPI_BASH_COMMAND"));
+
+        let dash = run_env_runner(Some("-e"));
+        assert!(!dash.status.success());
+        assert!(String::from_utf8_lossy(&dash.stderr).contains("-e"));
+
+        let isolated = run_env_runner(Some(
+            "sh -c 'if [ \"${RPI_BASH_COMMAND+x}\" = x ]; then echo inherited; else echo isolated; fi'",
+        ));
+        assert_eq!(String::from_utf8_lossy(&isolated.stdout), "isolated\n");
     }
 }

@@ -48,7 +48,7 @@ use crate::harness::json::assign_json;
 use crate::harness::live::{
     LIVE_DOC, LiveState, SlotProgress, ToolSlot, ToolSlotStatus, convert_partial, end_run,
 };
-use crate::harness::prompt::{plan_system_entries, render_sections, replay_sections};
+use crate::harness::prompt::{plan_system_entry, render_sections, replay_sections};
 use crate::harness::registry::{GENERATION_TASK_NAME, TOOL_TASK_NAME};
 use crate::harness::tool::{append_tool_result, harness_error};
 use crate::harness::types::{
@@ -519,11 +519,11 @@ async fn prepare(
     let desired = render_sections(&agent.sections, input, context).await;
     let tools: Vec<Tool> = agent.tools.iter().map(|tool| tool.tool.clone()).collect();
     let timestamp = runtime.now()? as i64;
-    let entries = plan_system_entries(&view, &desired, &tools, timestamp);
+    let entry = plan_system_entry(&view, &desired, &tools, timestamp);
     let threshold = if compacted.is_none() {
         threshold_compaction(
             &view,
-            &entries,
+            entry.as_ref(),
             model.context_window as u64,
             crate::harness::agent::compaction_for(&settings, &reference),
         )
@@ -559,7 +559,7 @@ async fn prepare(
     let stream_options = settings.stream.clone();
     let thinking_level = agent.thinking_level;
     let change: TaskCommitFn = Arc::new(move |tx, _current| {
-        let entries = entries.clone();
+        let entry = entry.clone();
         let reference = reference.clone();
         let stream_options = stream_options.clone();
         Box::pin(async move {
@@ -578,7 +578,7 @@ async fn prepare(
                 .items
                 .first()
                 .map(|entry| entry.id);
-            for entry in &entries {
+            if let Some(entry) = &entry {
                 let record = tx.append_entry(conversation_id, entry.clone()).await?;
                 cutoff = Some(record.id);
             }
@@ -621,7 +621,7 @@ async fn prepare(
 /// Which threshold compaction preparation starts before its request, if any.
 fn threshold_compaction(
     view: &crate::harness::types::ContextView,
-    planned: &[EntryDraft],
+    planned: Option<&EntryDraft>,
     context_window: u64,
     policy: crate::harness::types::CompactionPolicy,
 ) -> Option<ThresholdKind> {
@@ -629,9 +629,8 @@ fn threshold_compaction(
         return None;
     }
     let extra: Vec<Message> = planned
-        .iter()
-        .flat_map(|entry| entry.model.clone().unwrap_or_default())
-        .collect();
+        .and_then(|entry| entry.model.clone())
+        .unwrap_or_default();
     let tokens = estimate_context(view, &extra);
     let blocking = context_window.saturating_sub(policy.reserve_tokens);
     let background = blocking.saturating_sub(policy.background_tokens);
@@ -1138,13 +1137,13 @@ async fn interrupted(
     };
     let policy = runtime.settings().retry;
     let retry = policy.enabled && attempt <= policy.max_retries as u64;
+    let from = runtime.now()?;
     let until = if retry {
-        runtime.now()?
-            + retry_delay_ms(
-                policy.base_delay_ms,
-                policy.max_agent_delay_ms,
-                attempt as u32,
-            ) as f64
+        from + retry_delay_ms(
+            policy.base_delay_ms,
+            policy.max_agent_delay_ms,
+            attempt as u32,
+        ) as f64
     } else {
         0.0
     };
@@ -1201,6 +1200,7 @@ async fn interrupted(
                 state.generation = Some(crate::harness::live::LiveGeneration {
                     attempt,
                     retry: Some(crate::harness::live::RetryStatus {
+                        from,
                         at: until,
                         error: text,
                     }),
@@ -1481,13 +1481,13 @@ async fn classify(
         && is_retryable_assistant_error(&message)
         && policy.enabled
         && attempt <= policy.max_retries as u64;
+    let from = runtime.now()?;
     let until = if retry {
-        runtime.now()?
-            + retry_delay_ms(
-                policy.base_delay_ms,
-                policy.max_agent_delay_ms,
-                attempt as u32,
-            ) as f64
+        from + retry_delay_ms(
+            policy.base_delay_ms,
+            policy.max_agent_delay_ms,
+            attempt as u32,
+        ) as f64
     } else {
         0.0
     };
@@ -1508,6 +1508,7 @@ async fn classify(
                 state.generation = Some(crate::harness::live::LiveGeneration {
                     attempt,
                     retry: Some(crate::harness::live::RetryStatus {
+                        from,
                         at: until,
                         error: message.error_message.clone().unwrap_or_default(),
                     }),
@@ -1979,7 +1980,7 @@ async fn prepare_hook_tasks(
     let mut rejected = Vec::new();
     for requested in requests {
         let name = requested.task.name();
-        if name.starts_with("pi.") {
+        if crate::harness::registry::BUILTIN_TASK_NAMES.contains(&name) {
             rejected.push(format!("A hook cannot start the built-in task {name}"));
             continue;
         }
@@ -2878,7 +2879,7 @@ async fn create_tool_task(
 ) -> SessionResult<TaskId> {
     tx.create_task(TaskCreate {
         kind: TOOL_TASK_NAME.to_string(),
-        version: 3,
+        version: 5,
         input: serde_json::json!({
             "kind": "model",
             "assistant": assistant,

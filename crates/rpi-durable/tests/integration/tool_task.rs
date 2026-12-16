@@ -53,6 +53,7 @@ fn tool_extension(name: &str, parameters: serde_json::Value) -> Extension {
                 parameters,
                 constrained_sampling: None,
             },
+            namespace: None,
             replay: ToolReplay::Unsafe,
             execution_mode: None,
             prepare_arguments: None,
@@ -173,8 +174,8 @@ async fn execute_appends_result_with_output_and_diagnostics() {
         name: "echo".to_string(),
         arguments: serde_json::Map::new(),
         thought_signature: None,
-        namespace: None,
         arguments_error: None,
+        namespace: None,
     };
     let task_id = create_tool_task(&opened, conversation.id(), call).await;
     let settled = opened
@@ -230,8 +231,8 @@ async fn validation_failure_result() {
         name: "strict".to_string(),
         arguments: serde_json::Map::new(),
         thought_signature: None,
-        namespace: None,
         arguments_error: None,
+        namespace: None,
     };
     let task_id = create_tool_task(&opened, conversation.id(), call).await;
     let settled = opened
@@ -295,6 +296,7 @@ fn tool_task_v2_round_trips_and_rejects_legacy_content() {
             thought_signature: None,
         },
         progress: Some(false),
+        namespace: None,
     };
     let encoded = serde_json::to_value(&input).expect("encode input");
     assert_eq!(encoded["kind"], "nested");

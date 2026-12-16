@@ -731,6 +731,7 @@ pub fn create_read_tool_with_options(options: ReadToolOptions) -> ToolRegistrati
             parameters: parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,

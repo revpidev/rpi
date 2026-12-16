@@ -104,6 +104,7 @@ impl ImageProcessor for BuiltinImageProcessor {
         let orientation = image::ImageDecoder::orientation(&mut decoder).ok()?;
         let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
         if INLINE_IMAGE_TYPES.contains(&mime_type)
+            && crate::tools::image::detect_supported_image_mime_type(bytes) == Some(mime_type)
             && orientation == image::metadata::Orientation::NoTransforms
             && image.width() <= limits.max_width
             && image.height() <= limits.max_height
@@ -327,5 +328,109 @@ mod tests {
     #[test]
     fn the_default_byte_limit_is_four_and_a_half_mib() {
         assert_eq!(ImageLimits::default().max_bytes, 4_718_592);
+    }
+    fn bmp(width: u32, height: u32) -> Vec<u8> {
+        let row = (width * 3).div_ceil(4) * 4;
+        let mut bytes = vec![0u8; 54 + (row * height) as usize];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        let len = bytes.len() as u32;
+        bytes[2..6].copy_from_slice(&len.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        bytes[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes[34..38].copy_from_slice(&(row * height).to_le_bytes());
+        for y in 0..height {
+            for x in 0..width {
+                let offset = 54 + y as usize * row as usize + x as usize * 3;
+                bytes[offset] = 0;
+                bytes[offset + 1] = 0;
+                bytes[offset + 2] = 255;
+            }
+        }
+        bytes
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xffff_ffff
+    }
+
+    /// A valid PNG with an `acTL` chunk before `IDAT`: an animated PNG whose
+    /// default image is the first frame.
+    fn apng(width: u32, height: u32) -> Vec<u8> {
+        let png = encode(&noisy(width, height), image::ImageFormat::Png);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&8u32.to_be_bytes());
+        chunk.extend_from_slice(b"acTL");
+        chunk.extend_from_slice(&2u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let mut out = png[..33].to_vec();
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[33..]);
+        out
+    }
+
+    fn jpeg_ls() -> Vec<u8> {
+        // SOI + SOF55 (JPEG-LS) + EOI: detected as unsupported and undecodable.
+        vec![
+            0xff, 0xd8, 0xff, 0xf7, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, 0xff, 0xd9,
+        ]
+    }
+
+    #[test]
+    fn direct_prepare_reencodes_a_bmp_declared_as_webp() {
+        let prepared = BuiltinImageProcessor
+            .prepare(&bmp(4, 4), "image/webp", ImageLimits::default())
+            .expect("prepared");
+        assert_eq!(prepared.mime_type, "image/png");
+        assert_eq!(prepared.converted_from.as_deref(), Some("image/webp"));
+    }
+
+    #[test]
+    fn direct_prepare_reencodes_an_apng_as_a_static_png() {
+        let animated = apng(4, 4);
+        assert_eq!(
+            crate::tools::image::detect_supported_image_mime_type(&animated),
+            None
+        );
+        let prepared = BuiltinImageProcessor
+            .prepare(&animated, "image/png", ImageLimits::default())
+            .expect("prepared");
+        assert_eq!(prepared.mime_type, "image/png");
+        assert_eq!(prepared.converted_from, None);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(prepared.data)
+            .expect("base64");
+        assert_eq!(
+            crate::tools::image::detect_supported_image_mime_type(&decoded),
+            Some("image/png"),
+            "the re-encoded bytes are a static PNG"
+        );
+    }
+
+    #[test]
+    fn direct_prepare_refuses_jpeg_ls() {
+        assert!(
+            BuiltinImageProcessor
+                .prepare(&jpeg_ls(), "image/jpeg", ImageLimits::default())
+                .is_none()
+        );
     }
 }

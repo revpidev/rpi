@@ -390,4 +390,127 @@ mod tests {
             "{notes:?}"
         );
     }
+    fn bmp(width: u32, height: u32) -> Vec<u8> {
+        let row = (width * 3).div_ceil(4) * 4;
+        let mut bytes = vec![0u8; 54 + (row * height) as usize];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        let len = bytes.len() as u32;
+        bytes[2..6].copy_from_slice(&len.to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        bytes[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bytes[34..38].copy_from_slice(&(row * height).to_le_bytes());
+        for y in 0..height {
+            for x in 0..width {
+                let offset = 54 + y as usize * row as usize + x as usize * 3;
+                bytes[offset] = 0;
+                bytes[offset + 1] = 0;
+                bytes[offset + 2] = 255;
+            }
+        }
+        bytes
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xffff_ffff
+    }
+
+    fn apng(width: u32, height: u32) -> Vec<u8> {
+        let png = png(width, height);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&8u32.to_be_bytes());
+        chunk.extend_from_slice(b"acTL");
+        chunk.extend_from_slice(&2u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let mut out = png[..33].to_vec();
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[33..]);
+        out
+    }
+
+    fn jpeg_ls() -> Vec<u8> {
+        vec![
+            0xff, 0xd8, 0xff, 0xf7, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, 0xff, 0xd9,
+        ]
+    }
+
+    #[test]
+    fn fit_image_bmp_converts_to_png_and_records_the_detected_source_type() {
+        let processor = BuiltinImageProcessor;
+        let FittedImage::Fitted { image, notes } =
+            fit_image(&bmp(4, 4), "image/bmp", ImageLimits::default(), &processor)
+        else {
+            panic!("expected a fitted image");
+        };
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(
+            notes,
+            vec!["Converted from image/bmp to image/png.".to_string()]
+        );
+    }
+
+    #[test]
+    fn fit_image_returns_a_jpeg_declared_as_png_as_unchanged_jpeg() {
+        let processor = BuiltinImageProcessor;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let jpeg = bytes.into_inner();
+        let FittedImage::Fitted { image, notes } =
+            fit_image(&jpeg, "image/png", ImageLimits::default(), &processor)
+        else {
+            panic!("expected a fitted image");
+        };
+        assert_eq!(image.mime_type, "image/jpeg");
+        assert_eq!(
+            image.data,
+            base64::engine::general_purpose::STANDARD.encode(&jpeg)
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn fit_image_reencodes_an_apng_as_static_png_without_a_note() {
+        let processor = BuiltinImageProcessor;
+        let FittedImage::Fitted { image, notes } =
+            fit_image(&apng(4, 4), "image/png", ImageLimits::default(), &processor)
+        else {
+            panic!("expected a fitted image");
+        };
+        assert_eq!(image.mime_type, "image/png");
+        assert!(notes.is_empty(), "{notes:?}");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&image.data)
+            .expect("base64");
+        assert_eq!(
+            crate::tools::image::detect_supported_image_mime_type(&decoded),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn fit_image_omits_jpeg_ls() {
+        let processor = BuiltinImageProcessor;
+        let result = fit_image(&jpeg_ls(), "image/jpeg", ImageLimits::default(), &processor);
+        assert!(matches!(result, FittedImage::Omitted { .. }), "{result:?}");
+    }
 }

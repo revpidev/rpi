@@ -512,6 +512,13 @@ impl FileSystem for RecordingFileSystem {
         self.record("flush", path);
         self.inner.flush_file(path, context).await
     }
+    async fn flush_dir(&self, path: &str, context: &Context) -> Result<(), FileError> {
+        self.record("flush_dir", path);
+        self.inner.flush_dir(path, context).await
+    }
+    async fn exists(&self, path: &str, context: &Context) -> Result<bool, FileError> {
+        self.inner.exists(path, context).await
+    }
     async fn remove(&self, path: &str, force: bool, context: &Context) -> Result<(), FileError> {
         self.record("remove", path);
         self.inner.remove(path, force, context).await
@@ -585,9 +592,11 @@ async fn fsync_flushes_sidecars_before_the_marker() {
         .iter()
         .position(|entry| entry.starts_with("flush:task-"))
         .expect("sidecar flush");
+    // The first `main.jsonl` append is the recover-time creation; the last is
+    // the commit marker that must follow the sidecar flush and directory flush.
     let marker_index = operations
         .iter()
-        .position(|entry| entry.starts_with("append:main.jsonl"))
+        .rposition(|entry| entry.starts_with("append:main.jsonl"))
         .expect("marker append");
     assert!(flush_index < marker_index, "operations: {operations:?}");
     cleanup_temp_dirs("rpi-durable-jsonl-fsync-on");
@@ -647,4 +656,250 @@ async fn indexes_entries_and_reports_entry_commit_sequence() {
     );
     storage.close(&BACKGROUND_CONTEXT).await.expect("close");
     cleanup_temp_dirs("rpi-durable-jsonl-entry");
+}
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D01: durable directory flushes for fsync JSONL storage
+// ---------------------------------------------------------------------------
+
+fn recording_fs(dir: &TempDir) -> (Arc<dyn FileSystem>, Arc<Mutex<Vec<String>>>) {
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let fs: Arc<dyn FileSystem> = Arc::new(RecordingFileSystem::new(
+        dir.path().to_path_buf(),
+        Arc::clone(&operations),
+    ));
+    (fs, operations)
+}
+
+fn flush_dir_operations(operations: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    operations
+        .lock()
+        .expect("operations")
+        .iter()
+        .filter(|entry| entry.starts_with("flush_dir:"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn fsync_open_flushes_each_missing_parent_and_creates_main_before_the_directory_flush() {
+    let dir = TempDir::new("rpi-durable-jsonl-flush-open");
+    let (fs, operations) = recording_fs(&dir);
+    let directory = dir.path().join("a").join("b");
+    let storage = JsonlStorage::open(
+        &directory.to_string_lossy(),
+        fs,
+        JsonlStorageOptions {
+            fsync: true,
+            read_only: false,
+        },
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("open");
+    let flushes = flush_dir_operations(&operations);
+    assert_eq!(flushes.len(), 3, "operations: {operations:?}");
+    assert_eq!(flushes[0], "flush_dir:a");
+    assert_eq!(
+        flushes[1],
+        format!(
+            "flush_dir:{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        )
+    );
+    assert_eq!(flushes[2], "flush_dir:b");
+    let operations = operations.lock().expect("operations").clone();
+    let main_created = operations
+        .iter()
+        .position(|entry| entry == "append:main.jsonl")
+        .expect("main creation");
+    let storage_flush = operations
+        .iter()
+        .position(|entry| entry == "flush_dir:b")
+        .expect("storage directory flush");
+    assert!(main_created < storage_flush, "operations: {operations:?}");
+    storage.close(&BACKGROUND_CONTEXT).await.expect("close");
+    cleanup_temp_dirs("rpi-durable-jsonl-flush-open");
+}
+
+#[tokio::test]
+async fn fsync_commit_flushes_a_new_sidecar_directory_once_and_reuses_known_sidecars() {
+    let dir = TempDir::new("rpi-durable-jsonl-flush-new");
+    let (fs, operations) = recording_fs(&dir);
+    let storage = JsonlStorage::open(
+        &dir.path_str(),
+        fs,
+        JsonlStorageOptions {
+            fsync: true,
+            read_only: false,
+        },
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("open");
+    assert_eq!(flush_dir_operations(&operations).len(), 1);
+    let task_id: TaskId = id_from_number(storage.mint_id().await.expect("mint"));
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "ready", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("live task");
+    let after_new = operations.lock().expect("operations").clone();
+    assert_eq!(
+        after_new
+            .iter()
+            .filter(|entry| entry.starts_with("flush_dir:"))
+            .count(),
+        2,
+        "operations: {after_new:?}"
+    );
+    let dir_flush = after_new
+        .iter()
+        .rposition(|entry| entry.starts_with("flush_dir:"))
+        .expect("directory flush");
+    let marker = after_new
+        .iter()
+        .rposition(|entry| entry == "append:main.jsonl")
+        .expect("marker append");
+    assert!(dir_flush < marker, "operations: {after_new:?}");
+
+    // Appending to a sidecar already listed at open or flushed once does not
+    // flush the directory again.
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "running", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("update live task");
+    assert_eq!(flush_dir_operations(&operations).len(), 2);
+    storage.close(&BACKGROUND_CONTEXT).await.expect("close");
+    cleanup_temp_dirs("rpi-durable-jsonl-flush-new");
+}
+
+#[tokio::test]
+async fn fsync_open_lists_existing_sidecars_and_does_not_reflush_them() {
+    let dir = TempDir::new("rpi-durable-jsonl-flush-existing");
+    let (fs, _operations) = recording_fs(&dir);
+    let storage = JsonlStorage::open(
+        &dir.path_str(),
+        fs,
+        JsonlStorageOptions {
+            fsync: true,
+            read_only: false,
+        },
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("open");
+    let task_id: TaskId = id_from_number(storage.mint_id().await.expect("mint"));
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "ready", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("task");
+    storage.close(&BACKGROUND_CONTEXT).await.expect("close");
+
+    let (fs, operations) = recording_fs(&dir);
+    let storage = JsonlStorage::open(
+        &dir.path_str(),
+        fs,
+        JsonlStorageOptions {
+            fsync: true,
+            read_only: false,
+        },
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("reopen");
+    assert_eq!(
+        flush_dir_operations(&operations).len(),
+        1,
+        "open flushes the storage directory once to make listed names durable"
+    );
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "running", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("update existing sidecar");
+    assert_eq!(
+        flush_dir_operations(&operations).len(),
+        1,
+        "a sidecar listed at open is already durable"
+    );
+    storage.close(&BACKGROUND_CONTEXT).await.expect("close");
+    cleanup_temp_dirs("rpi-durable-jsonl-flush-existing");
+}
+
+#[tokio::test]
+async fn fsync_reclamation_removes_the_sidecar_from_the_durable_set() {
+    let dir = TempDir::new("rpi-durable-jsonl-flush-reclaim");
+    let (fs, operations) = recording_fs(&dir);
+    let storage = JsonlStorage::open(
+        &dir.path_str(),
+        fs,
+        JsonlStorageOptions {
+            fsync: true,
+            read_only: false,
+        },
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("open");
+    let task_id: TaskId = id_from_number(storage.mint_id().await.expect("mint"));
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "ready", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("live task");
+    assert_eq!(flush_dir_operations(&operations).len(), 2);
+
+    // Terminal task reclaims and removes its sidecar.
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "ready", true),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("terminal task");
+    assert_eq!(
+        flush_dir_operations(&operations).len(),
+        2,
+        "reclamation writes no sidecar and flushes no directory"
+    );
+
+    // Reusing the task ID writes a fresh sidecar, whose name must be flushed
+    // again after the reclamation removed it.
+    storage
+        .commit_one(
+            &[StorageWrite::Task {
+                value: task_record(task_id, "ready", false),
+            }],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("live task again");
+    assert_eq!(flush_dir_operations(&operations).len(), 3);
+    storage.close(&BACKGROUND_CONTEXT).await.expect("close");
+    cleanup_temp_dirs("rpi-durable-jsonl-flush-reclaim");
 }

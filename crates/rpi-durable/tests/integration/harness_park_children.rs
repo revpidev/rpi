@@ -151,6 +151,7 @@ async fn nested_calls_without_waiting_park_on_their_handles_with_policy_any_and_
                                 rpi_durable::harness::NestedCallOptions {
                                     key: Some("a".to_string()),
                                     progress: None,
+                                    namespace: None,
                                 },
                             )
                             .await
@@ -166,6 +167,7 @@ async fn nested_calls_without_waiting_park_on_their_handles_with_policy_any_and_
                                 rpi_durable::harness::NestedCallOptions {
                                     key: Some("b".to_string()),
                                     progress: None,
+                                    namespace: None,
                                 },
                             )
                             .await
@@ -562,6 +564,7 @@ async fn tasks_created_under_a_key_return_the_task_the_key_names_and_refuse_anot
                             rpi_durable::harness::NestedCallOptions {
                                 key: Some("n".to_string()),
                                 progress: None,
+                                namespace: None,
                             },
                         )
                         .await
@@ -589,6 +592,7 @@ async fn tasks_created_under_a_key_return_the_task_the_key_names_and_refuse_anot
                                 rpi_durable::harness::NestedCallOptions {
                                     key: Some("k".to_string()),
                                     progress: None,
+                                    namespace: None,
                                 },
                             )
                             .await
@@ -672,6 +676,7 @@ async fn a_restart_keeps_the_children_of_a_parked_replay_unsafe_call() {
                             rpi_durable::harness::NestedCallOptions {
                                 key: Some("a".to_string()),
                                 progress: None,
+                                namespace: None,
                             },
                         )
                         .await
@@ -812,6 +817,7 @@ async fn a_restart_abandons_the_parked_children_of_a_replay_unsafe_call_cut_off_
                             rpi_durable::harness::NestedCallOptions {
                                 key: Some("a".to_string()),
                                 progress: None,
+                                namespace: None,
                             },
                         )
                         .await
@@ -1493,12 +1499,14 @@ fn keeps_children_reads_the_tool_checkpoint_phase() {
         arguments: JsonObject::new(),
         replay: "unsafe".to_string(),
         checkpoint: None,
+        tool: None,
     }))));
     assert!(!keeps_children(&record(Some(ToolCheckpoint::Execute {
         arguments: JsonObject::new(),
         replay: "unsafe".to_string(),
         wake: None,
         checkpoint: None,
+        tool: None,
     }))));
     assert!(!keeps_children(&record(None)));
     let mut other = record(Some(ToolCheckpoint::Call));

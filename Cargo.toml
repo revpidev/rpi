@@ -35,7 +35,7 @@ license = "MIT"
 rpi-ai = { path = "crates/rpi-ai" }
 rpi-agent = { path = "crates/rpi-agent" }
 rpi-durable = { path = "crates/rpi-durable" }
-rpi-codemode = { path = "crates/rpi-codemode" }
+rpi-codemode = { path = "crates/rpi-codemode", default-features = false }
 rpi-mcp = { path = "crates/rpi-mcp" }
 rpi-tui = { path = "crates/rpi-tui" }
 rpi-ext-host = { path = "crates/rpi-ext-host" }

@@ -595,8 +595,8 @@ mod tests {
             id: id.to_string(),
             name: "read".to_string(),
             arguments: serde_json::Map::new(),
-            thought_signature: None,
             namespace: None,
+            thought_signature: None,
             arguments_error: None,
         })
     }

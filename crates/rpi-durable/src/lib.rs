@@ -1,5 +1,5 @@
 //! Durable storage stack: port of `packages/durable` (`@earendil-works/pi-durable`
-//! @ fb0fe823 / v1.7.0) — the M4 storage foundation.
+//! @ 23b38e60 / v1.10.0) — the M4 storage foundation.
 //!
 //! **Experimental.** The API changes without notice between releases.
 //!
@@ -9,11 +9,12 @@
 //! identifiers, and the consumed subset of `@earendil-works/chord`
 //! (context/json/delta/state and the portable `/sqlite` drivers).
 //!
-//! The SQLite backend migrates a version 1 database to schema version 2
-//! (the `sleeping` task status) when it first opens it. A migrated database
-//! cannot be opened by an earlier rpi version; JSONL needs no migration. Pass
-//! [`storage::SqliteStorageOptions::prefix`] to keep every durable table and
-//! index under a namespace in a shared database.
+//! The SQLite backend migrates a version 1 database through schema version 2
+//! (the `sleeping` task status) to version 3 (plain-text indexed identities,
+//! refusing legacy lone surrogates and NUL) when it first opens it. A migrated
+//! database cannot be opened by an earlier rpi version; JSONL needs no
+//! migration. Pass [`storage::SqliteStorageOptions::prefix`] to keep every
+//! durable table and index under a namespace in a shared database.
 //!
 //! This crate is the storage layer of the durable band. It does not participate
 //! in the default CLI path: `crates/rpi` does not depend on `rpi-durable`.
@@ -27,7 +28,6 @@ pub mod errors;
 pub mod fs;
 pub mod harness;
 pub mod ids;
-pub mod search;
 pub mod session;
 pub mod signals;
 pub mod storage;
@@ -41,8 +41,8 @@ pub mod types;
 pub use chord::sqlite::validate_sqlite_schema_prefix;
 pub use errors::{FileError, FileErrorCode, StorageError, StorageResult};
 pub use ids::{
-    ConversationId, DocumentId, EntryId, Id, ROOT_CONVERSATION_ID, Seq, SubmissionId, TaskId,
-    id_from_number, seq_from_number,
+    ConversationId, DocumentId, EntryId, Id, Identity, ROOT_CONVERSATION_ID, Seq, SubmissionId,
+    TaskId, check_identity, id_from_number, identity_problem, seq_from_number,
 };
 pub use storage::{
     CURRENT_SQLITE_SCHEMA_VERSION, DEFAULT_SQLITE_SCHEMA, DirEntry, DirEntryKind, FileSystem,
@@ -84,9 +84,9 @@ pub use signals::{
     SignalState, SignalToken, define_signal, is_settled,
 };
 
-// Code mode (port of `packages/durable/src/codemode` @ fb0fe823: namespaces
-// are declared by extensions, durable `5e24c6b1f`).
-pub use codemode::describe::{declared_namespaces, namespaces_of};
+// Code mode (port of `packages/durable/src/codemode` @ 23b38e60: module
+// version 3, shared pure-Rust discovery/naming/ranking from `rpi-codemode`).
+pub use codemode::describe::{declared_namespaces, discovery_catalog, namespaces_of};
 pub use codemode::{
     CATALOG_GLOBALS, CLASSIFY_TOOL, CODEMODE_INTERNAL_PREFIX, CODEMODE_JOURNAL_DOC,
     CODEMODE_MODULE_VERSION, CODEMODE_RUN_DOC, CODEMODE_STORE_DOC, CODEMODE_TOOL_NAME,

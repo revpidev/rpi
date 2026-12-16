@@ -146,7 +146,7 @@ async fn old_tool_and_generation_records_migrate_on_jsonl_and_sqlite() {
                 .wait_for_task(id, &context())
                 .await
                 .expect("tool migrates");
-            assert_eq!(settled.record.version, 4, "{backend}");
+            assert_eq!(settled.record.version, 5, "{backend}");
             assert_eq!(settled.result["kind"], serde_json::json!("model"));
             assert_eq!(settled.record.input["kind"], serde_json::json!("model"));
         }
@@ -186,7 +186,7 @@ async fn an_old_definition_rejects_a_newer_task_record() {
                     value: task(
                         id_from_number(3),
                         "pi.tool",
-                        5,
+                        6,
                         serde_json::json!({
                             "kind": "model",
                             "assistant": 2,
@@ -220,6 +220,6 @@ async fn an_old_definition_rejects_a_newer_task_record() {
             ..
         }
     ));
-    assert_eq!(task.record.version, 5);
+    assert_eq!(task.record.version, 6);
     opened.harness.close(&context()).await.expect("close");
 }

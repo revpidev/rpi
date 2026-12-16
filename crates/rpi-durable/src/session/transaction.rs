@@ -140,6 +140,14 @@ pub enum SubmissionCreate {
 }
 
 impl SubmissionCreate {
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            SubmissionCreate::Input { request_id, .. }
+            | SubmissionCreate::Continue { request_id, .. }
+            | SubmissionCreate::Write { request_id, .. } => request_id.as_deref(),
+        }
+    }
+
     fn conversation_id(&self) -> ConversationId {
         match self {
             SubmissionCreate::Input {
@@ -1122,6 +1130,12 @@ impl Transaction {
         &mut self,
         create: SubmissionCreate,
     ) -> SessionResult<SubmissionRecord> {
+        if let Some(request_id) = create.request_id()
+            && let Err(problem) =
+                crate::ids::check_identity(crate::ids::Identity::RequestId, request_id)
+        {
+            return Err(SessionError::message(problem));
+        }
         self.assert_open()?;
         self.has_table_write = true;
         let conversation_id = create.conversation_id();

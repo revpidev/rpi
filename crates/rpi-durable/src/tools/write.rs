@@ -94,6 +94,7 @@ pub fn create_write_tool() -> ToolRegistration {
             parameters: parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,

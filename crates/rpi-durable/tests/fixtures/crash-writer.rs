@@ -229,8 +229,11 @@ async fn migrate_then_sleep(path: &str, marker: &str) {
     database
         .run(
             "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) \
-             VALUES (5, 1, 'test.task', 'waiting', 0, 0, ?)",
-            vec![SqliteValue::Text(task.to_string())],
+             VALUES (5, 1, ?, 'waiting', 0, 0, ?)",
+            vec![
+                SqliteValue::Text(serde_json::to_string("test.task").expect("kind")),
+                SqliteValue::Text(task.to_string()),
+            ],
         )
         .await
         .expect("insert task");

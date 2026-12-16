@@ -3,7 +3,7 @@
 **Experimental.** The API changes without notice between releases.
 
 A port of the upstream `@earendil-works/pi-durable` package
-(`packages/durable` @ `b4afdddf` / v1.5.2): the durable task runtime —
+(`packages/durable` @ `23b38e60` / v1.10.0): the durable task runtime —
 storage stack, session kernel, harness/scheduler — plus the tool chain and the
 local execution environment.
 
@@ -17,9 +17,12 @@ JSONL session store. Consumers build against it directly (the
 
 ## Storage migration and namespacing
 
-Opening a version 1 SQLite storage migrates it to schema version 2: the task
-table is rebuilt in one transaction to accept the `sleeping` status. A migrated
-database cannot be opened by rpi 0.1.7 or earlier, so keep a copy before
+Opening a version 1 SQLite storage migrates it through schema version 2 (the
+`sleeping` task status) to version 3: indexed identities (`tasks.kind`,
+`submissions.request_id`, `documents.kind` and `documents.key_value`) are stored
+as plain text instead of JSON string literals. The v2 → v3 migration refuses a
+legacy lone surrogate or NUL and leaves the database untouched. A migrated
+database cannot be opened by an earlier rpi version, so keep a copy before
 opening a valuable database. JSONL needs no migration and keeps reading
 format 1 directories unchanged. Pass `SqliteStorageOptions::prefix` (or
 `NodeSqliteStorageOptions::prefix`) to keep every durable table and index under
@@ -29,7 +32,7 @@ prefix fails before the database file is created.
 ## Layout
 
 - `src/storage/` — Memory / JSONL / SQLite backends over the asynchronous
-  SQLite facade, durable schema identifiers and the version 1 → 2 history.
+  SQLite facade, durable schema identifiers and the version 1 → 3 history.
 - `src/chord/sqlite/` — portable SQLite driver interfaces, the generic
   migration runner and prefix validation (upstream v1.3+ location); the
   `storage::sqlite` entry points re-export the same names.
@@ -37,9 +40,12 @@ prefix fails before the database file is created.
   the storage-failure guard and the bound document cache.
 - `src/harness/` — registry, scheduler, timers/wakeups, submissions/inbox,
   built-in generation/tool/compaction tasks, live task graph and telemetry.
-- `src/codemode.rs` — durable code mode: host/sandbox contract,
-  `pi.codemode.run`/`journal`, replay of nested calls.
-- `src/tool_search.rs`, `src/search.rs` — BM25 discovery for deferred tools.
+- `src/codemode.rs` — durable code mode v3: host/sandbox contract,
+  `pi.codemode.run`/`journal`, replay of nested calls, pending namespaces and
+  nested-output truncation warnings; discovery/naming/ranking is shared with
+  `rpi-codemode` (built without its default `sandbox` feature, zero wasmtime).
+- `src/tool_search.rs` — deferred-tool discovery over
+  `rpi_codemode::discovery::search_catalog`.
 - `src/timers.rs` — host timers for the Session and Harness.
 - `src/documents.rs` — typed document definitions and the required
   `checkpointWhen`.

@@ -148,6 +148,9 @@ impl ToolSlotStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryStatus {
+    /// When the backoff was scheduled (the scheduling commit's `now`), so a
+    /// client joining during it can show how much has passed.
+    pub from: f64,
     /// Wall-clock time of the next attempt.
     pub at: f64,
     /// Failure text.
@@ -338,6 +341,26 @@ fn rename_reason(value: &JsonValue) -> JsonValue {
     JsonValue::Object(migrated)
 }
 
+/// A generation or compaction status whose pending retry, stored before
+/// version 4, gets `from = at` (upstream `startRetry`).
+fn start_retry(value: &JsonValue) -> JsonValue {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let Some(retry) = object.get("retry").and_then(JsonValue::as_object) else {
+        return value.clone();
+    };
+    if retry.contains_key("from") {
+        return value.clone();
+    }
+    let mut migrated = object.clone();
+    let mut retry = retry.clone();
+    let at = retry.get("at").cloned().unwrap_or(JsonValue::Null);
+    retry.insert("from".to_string(), at);
+    migrated.insert("retry".to_string(), JsonValue::Object(retry));
+    JsonValue::Object(migrated)
+}
+
 fn migrate_live(value: &JsonValue, _version: u64) -> JsonValue {
     let Some(object) = value.as_object() else {
         return value.clone();
@@ -347,12 +370,15 @@ fn migrate_live(value: &JsonValue, _version: u64) -> JsonValue {
         let turns = run.get("turns").and_then(JsonValue::as_u64).unwrap_or(0);
         run.insert("turns".to_string(), JsonValue::from(turns));
     }
+    if let Some(generation) = migrated.get("generation") {
+        migrated.insert("generation".to_string(), start_retry(generation));
+    }
     if let Some(compactions) = migrated
         .get_mut("compactions")
         .and_then(JsonValue::as_array_mut)
     {
         for status in compactions {
-            *status = rename_reason(status);
+            *status = start_retry(&rename_reason(status));
         }
     }
     if let Some(failure) = migrated.get_mut("compactionFailure") {
@@ -365,7 +391,7 @@ fn migrate_live(value: &JsonValue, _version: u64) -> JsonValue {
 pub static LIVE_DOC: LazyLock<DocToken> = LazyLock::new(|| {
     define_doc(DocDefinition {
         kind: "pi.live".to_string(),
-        version: 3,
+        version: 4,
         scope: DocScope::Conversation,
         history: Some(DocumentHistory::Latest),
         fork: Some(DocumentFork::Initial),

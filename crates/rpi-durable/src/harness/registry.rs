@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::harness::agent::INSTRUCTIONS_KEY;
+use crate::harness::define::define_task;
 use crate::harness::types::{
     AnyTask, Extension, Registry, RegistryError, RegistryListener, RegistryReader,
     RegistrySnapshot, SectionRef, ToolRef,
 };
+use crate::ids::{Identity, identity_problem};
 use crate::session::Subscription;
 
 /// Built-in task name of the generation pipeline.
@@ -60,7 +62,7 @@ pub fn validate_extension(extension: &Extension) -> Result<(), RegistryError> {
     }
     let mut sections: BTreeSet<&str> = BTreeSet::new();
     for section in &extension.sections {
-        if !valid_section_key(&section.key) {
+        if section.key.is_empty() || (section.tag && !valid_section_key(&section.key)) {
             return Err(RegistryError::InvalidSectionKey {
                 key: section.key.clone(),
                 pattern: SECTION_KEY_PATTERN,
@@ -104,6 +106,24 @@ impl RegistryState {
     ) -> Result<Self, RegistryError> {
         for extension in &extensions {
             validate_extension(extension)?;
+            for task in &extension.tasks {
+                if let Some(problem) = identity_problem(Identity::TaskKind, task.name()) {
+                    return Err(RegistryError::InvalidTaskName {
+                        extension: extension.name.clone(),
+                        name: task.name().to_string(),
+                        problem,
+                    });
+                }
+            }
+        }
+        for builtin in &builtins {
+            if let Some(problem) = identity_problem(Identity::TaskKind, builtin.name()) {
+                return Err(RegistryError::InvalidTaskName {
+                    extension: "<builtin>".to_string(),
+                    name: builtin.name().to_string(),
+                    problem,
+                });
+            }
         }
         let mut by_name = BTreeMap::new();
         for extension in &extensions {
@@ -279,9 +299,9 @@ fn installed_with(extension: Extension, mut installed: Vec<Arc<Extension>>) -> V
 /// `pi.compaction`).
 pub fn builtin_tasks() -> Vec<AnyTask> {
     vec![
-        Arc::new(crate::harness::generation::GenerationTask) as AnyTask,
-        Arc::new(crate::harness::tool::ToolTask),
-        Arc::new(crate::harness::compaction::CompactionTask),
+        Arc::new(define_task(crate::harness::generation::GenerationTask)) as AnyTask,
+        Arc::new(define_task(crate::harness::tool::ToolTask)),
+        Arc::new(define_task(crate::harness::compaction::CompactionTask)),
     ]
 }
 
@@ -380,6 +400,60 @@ mod tests {
         assert!(matches!(
             validate_extension(&invalid),
             Err(RegistryError::InvalidSectionKey { .. })
+        ));
+    }
+
+    #[test]
+    fn untagged_section_keys_allow_paths_but_keep_the_reserved_and_duplicate_checks() {
+        let render: crate::harness::types::PromptRender =
+            Arc::new(|_i, _c| Box::pin(async { None }));
+        let untagged = Extension {
+            name: "paths".to_string(),
+            sections: vec![crate::harness::define::section(
+                "docs/guide.md",
+                render.clone(),
+                Some(false),
+            )],
+            ..Extension::default()
+        };
+        assert!(validate_extension(&untagged).is_ok());
+        let empty = Extension {
+            name: "empty".to_string(),
+            sections: vec![crate::harness::define::section(
+                "",
+                render.clone(),
+                Some(false),
+            )],
+            ..Extension::default()
+        };
+        assert!(matches!(
+            validate_extension(&empty),
+            Err(RegistryError::InvalidSectionKey { .. })
+        ));
+        let reserved = Extension {
+            name: "reserved".to_string(),
+            sections: vec![crate::harness::define::section(
+                "instructions",
+                render.clone(),
+                Some(false),
+            )],
+            ..Extension::default()
+        };
+        assert!(matches!(
+            validate_extension(&reserved),
+            Err(RegistryError::ReservedSectionKey { .. })
+        ));
+        let duplicate = Extension {
+            name: "duplicate".to_string(),
+            sections: vec![
+                crate::harness::define::section("a/b", render.clone(), Some(false)),
+                crate::harness::define::section("a/b", render, Some(false)),
+            ],
+            ..Extension::default()
+        };
+        assert!(matches!(
+            validate_extension(&duplicate),
+            Err(RegistryError::DuplicateSectionKey { .. })
         ));
     }
 

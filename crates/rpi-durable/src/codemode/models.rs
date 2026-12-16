@@ -394,6 +394,7 @@ fn tool(name: &str, description: &str, execute: Arc<dyn ToolExecute>) -> ToolReg
             parameters: model_parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,

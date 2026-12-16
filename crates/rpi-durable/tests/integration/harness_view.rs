@@ -429,3 +429,100 @@ async fn transcript_loads_earlier_fills_gaps_and_resumes() {
         Some(id_from_number(9))
     );
 }
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D10: observe mount consistency regressions
+// ---------------------------------------------------------------------------
+
+struct CollectObserver;
+
+impl Observer<ConversationView> for CollectObserver {
+    fn advance(
+        &self,
+        _call: WatchCall<ConversationView>,
+        _context: &rpi_durable::chord::context::Context,
+    ) {
+    }
+    fn end(&self, _end: WatchEnd) {}
+}
+
+#[tokio::test]
+async fn observing_a_missing_conversation_is_rejected() {
+    let session = create_session(Arc::new(MemoryStorage::new()), None);
+    let views = ConversationViews::new(Arc::clone(&session));
+    let missing = id_from_number::<rpi_durable::ids::Conversation>(999);
+    let result = views
+        .observe(
+            missing,
+            Arc::new(CollectObserver),
+            ConversationWindow::default(),
+            &BACKGROUND_CONTEXT,
+        )
+        .await;
+    match result {
+        Err(error) => assert!(error.to_string().contains("does not exist"), "{error}"),
+        Ok(_) => panic!("observing a missing conversation must fail"),
+    }
+    let watch = views
+        .watch(missing, ConversationWindow::default(), &BACKGROUND_CONTEXT)
+        .await;
+    assert!(watch.is_err());
+}
+
+#[tokio::test]
+async fn remounting_after_the_last_observer_leaves_reads_a_fresh_view() {
+    let session = create_session(Arc::new(MemoryStorage::new()), None);
+    let context = BACKGROUND_CONTEXT.clone();
+    let conversation = session
+        .commit(
+            commit_fn(|tx| {
+                Box::pin(async move {
+                    Ok(tx
+                        .create_conversation(ConversationOwnership::Ownerless)
+                        .await?
+                        .id)
+                })
+            }),
+            &context,
+        )
+        .await
+        .expect("conversation");
+    let views = ConversationViews::new(Arc::clone(&session));
+    let first = views
+        .observe(
+            conversation,
+            Arc::new(CollectObserver),
+            ConversationWindow::default(),
+            &context,
+        )
+        .await
+        .expect("first observe");
+    assert!(first.value.entries.is_empty());
+    first.detach.unsubscribe();
+    // Append while no observer holds a mount.
+    session
+        .commit(
+            commit_fn(move |tx| {
+                Box::pin(async move {
+                    tx.append_entry(conversation, EntryDraft::new("while-unmounted"))
+                        .await?;
+                    Ok(())
+                })
+            }),
+            &context,
+        )
+        .await
+        .expect("append while unmounted");
+    let second = views
+        .observe(
+            conversation,
+            Arc::new(CollectObserver),
+            ConversationWindow::default(),
+            &context,
+        )
+        .await
+        .expect("second observe");
+    assert_eq!(second.value.entries.len(), 1);
+    assert_eq!(second.value.entries[0].kind, "while-unmounted");
+    second.detach.unsubscribe();
+}

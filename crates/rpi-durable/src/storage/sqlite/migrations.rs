@@ -3,8 +3,11 @@
 //!
 //! Version 2 adds the `sleeping` task status. SQLite cannot change a `CHECK`
 //! constraint in place, so the task table is rebuilt and its rows and indexes
-//! are carried over. The migration history is immutable: v1 must keep rendering
-//! the original objects for databases that still report version 1.
+//! are carried over. Version 3 stores indexed strings as plain text instead of
+//! JSON string literals, refusing a lone surrogate or NUL that plain text
+//! cannot keep before converting the columns. The migration history is
+//! immutable: v1 must keep rendering the original objects for databases that
+//! still report version 1.
 
 use crate::chord::sqlite::database::SqliteDatabase;
 use crate::chord::sqlite::migrations::apply_sqlite_migrations as apply_chord_migrations;
@@ -217,6 +220,48 @@ fn sleeping_status(schema: &SqliteSchema) -> Vec<String> {
     ]
 }
 
+/// Version 3 stores indexed strings as plain text instead of JSON string
+/// literals. An escaped lone surrogate or NUL (which `json_extract` would
+/// corrupt) refuses it first; the CHECK's name is the error. Without `\\`,
+/// `\u` is an escape.
+fn plain_indexed_strings(schema: &SqliteSchema) -> Vec<String> {
+    let t = &schema.tables;
+    let escapes = |column: &str| -> String {
+        let unescaped = format!("replace({column}, '\\\\', '')");
+        format!("({unescaped} GLOB '*\\ud[89a-f]*' OR {unescaped} GLOB '*\\u0000*')")
+    };
+    let check = format!("{}_v3_check", t.durable_schema);
+    vec![
+        format!(
+            r#"CREATE TABLE {check} (refused INTEGER
+			CONSTRAINT "an indexed string holds a lone surrogate or NUL, which plain text cannot keep" CHECK (refused = 0))"#
+        ),
+        format!(
+            "INSERT INTO {check} SELECT
+			(SELECT count(*) FROM {} WHERE {})
+			+ (SELECT count(*) FROM {} WHERE request_id IS NOT NULL AND {})
+			+ (SELECT count(*) FROM {} WHERE {} OR {})",
+            t.tasks,
+            escapes("kind"),
+            t.submissions,
+            escapes("request_id"),
+            t.documents,
+            escapes("kind"),
+            escapes("key_value"),
+        ),
+        format!("DROP TABLE {check}"),
+        format!("UPDATE {} SET kind = json_extract(kind, '$')", t.tasks),
+        format!(
+            "UPDATE {} SET request_id = json_extract(request_id, '$') WHERE request_id IS NOT NULL",
+            t.submissions
+        ),
+        format!(
+            "UPDATE {} SET kind = json_extract(kind, '$'), key_value = json_extract(key_value, '$')",
+            t.documents
+        ),
+    ]
+}
+
 /// Build the immutable migration history for one set of SQLite identifiers.
 pub fn create_sqlite_migrations(schema: &SqliteSchema) -> Vec<SqliteMigration> {
     vec![
@@ -228,11 +273,15 @@ pub fn create_sqlite_migrations(schema: &SqliteSchema) -> Vec<SqliteMigration> {
             version: 2,
             statements: sleeping_status(schema),
         },
+        SqliteMigration {
+            version: 3,
+            statements: plain_indexed_strings(schema),
+        },
     ]
 }
 
 /// Latest schema version supported by this build.
-pub const CURRENT_SQLITE_SCHEMA_VERSION: u64 = 2;
+pub const CURRENT_SQLITE_SCHEMA_VERSION: u64 = 3;
 
 /// Immutable, ordered schema history for the default (unprefixed) schema.
 pub fn sqlite_migrations() -> Vec<SqliteMigration> {
@@ -286,6 +335,22 @@ mod tests {
             fixture,
             "the v1 history is rendered from the schema but must keep its exact v0.1.7 bytes"
         );
+    }
+
+    #[test]
+    fn version_three_refuses_lone_surrogates_and_nul_then_stores_plain_text() {
+        let migrations = sqlite_migrations();
+        let v3 = &migrations[2].statements;
+        assert!(v3[0].contains("durable_schema_v3_check"));
+        assert!(v3[0].contains("CHECK (refused = 0)"));
+        assert!(v3[1].contains("request_id IS NOT NULL"));
+        assert!(v3[1].contains("GLOB '*\\ud[89a-f]*'"));
+        assert!(v3[1].contains("GLOB '*\\u0000*'"));
+        assert!(v3[1].contains("replace(kind, '\\\\', '')"));
+        assert_eq!(v3[3], "UPDATE tasks SET kind = json_extract(kind, '$')");
+        assert!(v3[4].contains("WHERE request_id IS NOT NULL"));
+        assert!(v3[5].contains("key_value = json_extract(key_value, '$')"));
+        assert_eq!(CURRENT_SQLITE_SCHEMA_VERSION, 3);
     }
 
     #[test]

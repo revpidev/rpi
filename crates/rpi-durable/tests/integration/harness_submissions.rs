@@ -332,18 +332,33 @@ async fn input_entry_places_the_application_kind() {
     assert_eq!(entry.data, Some(serde_json::json!({ "author": "ada" })));
 }
 
-/// R-D13: an input entry kind may not use the reserved `pi.` prefix.
+/// V111-06 R2-D06: `pi.` kinds are pi core's by convention, not checked; an
+/// input entry with a `pi.` kind is accepted, while an empty kind is refused.
 #[tokio::test]
-async fn input_entry_rejects_reserved_kinds() {
+async fn input_entry_allows_pi_prefixed_kinds_and_rejects_empty_ones() {
     let (harness, _scheduler) = open_recording().await;
     let context = context();
     let conversation = root_conversation(&harness).await;
+    conversation
+        .submit(
+            input_with_entry(
+                "hello",
+                InputEntry {
+                    kind: "pi.custom".to_string(),
+                    data: None,
+                },
+                None,
+            ),
+            &context,
+        )
+        .await
+        .expect("pi-prefixed input entries are allowed");
     let result = conversation
         .submit(
             input_with_entry(
                 "hello",
                 InputEntry {
-                    kind: "pi.user".to_string(),
+                    kind: String::new(),
                     data: None,
                 },
                 None,
@@ -351,7 +366,7 @@ async fn input_entry_rejects_reserved_kinds() {
             &context,
         )
         .await;
-    assert!(result.is_err(), "reserved kinds must be rejected");
+    assert!(result.is_err(), "empty kinds must be rejected");
 }
 
 /// R-D13: a queued reset holds a display-only write back.

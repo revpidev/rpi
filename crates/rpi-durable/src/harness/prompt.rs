@@ -16,8 +16,10 @@
 
 use std::sync::Arc;
 
-use rpi_ai::types::{Message, SystemContent, SystemMessage, SystemRole, Tool, ToolReference};
-use rpi_ai::utils::transcript::{declarations_equal, get_current_tools, to_tool_declaration};
+use rpi_ai::types::{Message, SystemContent, SystemMessage, SystemRole, Tool};
+use rpi_ai::utils::transcript::{
+    ToolStateChanges, get_current_tools, get_tool_state_changes, to_tool_declaration,
+};
 use serde_json::{Map, Value};
 
 use crate::chord::context::Context;
@@ -78,30 +80,29 @@ pub async fn render_sections(
     desired
 }
 
-/// Tool changes from `offered` to `desired`.
-struct ToolChanges {
-    tools_removed: Vec<ToolReference>,
-    tools_added: Vec<Tool>,
-}
-
-/// Plan the `pi.system` entries that make the replayed sections and tools of
-/// `view` equal `desired` and `tools` in values and order.
+/// Plan the `pi.system` entry that makes the replayed sections and tools of
+/// `view` equal `desired` and `tools` in values; `None` when nothing needs
+/// appending.
 ///
-/// - A head marker with no later `pi.system` entry in context: one complete
-///   baseline that omits every retained earlier `pi.system` entry, written even
-///   when it restates the replayed values.
-/// - Otherwise, when a minimal section patch would leave a different order:
-///   remove every shown section, then re-add every desired section in order.
-/// - Otherwise the minimal patch of changed values and `null` removals, or
-///   nothing.
-///
-/// Tool changes ride on the last planned entry, or on one entry of their own.
-pub fn plan_system_entries(
+/// - A head marker with no later `pi.system` entry in context: a complete
+///   baseline in the desired order that omits every retained earlier
+///   `pi.system` entry, written even when it restates the replayed values.
+/// - Otherwise the minimal section patch (changed values, new sections, `null`
+///   removals) with the minimal tool changes (pi-ai's
+///   `get_tool_state_changes`, as the coding agent declares them: new and
+///   changed declarations added, gone and changed ones removed). A section
+///   keeps the place the model has it in, also when its value changes; a new
+///   one or one that comes back appends. A tool keeps its place unless its
+///   declaration changed: new and changed ones append. So the shown order may
+///   differ from the desired one until the next baseline (restating everything
+///   to restore the order would re-send the whole prompt or tool set for no
+///   change in meaning).
+pub fn plan_system_entry(
     view: &ContextView,
     desired: &Map<String, Value>,
     tools: &[Tool],
     timestamp: i64,
-) -> Vec<EntryDraft> {
+) -> Option<EntryDraft> {
     if let Some(head) = &view.head
         && !view
             .entries
@@ -117,111 +118,32 @@ pub fn plan_system_entries(
                 action: ContextEditAction::Omit,
             })
             .collect();
-        let changes = ToolChanges {
+        let changes = ToolStateChanges {
             tools_removed: Vec::new(),
             tools_added: tools.iter().map(to_tool_declaration).collect(),
         };
-        let mut baseline = system_entry(Some(desired.clone()), Some(&changes), timestamp);
+        let mut baseline = system_entry(Some(desired.clone()), &changes, timestamp);
         if !edits.is_empty() {
             baseline.edits = Some(edits);
         }
-        return vec![baseline];
+        return Some(baseline);
     }
     let sections = plan_sections(&replay_sections(&view.messages), desired);
-    let changes = plan_tools(&get_current_tools(&view.messages), tools);
-    if changes.tools_removed.is_empty() && changes.tools_added.is_empty() {
-        return sections
-            .into_iter()
-            .map(|patch| system_entry(Some(patch), None, timestamp))
-            .collect();
+    let changes = get_tool_state_changes(&get_current_tools(&view.messages), tools);
+    let tools_changed = !changes.tools_removed.is_empty() || !changes.tools_added.is_empty();
+    if sections.is_none() && !tools_changed {
+        return None;
     }
-    if sections.is_empty() {
-        return vec![system_entry(None, Some(&changes), timestamp)];
-    }
-    let last = sections.len() - 1;
-    sections
-        .into_iter()
-        .enumerate()
-        .map(|(index, patch)| {
-            let changes = if index == last { Some(&changes) } else { None };
-            system_entry(Some(patch), changes, timestamp)
-        })
-        .collect()
+    Some(system_entry(sections, &changes, timestamp))
 }
 
-/// Tool changes from `offered` to `desired`. A changed declaration is removed
-/// and re-added. Replay keeps retained tools in place and appends additions;
-/// when that would not yield the desired order, every offered tool is removed
-/// and every desired tool re-added in order.
-fn plan_tools(offered: &[Tool], desired: &[Tool]) -> ToolChanges {
-    let wanted: std::collections::HashMap<&str, &Tool> = desired
-        .iter()
-        .map(|tool| (tool.name.as_str(), tool))
-        .collect();
-    let kept: Vec<&Tool> = offered
-        .iter()
-        .filter(|tool| {
-            wanted
-                .get(tool.name.as_str())
-                .is_some_and(|next| declarations_equal(tool, next))
-        })
-        .collect();
-    let kept_names: std::collections::HashSet<&str> =
-        kept.iter().map(|tool| tool.name.as_str()).collect();
-    let added: Vec<&Tool> = desired
-        .iter()
-        .filter(|tool| !kept_names.contains(tool.name.as_str()))
-        .collect();
-    let replayed: Vec<&Tool> = kept.iter().copied().chain(added.iter().copied()).collect();
-    let order_differs = replayed.iter().enumerate().any(|(index, tool)| {
-        desired.get(index).map(|next| next.name.as_str()) != Some(tool.name.as_str())
-    });
-    if order_differs {
-        return ToolChanges {
-            tools_removed: offered
-                .iter()
-                .map(|tool| ToolReference {
-                    name: tool.name.clone(),
-                })
-                .collect(),
-            tools_added: desired.iter().map(to_tool_declaration).collect(),
-        };
-    }
-    ToolChanges {
-        tools_removed: offered
-            .iter()
-            .filter(|tool| !kept_names.contains(tool.name.as_str()))
-            .map(|tool| ToolReference {
-                name: tool.name.clone(),
-            })
-            .collect(),
-        tools_added: added.iter().map(|tool| to_tool_declaration(tool)).collect(),
-    }
-}
-
-/// Section patches: none, the minimal patch, or a remove-all/re-add-all pair
-/// when the order would differ.
+/// The minimal section patch from `shown` to `desired`: each changed or new
+/// value, `null` for each section gone; `None` when the values are equal.
+/// Order is not compared (see [`plan_system_entry`]).
 fn plan_sections(
     shown: &Map<String, Value>,
     desired: &Map<String, Value>,
-) -> Vec<Map<String, Value>> {
-    let mut patched_order: Vec<&String> = shown
-        .keys()
-        .filter(|key| desired.contains_key(*key))
-        .collect();
-    patched_order.extend(desired.keys().filter(|key| !shown.contains_key(*key)));
-    let desired_order: Vec<&String> = desired.keys().collect();
-    if patched_order
-        .iter()
-        .zip(desired_order.iter())
-        .any(|(left, right)| left != right)
-        || patched_order.len() != desired_order.len()
-    {
-        let removals: Map<String, Value> =
-            shown.keys().map(|key| (key.clone(), Value::Null)).collect();
-        return vec![removals, desired.clone()];
-    }
-
+) -> Option<Map<String, Value>> {
     let mut patch = Map::new();
     for (key, value) in shown {
         let next = desired.get(key);
@@ -234,25 +156,17 @@ fn plan_sections(
             patch.insert(key.clone(), value.clone());
         }
     }
-    if patch.is_empty() {
-        Vec::new()
-    } else {
-        vec![patch]
-    }
+    if patch.is_empty() { None } else { Some(patch) }
 }
 
 /// One `pi.system` entry draft carrying section and tool changes.
 fn system_entry(
     sections: Option<Map<String, Value>>,
-    tools: Option<&ToolChanges>,
+    tools: &ToolStateChanges,
     timestamp: i64,
 ) -> EntryDraft {
-    let tools_removed = tools
-        .filter(|changes| !changes.tools_removed.is_empty())
-        .map(|changes| changes.tools_removed.clone());
-    let tools_added = tools
-        .filter(|changes| !changes.tools_added.is_empty())
-        .map(|changes| changes.tools_added.clone());
+    let tools_removed = (!tools.tools_removed.is_empty()).then(|| tools.tools_removed.clone());
+    let tools_added = (!tools.tools_added.is_empty()).then(|| tools.tools_added.clone());
     let message = SystemMessage {
         role: SystemRole::System,
         content: SystemContent::Text(String::new()),
@@ -313,30 +227,96 @@ mod tests {
     }
 
     #[test]
-    fn plan_sections_patches_changed_values_and_removals() {
+    fn plan_sections_patches_changed_values_and_removals_without_comparing_order() {
         let mut shown = Map::new();
         shown.insert("a".to_string(), Value::String("1".into()));
+        shown.insert("b".to_string(), Value::String("2".into()));
         let mut desired = Map::new();
-        desired.insert("a".to_string(), Value::String("2".into()));
-        desired.insert("b".to_string(), Value::String("x".into()));
-        let patches = plan_sections(&shown, &desired);
-        assert_eq!(patches.len(), 1);
-        assert_eq!(patches[0].get("a"), Some(&Value::String("2".into())));
-        assert_eq!(patches[0].get("b"), Some(&Value::String("x".into())));
+        desired.insert("b".to_string(), Value::String("2".into()));
+        desired.insert("a".to_string(), Value::String("3".into()));
+        desired.insert("c".to_string(), Value::String("x".into()));
+        let patch = plan_sections(&shown, &desired).expect("patch");
+        assert_eq!(patch.get("a"), Some(&Value::String("3".into())));
+        assert_eq!(patch.get("c"), Some(&Value::String("x".into())));
+        assert_eq!(
+            patch.len(),
+            2,
+            "unchanged and reordered values are not resent"
+        );
+        assert!(plan_sections(&desired, &desired).is_none());
+    }
+
+    fn view(
+        messages: Vec<Message>,
+        entries: Vec<crate::types::EntryRecord>,
+        head: Option<crate::types::EntryRecord>,
+    ) -> ContextView {
+        ContextView {
+            head,
+            entries,
+            contributions: Vec::new(),
+            messages,
+        }
     }
 
     #[test]
-    fn plan_tools_keeps_retained_and_appends_added() {
-        let changes = plan_tools(&[tool("a")], &[tool("a"), tool("b")]);
-        assert!(changes.tools_removed.is_empty());
-        assert_eq!(changes.tools_added.len(), 1);
-        assert_eq!(changes.tools_added[0].name, "b");
+    fn plan_system_entry_returns_none_when_only_order_changes() {
+        let mut desired = Map::new();
+        desired.insert("a".to_string(), Value::String("one".into()));
+        desired.insert("b".to_string(), Value::String("two".into()));
+        let messages = vec![system(&[("b", Some("two")), ("a", Some("one"))])];
+        let same = view(messages, Vec::new(), None);
+        assert!(
+            plan_system_entry(&same, &desired, &[], 1).is_none(),
+            "same values and tools in another order need no entry"
+        );
+        let empty = view(Vec::new(), Vec::new(), None);
+        let entry =
+            plan_system_entry(&empty, &desired, &[tool("a")], 1).expect("baseline-like patch");
+        let Message::System(message) = &entry.model.expect("model")[0] else {
+            panic!("system entry");
+        };
+        assert_eq!(message.tools_added.as_ref().map(Vec::len), Some(1));
     }
 
     #[test]
-    fn plan_tools_reorders_when_replay_order_differs() {
-        let changes = plan_tools(&[tool("a"), tool("b")], &[tool("b"), tool("a")]);
-        assert_eq!(changes.tools_removed.len(), 2);
-        assert_eq!(changes.tools_added.len(), 2);
+    fn plan_system_entry_sends_one_incremental_entry_for_a_new_section() {
+        let existing = view(vec![system(&[("a", Some("one"))])], Vec::new(), None);
+        let mut desired = Map::new();
+        desired.insert("a".to_string(), Value::String("one".into()));
+        desired.insert("b".to_string(), Value::String("two".into()));
+        let entry = plan_system_entry(&existing, &desired, &[], 1).expect("entry");
+        let Message::System(message) = &entry.model.expect("model")[0] else {
+            panic!("system entry");
+        };
+        let sections = message.sections.as_ref().expect("sections");
+        assert_eq!(sections.len(), 1, "only the new section is sent");
+        assert_eq!(sections.get("b"), Some(&Value::String("two".into())));
+    }
+
+    #[test]
+    fn plan_system_entry_writes_a_full_baseline_after_a_head_marker() {
+        let head = crate::types::EntryRecord::new(
+            crate::ids::id_from_number(2),
+            crate::ids::id_from_number(1),
+            SYSTEM_ENTRY,
+        );
+        let entries = vec![head.clone()];
+        let mut desired = Map::new();
+        desired.insert("b".to_string(), Value::String("two".into()));
+        desired.insert("a".to_string(), Value::String("one".into()));
+        let context = view(
+            vec![system(&[("a", Some("one")), ("b", Some("two"))])],
+            entries,
+            Some(head),
+        );
+        let entry = plan_system_entry(&context, &desired, &[tool("a")], 1).expect("baseline");
+        let Message::System(message) = &entry.model.expect("model")[0] else {
+            panic!("system entry");
+        };
+        let sections = message.sections.as_ref().expect("sections");
+        let keys: Vec<&String> = sections.keys().collect();
+        assert_eq!(keys, vec!["b", "a"], "baseline restores desired order");
+        assert_eq!(entry.edits.as_ref().map(Vec::len), Some(1));
     }
 }

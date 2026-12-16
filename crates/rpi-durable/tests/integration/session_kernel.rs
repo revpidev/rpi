@@ -4990,3 +4990,114 @@ async fn writer_panic_fails_and_settles_the_commit_instead_of_stranding_it() {
         }
     );
 }
+
+// ─── V111-06 R2-D02: identity validation at Session and Storage boundaries ───
+
+#[tokio::test]
+async fn guarded_reads_reject_invalid_identities_without_failing_the_session() {
+    let harness = open_test_session();
+    let conversation = create_conversation(&harness.session).await;
+    let storage = harness.session.storage();
+    let invalid_kind = "bad\0kind".to_string();
+
+    let result = storage
+        .scan_tasks(
+            rpi_durable::types::TaskQuery {
+                kind: Some(invalid_kind.clone()),
+                ..Default::default()
+            },
+            10,
+            None,
+            &BACKGROUND_CONTEXT,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Request(_))),
+        "{result:?}"
+    );
+
+    let result = storage
+        .scan_documents(
+            rpi_durable::types::DocumentQuery {
+                scope: DocumentScope::Session,
+                kind: Some(invalid_kind.clone()),
+                at: DocumentPoint::Current(rpi_durable::types::CurrentMarker::Current),
+            },
+            10,
+            None,
+            &BACKGROUND_CONTEXT,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Request(_))),
+        "{result:?}"
+    );
+
+    let result = storage
+        .submission_by_request(conversation, "", &BACKGROUND_CONTEXT)
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Request(_))),
+        "{result:?}"
+    );
+
+    let result = storage
+        .find_document(
+            DocumentAddress {
+                kind: "pi.test".to_string(),
+                scope: DocumentScope::Session,
+                key: Some("key\0".to_string()),
+            },
+            DocumentPoint::Current(rpi_durable::types::CurrentMarker::Current),
+            &BACKGROUND_CONTEXT,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Request(_))),
+        "{result:?}"
+    );
+
+    assert!(
+        harness.session.failure().is_none(),
+        "StorageRequestError from identity checks must not fail the Session"
+    );
+    // The Session remains usable after the invalid reads.
+    let value = harness
+        .session
+        .snapshot(
+            live(),
+            DocOwner::Conversation(conversation),
+            &BACKGROUND_CONTEXT,
+        )
+        .await;
+    assert!(value.is_ok(), "{value:?}");
+}
+
+#[tokio::test]
+async fn create_submission_rejects_invalid_request_ids() {
+    let harness = open_test_session();
+    let conversation = create_conversation(&harness.session).await;
+    for (request_id, expected) in [
+        (Some(String::new()), "Request ID must not be empty"),
+        (
+            Some("bad\0request".to_string()),
+            "contains a lone surrogate or NUL",
+        ),
+    ] {
+        let result = try_commit(&harness.session, move |tx| {
+            let request_id = request_id.clone();
+            Box::pin(async move {
+                tx.create_submission(rpi_durable::session::SubmissionCreate::Input {
+                    conversation_id: conversation,
+                    request_id,
+                    notify: None,
+                })
+                .await
+            })
+        })
+        .await;
+        let message = result.expect_err("invalid request ID").to_string();
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(harness.session.failure().is_none());
+}

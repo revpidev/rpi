@@ -30,7 +30,7 @@ use rpi_durable::harness::types::{DiagnosticSeverity, OutputSkip, OutputWindow};
 use rpi_durable::harness::{
     Extension, NestedCallOptions, NestedToolExecutionResult, RetainedOutput, ToolCaller,
     ToolCommitFn, ToolDiagnostic, ToolExecute, ToolExecuteError, ToolExecutionApi,
-    ToolExecutionResult, ToolRegistration, ToolReplay,
+    ToolExecutionResult, ToolNamespace, ToolRegistration, ToolReplay,
 };
 use rpi_durable::ids::TaskId;
 use rpi_durable::session::DocOwner;
@@ -53,7 +53,6 @@ fn tool_info(name: &str, description: &str) -> CodemodeToolInfo {
         name: name.to_string(),
         js_name: rpi_durable::codemode::to_codemode_identifier(name),
         description: description.to_string(),
-        structured: false,
         hidden: false,
     }
 }
@@ -90,6 +89,7 @@ fn inner_tool(
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,
@@ -209,7 +209,8 @@ fn describe_tool_and_namespace_return_portable_json() {
 #[test]
 fn codemode_section_lists_tools_and_the_extension_exposes_the_section() {
     let tool = inner_tool("read_file", None, Arc::new(FailingTool));
-    let rendered = rpi_durable::codemode::codemode_section(&[tool], &[], 1_000).expect("section");
+    let rendered =
+        rpi_durable::codemode::codemode_section(&[tool], &[], 1_000, &[]).expect("section");
     assert!(rendered.contains("read_file"), "got {rendered}");
 
     let extension = rpi_durable::codemode::create_codemode_extension(CodemodeToolOptions {
@@ -283,6 +284,7 @@ fn nested_result(value: i64) -> NestedToolExecutionResult {
         details: None,
         diagnostics: Vec::new(),
         usage: None,
+        structured: None,
         duration_ms: Some(5),
     }
 }
@@ -802,7 +804,7 @@ impl CodemodeSandbox for ReadFileSandbox {
             .iter()
             .find(|tool| tool.name == "read")
             .expect("read declaration");
-        assert!(declaration.structured);
+        assert!(declaration.description.contains("Promise<"));
         assert!(declaration.description.contains("Promise<string | {"));
         assert!(declaration.description.contains("data: string"));
         assert!(declaration.description.contains("mimeType: string"));
@@ -1203,6 +1205,11 @@ async fn start_data_and_reply_are_persisted_before_the_sandbox_runs() {
             .iter()
             .any(|global| global.name == "searchTools")
     );
+    assert!(start.globals.iter().any(|global| global.name == "api"));
+    assert!(
+        start.pending_namespaces.is_empty(),
+        "the test tools declare no pending namespace"
+    );
     assert_eq!(run.start_reply, Some(JsonValue::Null));
 
     release.notify_one();
@@ -1414,4 +1421,671 @@ async fn a_cancelled_context_does_not_run_or_store_a_result() {
         .await
         .expect_err("a cancelled run is not a tool result");
     assert!(error.to_string().contains("aborted"), "got {error}");
+}
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D05: Codemode v3 discovery api(), pending namespaces, truncation
+// ---------------------------------------------------------------------------
+
+struct DiscoverySandbox {
+    start: Arc<std::sync::Mutex<Option<CodemodeStart>>>,
+}
+
+#[async_trait]
+impl CodemodeSandbox for DiscoverySandbox {
+    fn fingerprint(&self) -> String {
+        "discovery-v3".to_string()
+    }
+
+    async fn run(
+        &self,
+        start: CodemodeStart,
+        host: &dyn CodemodeHost,
+        _context: &Context,
+    ) -> Result<CodemodeOutcome, String> {
+        *self.start.lock().expect("start") = Some(start);
+        let api = host
+            .call_global("api-1", "api", &serde_json::json!(["mcp__github"]))
+            .await?;
+        let search = host
+            .call_global(
+                "search-1",
+                "searchTools",
+                &serde_json::json!(["issue", { "namespace": "mcp__github" }]),
+            )
+            .await?;
+        let desc = host
+            .call_global(
+                "desc-1",
+                "describeTool",
+                &serde_json::json!(["mcp__github__search_issues"]),
+            )
+            .await?;
+        let ns = host
+            .call_global(
+                "ns-1",
+                "describeNamespace",
+                &serde_json::json!(["mcp__github"]),
+            )
+            .await?;
+        Ok(CodemodeOutcome::output(format!(
+            "api={} search={} desc={} ns={}",
+            api.as_str().unwrap_or_default(),
+            search,
+            desc.as_str().unwrap_or_default(),
+            ns
+        )))
+    }
+}
+
+#[tokio::test]
+async fn codemode_v3_start_carries_pending_namespaces_and_api_answers_from_the_live_catalog() {
+    let start = Arc::new(std::sync::Mutex::new(None));
+    let sandbox = Arc::new(DiscoverySandbox {
+        start: Arc::clone(&start),
+    });
+    let opened = open(
+        vec![
+            extension(vec![create_codemode_tool(CodemodeToolOptions {
+                sandbox: sandbox as Arc<dyn CodemodeSandbox>,
+                models: false,
+                ..Default::default()
+            })]),
+            Extension {
+                name: "github".to_string(),
+                namespace: Some(ToolNamespace {
+                    name: "mcp__github".to_string(),
+                    description: "GitHub MCP server".to_string(),
+                    instructions: Some("Use repository owner/name.".to_string()),
+                    pending: Some(true),
+                }),
+                tools: vec![inner_tool(
+                    "mcp__github__search_issues",
+                    None,
+                    Arc::new(GeneratedImageTool),
+                )],
+                ..Extension::default()
+            },
+        ],
+        None,
+        test_models(vec![
+            Script::Message(tool_use_message(
+                CODEMODE_TOOL_NAME,
+                "c1",
+                serde_json::json!({ "code": "return 1" }),
+            )),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    submission.wait(&context()).await.expect("wait");
+    let recorded = start.lock().expect("start").clone().expect("start data");
+    assert_eq!(recorded.version, 3);
+    assert_eq!(recorded.pending_namespaces, vec!["mcp__github".to_string()]);
+    assert!(recorded.globals.iter().any(|global| global.name == "api"));
+    assert!(
+        recorded
+            .tools
+            .iter()
+            .any(|tool| tool.name == "mcp__github__search_issues")
+    );
+    let results = tool_result_texts(&entries(&conversation).await);
+    assert_eq!(results.len(), 1);
+    let text = &results[0];
+    assert!(text.contains("mcp__github__search_issues"), "{text}");
+    assert!(
+        text.contains("search_issues("),
+        "api() shows signatures: {text}"
+    );
+    assert!(
+        text.contains("codemode tool declaration"),
+        "describeTool shows the sample: {text}"
+    );
+    assert!(
+        text.contains("mcp__github__search_issues") && text.contains("GitHub MCP server"),
+        "{text}"
+    );
+}
+
+struct TruncatingTool;
+
+#[async_trait]
+impl ToolExecute for TruncatingTool {
+    async fn execute_result(
+        &self,
+        args: JsonObject,
+        api: &dyn ToolExecutionApi,
+        _context: &Context,
+    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+        let n = args.get("n").and_then(JsonValue::as_u64).unwrap_or(0);
+        tokio::time::sleep(std::time::Duration::from_millis((7 - n.min(7)) * 2)).await;
+        api.diagnostic(ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            message: format!("cut {n}"),
+            code: Some("truncated".to_string()),
+        });
+        api.diagnostic(ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            message: format!("spill {n}"),
+            code: Some("full_output".to_string()),
+        });
+        Ok(ToolExecutionResult::default())
+    }
+}
+
+struct TruncationSandbox {
+    structured: bool,
+}
+
+#[async_trait]
+impl CodemodeSandbox for TruncationSandbox {
+    fn fingerprint(&self) -> String {
+        "truncation-v3".to_string()
+    }
+
+    async fn run(
+        &self,
+        _start: CodemodeStart,
+        host: &dyn CodemodeHost,
+        _context: &Context,
+    ) -> Result<CodemodeOutcome, String> {
+        if self.structured {
+            let result = host
+                .call_tool("structured_long", JsonObject::new(), "c0")
+                .await?;
+            return Ok(CodemodeOutcome::output(format!(
+                "structured={}",
+                result.structured == Some(true)
+            )));
+        }
+        let calls = (0..7u64).map(|n| {
+            let args = serde_json::json!({ "n": n })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let key = format!("c{n}");
+            async move { host.call_tool("long_tool", args, &key).await }
+        });
+        let results = futures::future::join_all(calls).await;
+        for result in results {
+            result?;
+        }
+        Ok(CodemodeOutcome::output("done"))
+    }
+}
+
+async fn run_truncation_case(structured: bool) -> (Vec<serde_json::Value>, Vec<String>) {
+    let opened = open(
+        vec![extension(vec![
+            create_codemode_tool(CodemodeToolOptions {
+                sandbox: Arc::new(TruncationSandbox { structured }),
+                models: false,
+                ..Default::default()
+            }),
+            inner_tool("long_tool", None, Arc::new(TruncatingTool)),
+            inner_tool(
+                "structured_long",
+                Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "value": { "type": "number" } },
+                    "required": ["value"]
+                })),
+                Arc::new(TruncatingTool),
+            ),
+        ])],
+        None,
+        test_models(vec![
+            Script::Message(tool_use_message(
+                CODEMODE_TOOL_NAME,
+                "c1",
+                serde_json::json!({ "code": "return 1" }),
+            )),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    submission.wait(&context()).await.expect("wait");
+    let entries = entries(&conversation).await;
+    let result_entry = entries
+        .iter()
+        .find(|entry| entry.kind == rpi_durable::entries::TOOL_RESULT_ENTRY)
+        .expect("tool result entry");
+    let diagnostics = result_entry
+        .data
+        .as_ref()
+        .and_then(|data| data.get("diagnostics"))
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    (diagnostics, tool_result_texts(&entries))
+}
+
+#[tokio::test]
+async fn nested_truncation_warnings_are_ordered_capped_and_do_not_change_the_script_output() {
+    let (diagnostics, texts) = run_truncation_case(false).await;
+    assert!(
+        texts.iter().any(|text| text.contains("done")),
+        "the script output is unchanged: {texts:?}"
+    );
+    let truncated: Vec<&serde_json::Value> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "nested_output_truncated")
+        .collect();
+    assert_eq!(truncated.len(), 6, "{diagnostics:?}");
+    for (index, diagnostic) in truncated.iter().take(5).enumerate() {
+        assert_eq!(diagnostic["severity"], "warn");
+        let message = diagnostic["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("tools.long_tool: cut {index}")),
+            "call order: {message}"
+        );
+        assert!(message.contains(&format!("spill {index}")), "{message}");
+    }
+    assert_eq!(
+        truncated[5]["message"],
+        "Additional nested calls with truncated output: 2."
+    );
+}
+
+#[tokio::test]
+async fn structured_tools_do_not_get_truncation_warnings() {
+    let (diagnostics, texts) = run_truncation_case(true).await;
+    assert!(
+        texts.iter().any(|text| text.contains("structured=true")),
+        "the structured tool ran: {texts:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "nested_output_truncated"),
+        "a structured tool's preview may be cut without a warning: {diagnostics:?}"
+    );
+}
+
+/// V111-06 R2-D05: a run started by Codemode module version 2 (which stored
+/// `namespaces` instead of `pendingNamespaces`) refuses replay instead of
+/// reinterpreting the stored start.
+#[tokio::test]
+async fn codemode_v2_start_fixture_refuses_replay() {
+    use rpi_durable::harness::{Agent, AnyTask, ConversationHandle, RegistrySnapshot, SettledTask};
+    use rpi_durable::session::{
+        DocOwner, SessionError, SessionImpl, TaskCreate, TaskOwnership, commit_fn,
+    };
+    use rpi_durable::types::TaskRecord;
+
+    struct SessionApi {
+        session: Arc<SessionImpl>,
+        task_id: TaskId,
+        conversation_id: rpi_durable::ids::ConversationId,
+        agent: Agent,
+    }
+
+    #[async_trait]
+    impl ToolExecutionApi for SessionApi {
+        fn task_id(&self) -> TaskId {
+            self.task_id
+        }
+        fn conversation_id(&self) -> rpi_durable::ids::ConversationId {
+            self.conversation_id
+        }
+        fn call_id(&self) -> &str {
+            "c1"
+        }
+        fn registry(&self) -> Arc<dyn RegistrySnapshot> {
+            unreachable!("the version check does not read the registry")
+        }
+        async fn agent(&self, _context: &Context) -> Result<Agent, SessionError> {
+            Ok(self.agent.clone())
+        }
+        fn models(&self) -> Models {
+            Models::new(None)
+        }
+        fn env(&self) -> Option<Arc<dyn rpi_durable::env::types::ExecutionEnv>> {
+            None
+        }
+        fn now(&self) -> Result<f64, SessionError> {
+            Ok(0.0)
+        }
+        fn output(&self, _chunk: &[u8], _skipped: Option<OutputSkip>) -> Result<(), String> {
+            Ok(())
+        }
+        fn output_window(&self) -> Option<OutputWindow> {
+            None
+        }
+        fn retained_output(&self) -> Result<RetainedOutput, String> {
+            Ok(RetainedOutput::default())
+        }
+        fn diagnostic(&self, _diagnostic: ToolDiagnostic) {}
+        async fn details(&self, _value: JsonValue, _context: &Context) -> Result<(), SessionError> {
+            Ok(())
+        }
+        async fn commit(
+            &self,
+            change: ToolCommitFn,
+            context: &Context,
+        ) -> Result<JsonValue, SessionError> {
+            let holder: Arc<std::sync::Mutex<Option<JsonValue>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let target = Arc::clone(&holder);
+            self.session
+                .commit(
+                    commit_fn(move |tx| {
+                        let change = Arc::clone(&change);
+                        let target = Arc::clone(&target);
+                        Box::pin(async move {
+                            let value = change(tx).await?;
+                            *target.lock().expect("holder") = Some(value);
+                            Ok(())
+                        })
+                    }),
+                    context,
+                )
+                .await?;
+            Ok(holder
+                .lock()
+                .expect("holder")
+                .take()
+                .unwrap_or(JsonValue::Null))
+        }
+        async fn memo(
+            &self,
+            _name: &str,
+            _context: &Context,
+        ) -> Result<Option<JsonValue>, SessionError> {
+            Ok(None)
+        }
+        async fn memo_set(
+            &self,
+            _name: &str,
+            _value: JsonValue,
+            _context: &Context,
+        ) -> Result<JsonValue, SessionError> {
+            Ok(JsonValue::Null)
+        }
+        async fn create_task(
+            &self,
+            _definition: AnyTask,
+            _input: JsonValue,
+            _ownership: TaskOwnership,
+            _background: bool,
+            _abandon_on_restart: Option<bool>,
+            _key: Option<String>,
+            _context: &Context,
+        ) -> Result<TaskId, SessionError> {
+            unreachable!()
+        }
+        async fn get_task(
+            &self,
+            _id: TaskId,
+            _context: &Context,
+        ) -> Result<Option<TaskRecord>, SessionError> {
+            unreachable!()
+        }
+        async fn wait_for_task(
+            &self,
+            _id: TaskId,
+            _context: &Context,
+        ) -> Result<SettledTask<JsonValue>, SessionError> {
+            unreachable!()
+        }
+        async fn conversation(
+            &self,
+            _id: rpi_durable::ids::ConversationId,
+            _context: &Context,
+        ) -> Result<Option<Arc<dyn ConversationHandle>>, SessionError> {
+            unreachable!()
+        }
+        async fn execute_tool(
+            &self,
+            _name: &str,
+            _args: JsonObject,
+            _context: &Context,
+            _options: NestedCallOptions,
+        ) -> Result<NestedToolExecutionResult, SessionError> {
+            unreachable!()
+        }
+    }
+
+    let opened = open(Vec::new(), None, test_models(Vec::new())).await;
+    let conversation = generation_support::root_only(&opened.harness).await;
+    let conversation_id = conversation.id();
+    let task_id: TaskId = {
+        let change = commit_fn(move |tx| {
+            Box::pin(async move {
+                let task = tx
+                    .create_task(TaskCreate {
+                        kind: "pi.tool".to_string(),
+                        version: 5,
+                        input: serde_json::json!({
+                            "kind": "model",
+                            "assistant": 1,
+                            "callId": "c1"
+                        }),
+                        checkpoint: serde_json::json!({ "phase": "call" }),
+                        ownership: TaskOwnership::Conversation(conversation_id),
+                        conversation_id: Some(conversation_id),
+                        background: false,
+                        abandon_on_restart: false,
+                        trace: Default::default(),
+                        links: Vec::new(),
+                    })
+                    .await?;
+                let draft = tx
+                    .doc(&CODEMODE_RUN_DOC, DocOwner::Task(task), None)
+                    .await?;
+                let old_start: CodemodeStart = serde_json::from_value(serde_json::json!({
+                    "version": 2,
+                    "code": "return 1",
+                    "startedAt": 0.0,
+                    "seed": 1,
+                    "fingerprint": "old-sandbox",
+                    "maxOutputTokens": 1000,
+                    "store": {},
+                    "tools": [],
+                    "namespaces": [],
+                    "globals": []
+                }))
+                .expect("version 2 start fixture decodes");
+                assert_eq!(old_start.version, 2);
+                let state = CodemodeRunState {
+                    start: Some(old_start),
+                    start_reply: None,
+                    result: None,
+                };
+                *draft.write()? = serde_json::to_value(&state).expect("state");
+                Ok(task)
+            })
+        });
+        opened
+            .harness
+            .session()
+            .commit(change, &context())
+            .await
+            .expect("seed old run")
+    };
+    let api = SessionApi {
+        session: Arc::clone(opened.harness.session()),
+        task_id,
+        conversation_id,
+        agent: Agent {
+            model: None,
+            thinking_level: rpi_ai::types::ModelThinkingLevel::Off,
+            extensions: Vec::new(),
+            tools: Vec::new(),
+            callable: Vec::new(),
+            deferred: Vec::new(),
+            sections: Vec::new(),
+            instructions: None,
+            cwd: None,
+            max_turns: None,
+            compaction: None,
+        },
+    };
+    let tool = create_codemode_tool(CodemodeToolOptions {
+        sandbox: Arc::new(UnusedSandbox),
+        models: false,
+        ..Default::default()
+    });
+    let result = tool
+        .execute
+        .execute_result(
+            serde_json::json!({ "code": "return 1" })
+                .as_object()
+                .cloned()
+                .expect("args"),
+            &api,
+            &context(),
+        )
+        .await
+        .expect("result");
+    assert_eq!(result.is_error, Some(true));
+    let diagnostics = result.diagnostics.expect("diagnostics");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("sandbox or module changed")),
+        "{diagnostics:?}"
+    );
+}
+
+/// V111-06 R2-D05: a script call naming a pending namespace's tool passes the
+/// namespace to `execute_tool`; the nested call waits for the tool to arrive.
+struct PendingNamespaceSandbox;
+
+#[async_trait]
+impl CodemodeSandbox for PendingNamespaceSandbox {
+    fn fingerprint(&self) -> String {
+        "pending-namespace-v3".to_string()
+    }
+
+    async fn run(
+        &self,
+        _start: CodemodeStart,
+        host: &dyn CodemodeHost,
+        _context: &Context,
+    ) -> Result<CodemodeOutcome, String> {
+        let result = host
+            .call_tool("mcp__srv__Late", JsonObject::new(), "c1")
+            .await?;
+        Ok(CodemodeOutcome::output(format!(
+            "error={} structured={} value={}",
+            result.is_error,
+            result.structured == Some(true),
+            result
+                .structured_output
+                .as_ref()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        )))
+    }
+}
+
+struct StructuredValueTool;
+
+#[async_trait]
+impl ToolExecute for StructuredValueTool {
+    async fn execute_result(
+        &self,
+        _args: JsonObject,
+        _api: &dyn ToolExecutionApi,
+        _context: &Context,
+    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+        Ok(ToolExecutionResult {
+            structured_output: Some(serde_json::json!({ "value": 42 })),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn codemode_passes_a_pending_namespace_to_execute_tool_and_waits_for_it() {
+    use rpi_durable::harness::Registry;
+    let opened = open(
+        vec![
+            Extension {
+                name: "codemode".to_string(),
+                tools: vec![create_codemode_tool(CodemodeToolOptions {
+                    sandbox: Arc::new(PendingNamespaceSandbox),
+                    models: false,
+                    ..Default::default()
+                })],
+                ..Extension::default()
+            },
+            Extension {
+                name: "pending".to_string(),
+                namespace: Some(ToolNamespace {
+                    name: "mcp__srv".to_string(),
+                    description: "server".to_string(),
+                    instructions: None,
+                    pending: Some(true),
+                }),
+                ..Extension::default()
+            },
+        ],
+        None,
+        test_models(vec![
+            Script::Message(tool_use_message(
+                CODEMODE_TOOL_NAME,
+                "c1",
+                serde_json::json!({ "code": "return 1" }),
+            )),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    // Wait for the nested call to park on the pending namespace.
+    let conversation_id = conversation.id();
+    let mut parked = false;
+    for _ in 0..200 {
+        let live = generation_support::live_state(&opened.harness, &conversation_id).await;
+        parked = live
+            .nested_tools
+            .unwrap_or_default()
+            .iter()
+            .any(|slot| slot.progress.status == rpi_durable::harness::ToolSlotStatus::Sleeping);
+        if parked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        parked,
+        "the pending namespace's call should park at its gate"
+    );
+    opened
+        .registry
+        .install(Extension {
+            name: "provider".to_string(),
+            tools: vec![inner_tool(
+                "mcp__srv__late",
+                Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "value": { "type": "number" } },
+                    "required": ["value"]
+                })),
+                Arc::new(StructuredValueTool),
+            )],
+            ..Extension::default()
+        })
+        .expect("install provider");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        submission.wait(&context()),
+    )
+    .await
+    .expect("submission settles once the tool arrives")
+    .expect("wait");
+    let texts = tool_result_texts(&entries(&conversation).await);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("error=false structured=true value={\"value\":42}")),
+        "got {texts:?}"
+    );
 }

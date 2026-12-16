@@ -467,13 +467,13 @@ async fn summarize_phase(
         && is_retryable_assistant_error(&message)
         && policy.enabled
         && request.attempt <= policy.max_retries as u64;
+    let from = runtime.now()?;
     let until = if retry {
-        runtime.now()?
-            + retry_delay_ms(
-                policy.base_delay_ms,
-                policy.max_agent_delay_ms,
-                request.attempt as u32,
-            ) as f64
+        from + retry_delay_ms(
+            policy.base_delay_ms,
+            policy.max_agent_delay_ms,
+            request.attempt as u32,
+        ) as f64
     } else {
         0.0
     };
@@ -514,6 +514,7 @@ async fn summarize_phase(
             if retry {
                 if let Some(mut status) = compaction_status(&live, task_id)? {
                     status.retry = Some(RetryStatus {
+                        from,
                         at: until,
                         error: message.error_message.clone().unwrap_or_default(),
                     });

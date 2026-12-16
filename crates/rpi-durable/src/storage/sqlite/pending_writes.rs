@@ -12,7 +12,7 @@ use crate::types::{DocumentContent, DocumentRecord, StorageWrite};
 
 use super::commit_state::CommitState;
 use super::schema::SqliteTables;
-use super::storage::{DocumentAction, address_parts, encode_indexed_string, encode_json};
+use super::storage::{DocumentAction, address_parts, encode_json};
 
 const MAX_ARRAY_CHARACTERS: usize = 512 * 1024;
 
@@ -84,7 +84,7 @@ impl PendingWrites {
                     vec![
                         value.id.get().into(),
                         value.conversation_id.get().into(),
-                        encode_indexed_string(&value.kind).into(),
+                        value.kind.clone().into(),
                         value.status().as_str().into(),
                         value.abort_requested.into(),
                         value.background.into(),
@@ -98,7 +98,7 @@ impl PendingWrites {
                     vec![
                         value.id().get().into(),
                         value.conversation_id().get().into(),
-                        value.request_id().map(encode_indexed_string).into(),
+                        value.request_id().map(str::to_string).into(),
                         value.status().into(),
                         encode_json(value)?.into(),
                     ],

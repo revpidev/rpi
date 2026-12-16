@@ -67,6 +67,7 @@ fn tool(
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,
@@ -305,7 +306,7 @@ fn a_version_one_tool_task_migrates_to_a_model_issued_v4_task() {
         migrated.input,
         serde_json::json!({ "kind": "model", "assistant": 7, "callId": "c1" })
     );
-    assert_eq!(task.version(), 4);
+    assert_eq!(task.version(), 5);
 }
 
 #[test]
@@ -520,6 +521,7 @@ fn codemode_journal_keeps_the_first_result_per_key() {
     let result = |value: i64| NestedToolExecutionResult {
         task_id: TaskId::from_number(1),
         structured_output: Some(serde_json::json!({ "value": value })),
+        structured: None,
         is_error: false,
         details: None,
         diagnostics: Vec::new(),
@@ -803,7 +805,7 @@ async fn v1_migration_nested_replay_then_sleep_is_one_chain() {
         1,
         "the journal answered the nested call"
     );
-    assert_eq!(settled.record.version, 4, "the v1 task migrated to v4");
+    assert_eq!(settled.record.version, 5, "the v1 task migrated to v5");
     assert!(matches!(
         settled.record.input,
         JsonValue::Object(ref input) if input.get("kind").and_then(JsonValue::as_str) == Some("model")
@@ -1051,7 +1053,7 @@ async fn end_to_end_v1_migration_nested_and_sleep() {
         .wait_for_task(tool_task, &context())
         .await
         .expect("tool task");
-    assert_eq!(tool.record.version, 4, "v1 task migrated");
+    assert_eq!(tool.record.version, 5, "v1 task migrated");
     assert!(matches!(tool.record.state, TaskState::Terminal { .. }));
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     let sleep = harness
@@ -2198,4 +2200,537 @@ async fn nested_no_schema_output_maps_images_multi_and_empty() {
     );
     let empty = nested_output_for(Arc::new(EmptyResultTool)).await;
     assert!(empty.contains("value=\"\""), "got {empty}");
+}
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D04: pi.tool v5, namespaces, pending waits and structured flag
+// ---------------------------------------------------------------------------
+
+use rpi_durable::harness::{
+    BeforeToolResult, HookApi, HookHandlers, ToolHookCall, ToolHooks, ToolNamespace, ToolTask, hook,
+};
+
+fn namespace_tool() -> ToolNamespace {
+    ToolNamespace {
+        name: "mcp__srv".to_string(),
+        description: "server".to_string(),
+        instructions: None,
+        pending: Some(false),
+    }
+}
+
+struct OuterNamespaceTool {
+    name: String,
+    namespace: Option<String>,
+}
+
+#[async_trait]
+impl ToolExecute for OuterNamespaceTool {
+    async fn execute_result(
+        &self,
+        _args: JsonObject,
+        api: &dyn ToolExecutionApi,
+        context: &Context,
+    ) -> Result<ToolExecutionResult, ToolExecuteError> {
+        let result = api
+            .execute_tool(
+                &self.name,
+                JsonObject::new(),
+                context,
+                NestedCallOptions {
+                    key: Some("k".to_string()),
+                    progress: None,
+                    namespace: self.namespace.clone(),
+                },
+            )
+            .await
+            .map_err(|error| -> ToolExecuteError { Box::new(error) })?;
+        let text = format!(
+            "error={} structured={} value={} diagnostics={}",
+            result.is_error,
+            result.structured == Some(true),
+            result
+                .structured_output
+                .as_ref()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        api.output(text.as_bytes(), None).expect("output");
+        Ok(ToolExecutionResult::default())
+    }
+}
+
+struct RecordingToolHooks {
+    names: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ToolHooks for RecordingToolHooks {
+    async fn before_tool(
+        &self,
+        call: &ToolHookCall,
+        _api: &dyn HookApi,
+        _context: &Context,
+    ) -> Option<BeforeToolResult> {
+        self.names
+            .lock()
+            .expect("names")
+            .push(call.call.name.clone());
+        None
+    }
+
+    async fn after_tool(
+        &self,
+        _call: &ToolHookCall,
+        result: ToolExecutionResult,
+        _api: &dyn HookApi,
+        _context: &Context,
+    ) -> Option<ToolExecutionResult> {
+        Some(result)
+    }
+}
+
+fn tool_with_namespace(
+    name: &str,
+    callers: Option<Vec<ToolCaller>>,
+    structured_output_schema: Option<JsonValue>,
+    execute: Arc<dyn ToolExecute>,
+    namespace: Option<ToolNamespace>,
+) -> ToolRegistration {
+    ToolRegistration {
+        tool: AiTool {
+            name: name.to_string(),
+            description: name.to_string(),
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+            constrained_sampling: None,
+        },
+        namespace,
+        replay: ToolReplay::Unsafe,
+        execution_mode: None,
+        prepare_arguments: None,
+        output_limits: None,
+        structured_output_schema,
+        callers,
+        deferred: false,
+        execute,
+    }
+}
+
+fn namespace_extension(pending: Option<bool>, tools: Vec<ToolRegistration>) -> Extension {
+    Extension {
+        name: "pending-ns".to_string(),
+        namespace: Some(ToolNamespace {
+            name: "mcp__srv".to_string(),
+            description: "server".to_string(),
+            instructions: None,
+            pending,
+        }),
+        tools,
+        ..Extension::default()
+    }
+}
+
+fn outer_namespace_tool(name: &str, namespace: Option<&str>) -> ToolRegistration {
+    tool_with_namespace(
+        "outer",
+        None,
+        None,
+        Arc::new(OuterNamespaceTool {
+            name: name.to_string(),
+            namespace: namespace.map(str::to_string),
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn nested_namespace_call_resolves_canonical_name_hooks_and_structured_marker() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let hook_names = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let opened = open(
+        vec![Extension {
+            name: "pending-ns".to_string(),
+            namespace: Some(namespace_tool()),
+            tools: vec![
+                outer_namespace_tool("mcp__srv__Late", Some("mcp__srv")),
+                tool_with_namespace(
+                    "mcp__srv__late",
+                    Some(vec![ToolCaller::Tools]),
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": { "value": { "type": "number" } },
+                        "required": ["value"]
+                    })),
+                    Arc::new(InnerTool {
+                        runs: Arc::clone(&runs),
+                        value: Some(serde_json::json!({ "value": 42 })),
+                    }),
+                    None,
+                ),
+            ],
+            hooks: vec![hook(
+                &ToolTask,
+                HookHandlers::Tool(Arc::new(RecordingToolHooks {
+                    names: Arc::clone(&hook_names),
+                })),
+            )],
+            ..Extension::default()
+        }],
+        None,
+        test_models(vec![
+            Script::Message(tool_use_message("outer", "c1", serde_json::json!({}))),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    submission.wait(&context()).await.expect("wait");
+    let results = tool_result_texts(&entries(&conversation).await);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("error=false structured=true value={\"value\":42}"),
+        "got {}",
+        results[0]
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let names = hook_names.lock().expect("names").clone();
+    assert!(
+        names.iter().any(|name| name == "mcp__srv__late"),
+        "hooks see the canonical tool name: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "mcp__srv__Late"),
+        "hooks never see the spelled alias: {names:?}"
+    );
+}
+
+use rpi_durable::harness::{
+    HarnessImpl, HarnessOptions, Registry, RegistryImpl, RegistryReader, TimerOptions,
+    builtin_tasks, open_harness,
+};
+
+async fn open_namespace_harness(
+    extensions: Vec<Extension>,
+    models: rpi_ai::models::Models,
+    now: Option<rpi_durable::session::NowFn>,
+    set_timer: Option<rpi_durable::harness::SetTimer>,
+) -> (Arc<HarnessImpl>, Arc<RegistryImpl>) {
+    let registry = Arc::new(RegistryImpl::with_builtins(builtin_tasks()));
+    for extension in extensions {
+        registry.install(extension).expect("install extension");
+    }
+    let options = HarnessOptions {
+        telemetry: None,
+        models: models.into(),
+        identity: None,
+        registry: Arc::clone(&registry) as Arc<dyn RegistryReader>,
+        settings: None,
+        env: None,
+        conversation_created: None,
+        now,
+        set_timer,
+        on_wake: None,
+        on_report: None,
+        read_only: false,
+    };
+    let harness = open_harness(
+        Arc::new(rpi_durable::storage::MemoryStorage::new()),
+        options,
+        &context(),
+    )
+    .await
+    .expect("open harness");
+    (harness, registry)
+}
+
+async fn sleeping_nested_task(
+    harness: &Arc<HarnessImpl>,
+    conversation: rpi_durable::ids::ConversationId,
+) -> TaskId {
+    let found = Arc::new(std::sync::Mutex::new(None));
+    generation_support::wait_for(|| {
+        let found = Arc::clone(&found);
+        let harness = Arc::clone(harness);
+        async move {
+            let live = generation_support::live_state(&harness, &conversation).await;
+            let task = live.nested_tools.and_then(|slots| {
+                slots
+                    .into_iter()
+                    .find(|slot| {
+                        slot.progress.status == rpi_durable::harness::ToolSlotStatus::Sleeping
+                    })
+                    .map(|slot| slot.task_id)
+            });
+            let ready = task.is_some();
+            *found.lock().unwrap() = task;
+            ready
+        }
+    })
+    .await;
+    found.lock().unwrap().expect("sleeping nested task")
+}
+
+#[tokio::test]
+async fn nested_namespace_call_waits_for_a_pending_namespace_and_wakes_when_the_tool_arrives() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (harness, registry) = open_namespace_harness(
+        vec![namespace_extension(
+            Some(true),
+            vec![outer_namespace_tool("mcp__srv__late", Some("mcp__srv"))],
+        )],
+        test_models(vec![
+            Script::Message(tool_use_message("outer", "c1", serde_json::json!({}))),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+        None,
+        None,
+    )
+    .await;
+    harness.resume().expect("resume");
+    let conversation = root_ready(&harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    let nested_id = sleeping_nested_task(&harness, conversation.id()).await;
+    let record = harness
+        .get_task(nested_id, &context())
+        .await
+        .expect("task")
+        .expect("record");
+    let TaskState::Sleeping {
+        checkpoint, until, ..
+    } = &record.state
+    else {
+        panic!(
+            "expected the nested call parked at its gate: {:?}",
+            record.state
+        );
+    };
+    assert_eq!(checkpoint["phase"], "call");
+    let until = until.expect("pending wait has a deadline");
+    let memo = record
+        .memos
+        .as_ref()
+        .and_then(|memos| memos.get("pi.tool.pendingUntil"))
+        .and_then(JsonValue::as_f64)
+        .expect("pendingUntil memo");
+    assert_eq!(memo, until);
+    assert!(until > 0.0);
+
+    registry
+        .install(Extension {
+            name: "provider".to_string(),
+            tools: vec![tool_with_namespace(
+                "mcp__srv__late",
+                Some(vec![ToolCaller::Tools]),
+                Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "value": { "type": "number" } },
+                    "required": ["value"]
+                })),
+                Arc::new(InnerTool {
+                    runs: Arc::clone(&runs),
+                    value: Some(serde_json::json!({ "value": 42 })),
+                }),
+                None,
+            )],
+            ..Extension::default()
+        })
+        .expect("install provider");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        submission.wait(&context()),
+    )
+    .await
+    .expect("submission settles after the tool arrives")
+    .expect("wait");
+    let results = tool_result_texts(&entries(&conversation).await);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].contains("error=false structured=true value={\"value\":42}"),
+        "got {}",
+        results[0]
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    harness.close(&context()).await.expect("close");
+}
+
+#[tokio::test]
+async fn nested_namespace_missing_tool_reports_unavailable_when_not_pending() {
+    for (tools, expected) in [
+        (Vec::new(), "mcp__srv has no tools"),
+        (
+            vec![tool_with_namespace(
+                "mcp__srv__other",
+                Some(vec![ToolCaller::Tools]),
+                None,
+                Arc::new(InnerTool {
+                    runs: Arc::new(AtomicUsize::new(0)),
+                    value: Some(serde_json::json!({ "value": 1 })),
+                }),
+                None,
+            )],
+            "mcp__srv has no such tool. Its tools: mcp__srv__other",
+        ),
+    ] {
+        let (harness, _registry) = open_namespace_harness(
+            vec![namespace_extension(Some(false), {
+                let mut all = vec![outer_namespace_tool("mcp__srv__late", Some("mcp__srv"))];
+                all.extend(tools);
+                all
+            })],
+            test_models(vec![
+                Script::Message(tool_use_message("outer", "c1", serde_json::json!({}))),
+                Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+            ]),
+            None,
+            None,
+        )
+        .await;
+        harness.resume().expect("resume");
+        let conversation = root_ready(&harness).await;
+        let submission = submit_input(&conversation, "hi").await;
+        submission.wait(&context()).await.expect("wait");
+        let results = tool_result_texts(&entries(&conversation).await);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].contains("error=true")
+                && results[0].contains("Tool mcp__srv__late is not available")
+                && results[0].contains(expected),
+            "expected {expected:?}, got {}",
+            results[0]
+        );
+        harness.close(&context()).await.expect("close");
+    }
+}
+
+#[derive(Default)]
+struct TestTimer {
+    armed: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl TestTimer {
+    fn set_timer(self: &Arc<Self>) -> rpi_durable::harness::SetTimer {
+        let timer = Arc::clone(self);
+        Arc::new(move |callback, _delay_ms, _options: TimerOptions| {
+            timer.armed.lock().expect("armed").push(callback);
+            Some(Arc::new(|| {}))
+        })
+    }
+
+    fn fire(&self) {
+        let callbacks = std::mem::take(&mut *self.armed.lock().expect("armed"));
+        for callback in callbacks {
+            callback();
+        }
+    }
+}
+
+#[tokio::test]
+async fn nested_namespace_pending_wait_times_out_after_a_minute() {
+    use std::sync::atomic::AtomicU64;
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let now_clock = Arc::clone(&clock);
+    let timer = Arc::new(TestTimer::default());
+    let (harness, _registry) = open_namespace_harness(
+        vec![namespace_extension(
+            Some(true),
+            vec![outer_namespace_tool("mcp__srv__late", Some("mcp__srv"))],
+        )],
+        test_models(vec![
+            Script::Message(tool_use_message("outer", "c1", serde_json::json!({}))),
+            Script::Message(text_message("done", rpi_ai::types::StopReason::Stop)),
+        ]),
+        Some(Arc::new(move || now_clock.load(Ordering::SeqCst) as f64)),
+        Some(timer.set_timer()),
+    )
+    .await;
+    harness.resume().expect("resume");
+    let conversation = root_ready(&harness).await;
+    let submission = submit_input(&conversation, "hi").await;
+    let nested_id = sleeping_nested_task(&harness, conversation.id()).await;
+    let record = harness
+        .get_task(nested_id, &context())
+        .await
+        .expect("task")
+        .expect("record");
+    let memo = record
+        .memos
+        .as_ref()
+        .and_then(|memos| memos.get("pi.tool.pendingUntil"))
+        .and_then(JsonValue::as_f64)
+        .expect("pendingUntil memo");
+    assert_eq!(memo, 1_060_000.0);
+    clock.store(1_060_000, Ordering::SeqCst);
+    timer.fire();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        submission.wait(&context()),
+    )
+    .await
+    .expect("submission settles at the deadline")
+    .expect("wait");
+    let results = tool_result_texts(&entries(&conversation).await);
+    assert!(
+        results[0].contains("error=true")
+            && results[0].contains("Tool mcp__srv__late is not available")
+            && results[0].contains("mcp__srv is still connecting after a minute"),
+        "got {}",
+        results[0]
+    );
+    harness.close(&context()).await.expect("close");
+}
+
+#[test]
+fn tool_task_v4_migrates_to_v5_and_round_trips_namespace_and_tool_checkpoints() {
+    use rpi_durable::harness::{TaskDefinition, ToolTask};
+    let task = ToolTask;
+    assert_eq!(task.version(), 5);
+    let input = serde_json::json!({
+        "kind": "nested",
+        "parent": 7,
+        "parentCallId": "root/1",
+        "key": "k",
+        "call": {
+            "id": "root/1/k",
+            "name": "mcp__srv__Late",
+            "arguments": {},
+        },
+        "progress": false,
+        "namespace": "mcp__srv",
+    });
+    let checkpoint = serde_json::json!({
+        "phase": "execute",
+        "arguments": {},
+        "replay": "unsafe",
+        "tool": "mcp__srv__late",
+    });
+    let migrated = task
+        .migrate(input.clone(), checkpoint.clone(), 4)
+        .expect("v4 migrates without dropping unknown optional fields");
+    assert_eq!(migrated.input, input);
+    assert_eq!(migrated.checkpoint, checkpoint);
+    assert!(task.migrate(input, checkpoint, 5).is_none());
+
+    let decoded: rpi_durable::harness::ToolTaskInput =
+        serde_json::from_value(migrated.input).expect("decode nested input");
+    match decoded {
+        rpi_durable::harness::ToolTaskInput::Nested { namespace, .. } => {
+            assert_eq!(namespace.as_deref(), Some("mcp__srv"))
+        }
+        _ => panic!("expected nested input"),
+    }
+    let decoded: rpi_durable::harness::ToolCheckpoint =
+        serde_json::from_value(migrated.checkpoint).expect("decode checkpoint");
+    match decoded {
+        rpi_durable::harness::ToolCheckpoint::Execute { tool, .. } => {
+            assert_eq!(tool.as_deref(), Some("mcp__srv__late"))
+        }
+        _ => panic!("expected execute checkpoint"),
+    }
 }

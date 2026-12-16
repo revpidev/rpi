@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rpi_ai::types::Tool;
+use rpi_codemode::discovery::{DiscoveryCatalog, DiscoveryTool, search_catalog};
 use serde_json::{Value, json};
 
 use crate::chord::context::Context;
@@ -19,7 +20,6 @@ use crate::harness::types::{
     Extension, ToolCaller, ToolControl, ToolExecute, ToolExecuteError, ToolExecutionApi,
     ToolExecutionResult, ToolRegistration, ToolReplay,
 };
-use crate::search::{SearchDocument, rank_documents};
 use crate::tools::tool_error;
 
 /// Name of the discovery tool.
@@ -52,19 +52,6 @@ fn parameters() -> Value {
     })
 }
 
-/// Search text of a tool: its description and parameters' text.
-fn search_text(tool: &ToolRegistration) -> String {
-    let mut parts: Vec<String> = vec![tool.tool.description.clone()];
-    let schema = &tool.tool.parameters;
-    let mut seen = std::collections::HashSet::from([std::ptr::from_ref(schema) as usize]);
-    crate::search::append_schema_search_text(schema, schema, &mut seen, &mut parts);
-    parts
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 struct ToolSearchTool;
 
 #[async_trait]
@@ -91,15 +78,28 @@ impl ToolExecute for ToolSearchTool {
             Some(_) => return Err(tool_error("limit must be a positive integer")),
         };
         let candidates = api.agent(context).await?.deferred;
-        let documents: Vec<SearchDocument> = candidates
+        let tools: Vec<DiscoveryTool> = candidates
             .iter()
-            .map(|tool| SearchDocument {
+            .map(|tool| DiscoveryTool {
                 name: tool.name().to_string(),
-                text: search_text(tool),
-                namespace_text: None,
+                description: Some(tool.tool.description.clone()),
+                input_schema: Some(tool.tool.parameters.clone()),
+                output_schema: None,
+                namespace: None,
             })
             .collect();
-        let loaded = rank_documents(&query, &documents, limit);
+        let loaded: Vec<String> = search_catalog(
+            &DiscoveryCatalog {
+                tools,
+                namespaces: Vec::new(),
+            },
+            &query,
+            limit,
+            None,
+        )
+        .into_iter()
+        .map(|tool| tool.name.clone())
+        .collect();
         let text = if loaded.is_empty() {
             "No matching tools found.".to_string()
         } else {
@@ -161,6 +161,7 @@ pub fn create_tool_search_tool() -> ToolRegistration {
             parameters: parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Safe,
         execution_mode: None,
         prepare_arguments: None,

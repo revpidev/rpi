@@ -811,7 +811,7 @@ async fn insert_task_row(database: &SqliteDatabase, task: &TaskRecord) {
             vec![
                 task.id.get().into(),
                 task.conversation_id.get().into(),
-                task.kind.as_str().into(),
+                serde_json::to_string(&task.kind).expect("kind json").into(),
                 task.status().as_str().into(),
                 serde_json::to_string(task).expect("task json").into(),
             ],
@@ -898,12 +898,12 @@ async fn migrations_apply_repeatedly_and_older_or_newer_binaries_are_rejected() 
     apply_sqlite_migrations(&database, &migrations)
         .await
         .expect("second apply");
-    assert_eq!(CURRENT_SQLITE_SCHEMA_VERSION, 2);
+    assert_eq!(CURRENT_SQLITE_SCHEMA_VERSION, 3);
     assert_eq!(
         schema_version(&database).await,
         CURRENT_SQLITE_SCHEMA_VERSION
     );
-    // A 1.3.0-or-earlier binary (v1 history only) refuses a version 2 database.
+    // A 1.3.0-or-earlier binary (v1 history only) refuses a newer database.
     let older_history = create_sqlite_migrations(&DEFAULT_SQLITE_SCHEMA);
     let result = apply_sqlite_migrations(&database, &older_history[..1]).await;
     match result {
@@ -918,7 +918,7 @@ async fn migrations_apply_repeatedly_and_older_or_newer_binaries_are_rejected() 
     database
         .run(
             "UPDATE durable_schema SET version = ? WHERE singleton = 1",
-            vec![SqliteValue::Integer(3)],
+            vec![SqliteValue::Integer(4)],
         )
         .await
         .expect("bump version");
@@ -928,7 +928,7 @@ async fn migrations_apply_repeatedly_and_older_or_newer_binaries_are_rejected() 
         Err(error) => assert!(
             error
                 .to_string()
-                .contains("is newer than supported version 2"),
+                .contains("is newer than supported version 3"),
             "{error}"
         ),
         Ok(_) => panic!("expected newer-version rejection"),
@@ -980,8 +980,9 @@ async fn version_one_database_migrates_and_keeps_tasks_and_indexes() {
     let dir = TempDir::new("rpi-durable-sqlite-v1-migration");
     let (path, task) = version_one_database(&dir).await;
 
-    // Opening storage applies the v2 rebuild; reopened storage does not repeat
-    // it and keeps serving the same task row.
+    // Opening storage applies the v2 rebuild and the v3 plain-text index
+    // migration; reopened storage does not repeat them and keeps serving the
+    // same task row.
     for _ in 0..2 {
         let storage = open_node_sqlite_storage(&path, NodeSqliteStorageOptions::default())
             .await
@@ -998,7 +999,7 @@ async fn version_one_database_migrates_and_keeps_tasks_and_indexes() {
     let database = SqliteDatabase::open(&path, SqliteDatabaseOptions::default())
         .await
         .expect("raw open");
-    assert_eq!(schema_version(&database).await, 2);
+    assert_eq!(schema_version(&database).await, 3);
     assert_eq!(
         database
             .get_text("SELECT record FROM tasks WHERE id = 5", vec![])
@@ -1009,7 +1010,7 @@ async fn version_one_database_migrates_and_keeps_tasks_and_indexes() {
     );
     insert_sleeping_task(&database)
         .await
-        .expect("version 2 accepts sleeping tasks");
+        .expect("version 3 accepts sleeping tasks");
     assert_eq!(
         tasks_index_names(&database).await,
         vec![
@@ -1059,7 +1060,7 @@ async fn failed_version_two_rebuild_rolls_back_the_task_table() {
     apply_sqlite_migrations(&database, &sqlite_migrations())
         .await
         .expect("retry migration");
-    assert_eq!(schema_version(&database).await, 2);
+    assert_eq!(schema_version(&database).await, 3);
     insert_sleeping_task(&database)
         .await
         .expect("retry accepts sleeping tasks");
@@ -1894,4 +1895,173 @@ async fn facade_serves_operations_queued_before_close() {
         "operations after close must reject"
     );
     cleanup_temp_dirs("rpi-durable-sqlite-facade-close-fifo");
+}
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D02/R2-D09: plain-text index migration v2 -> v3 and BOUND_LIMIT
+// ---------------------------------------------------------------------------
+
+async fn version_two_database(dir: &TempDir) -> (String, SqliteDatabase) {
+    let path = dir
+        .path()
+        .join("storage.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    let database = SqliteDatabase::open(&path, SqliteDatabaseOptions::default())
+        .await
+        .expect("open");
+    let migrations = sqlite_migrations();
+    apply_sqlite_migrations(&database, &migrations[..2])
+        .await
+        .expect("apply v1+v2");
+    (path, database)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_two_database_migrates_identities_to_plain_text() {
+    let dir = TempDir::new("rpi-durable-sqlite-v2-v3");
+    let (_path, database) = version_two_database(&dir).await;
+    database
+        .run(
+            "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) \
+             VALUES (1, 1, ?, 'pending', 0, 0, '{}')",
+            vec![serde_json::to_string("pi.tool").expect("kind").into()],
+        )
+        .await
+        .expect("task row");
+    database
+        .run(
+            "INSERT INTO submissions (id, conversation_id, request_id, status, record) \
+             VALUES (2, 1, ?, 'queued', '{}')",
+            vec![serde_json::to_string("req-1").expect("request id").into()],
+        )
+        .await
+        .expect("submission row");
+    database
+        .run(
+            "INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, record) \
+             VALUES (3, ?, 1, ?, 'session', 0, 1, '{}')",
+            vec![
+                serde_json::to_string("pi.doc").expect("kind").into(),
+                serde_json::to_string("key-1").expect("key").into(),
+            ],
+        )
+        .await
+        .expect("document row");
+    apply_sqlite_migrations(&database, &sqlite_migrations())
+        .await
+        .expect("migrate to v3");
+    assert_eq!(schema_version(&database).await, 3);
+    assert_eq!(
+        database
+            .get_i64("SELECT count(*) FROM tasks WHERE kind = 'pi.tool'", vec![])
+            .await
+            .expect("task query")
+            .expect("row"),
+        1
+    );
+    assert_eq!(
+        database
+            .get_i64(
+                "SELECT count(*) FROM submissions WHERE request_id = 'req-1'",
+                vec![]
+            )
+            .await
+            .expect("submission query")
+            .expect("row"),
+        1
+    );
+    assert_eq!(
+        database
+            .get_i64(
+                "SELECT count(*) FROM documents WHERE kind = 'pi.doc' AND key_value = 'key-1'",
+                vec![]
+            )
+            .await
+            .expect("document query")
+            .expect("row"),
+        1
+    );
+    assert!(!table_exists(&database, "durable_schema_v3_check").await);
+    database.close().await.expect("close");
+    cleanup_temp_dirs("rpi-durable-sqlite-v2-v3");
+}
+
+async fn assert_version_two_refuses_identity(dir: &TempDir, prefix: &str, escaped: &str) {
+    let (path, database) = version_two_database(dir).await;
+    let value = format!("\"{escaped}\"");
+    database
+        .run(
+            "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) \
+             VALUES (1, 1, ?, 'pending', 0, 0, '{}')",
+            vec![SqliteValue::Text(value.clone())],
+        )
+        .await
+        .expect("legacy row");
+    let result = apply_sqlite_migrations(&database, &sqlite_migrations()).await;
+    let error = result.expect_err("invalid legacy identity refuses migration");
+    assert!(
+        error.to_string().contains("lone surrogate or NUL"),
+        "constraint name is the error: {error}"
+    );
+    assert_eq!(
+        schema_version(&database).await,
+        2,
+        "rollback keeps version 2"
+    );
+    assert!(!table_exists(&database, "durable_schema_v3_check").await);
+    assert_eq!(
+        database
+            .get_text("SELECT kind FROM tasks WHERE id = 1", vec![])
+            .await
+            .expect("task kind")
+            .expect("row"),
+        value,
+        "the original database is not rewritten"
+    );
+    database.close().await.expect("close");
+    drop(path);
+    cleanup_temp_dirs(prefix);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_two_database_with_nul_identity_is_refused_untouched() {
+    let dir = TempDir::new("rpi-durable-sqlite-v2-nul");
+    assert_version_two_refuses_identity(&dir, "rpi-durable-sqlite-v2-nul", "\\u0000").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_two_database_with_lone_surrogate_is_refused_untouched() {
+    let dir = TempDir::new("rpi-durable-sqlite-v2-surrogate");
+    assert_version_two_refuses_identity(&dir, "rpi-durable-sqlite-v2-surrogate", "\\ud800").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_two_database_allows_an_escaped_backslash_before_u() {
+    let dir = TempDir::new("rpi-durable-sqlite-v2-backslash");
+    let (_path, database) = version_two_database(&dir).await;
+    // A JSON string holding a literal backslash followed by `ud800` is not a
+    // lone surrogate; `replace(col, '\\\\', '')` removes the escaped pair.
+    database
+        .run(
+            "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) \
+             VALUES (1, 1, ?, 'pending', 0, 0, '{}')",
+            vec![SqliteValue::Text("\"\\\\ud800\"".to_string())],
+        )
+        .await
+        .expect("legacy row");
+    apply_sqlite_migrations(&database, &sqlite_migrations())
+        .await
+        .expect("escaped backslash is valid");
+    assert_eq!(schema_version(&database).await, 3);
+    assert_eq!(
+        database
+            .get_text("SELECT kind FROM tasks WHERE id = 1", vec![])
+            .await
+            .expect("task kind")
+            .expect("row"),
+        "\\ud800"
+    );
+    database.close().await.expect("close");
+    cleanup_temp_dirs("rpi-durable-sqlite-v2-backslash");
 }

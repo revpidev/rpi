@@ -3521,6 +3521,7 @@ dependencies = [
  "libc",
  "notify",
  "rpi-ai",
+ "rpi-codemode",
  "rpi-test-env",
  "rusqlite",
  "serde",

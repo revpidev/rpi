@@ -273,6 +273,7 @@ pub fn create_edit_tool() -> ToolRegistration {
             parameters: parameters(),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: Some(Arc::new(|input: &Value| prepare_edit_arguments(input))),

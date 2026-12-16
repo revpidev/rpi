@@ -716,11 +716,12 @@ async fn admit(
 }
 
 /// Reject an input entry an untyped caller got wrong: its kind must be a
-/// non-empty string outside the `pi.` prefix.
+/// non-empty string. `pi.` kinds are pi core's by convention (spec section 12,
+/// "Reserved `pi.` names"), not checked.
 fn check_input_entry(entry: &crate::harness::types::InputEntry) -> SessionResult<()> {
-    if entry.kind.is_empty() || entry.kind.starts_with("pi.") {
+    if entry.kind.is_empty() {
         return Err(SessionError::message(format!(
-            "An input entry's kind must be a non-empty string not starting with \"pi.\", got {}",
+            "An input entry's kind must be a non-empty string, got {}",
             entry.kind
         )));
     }

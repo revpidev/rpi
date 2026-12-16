@@ -24,6 +24,9 @@ futures.workspace = true
 # Model message types reused from rpi-ai (upstream types.ts:3 type-only
 # `Message`/`Models` import from @earendil-works/pi-ai).
 rpi-ai.workspace = true
+# ADR-0054 decision 8: share the pure Rust code-mode naming/ranking/discovery
+# layer without wasmtime (V111-06 R2-D05).
+rpi-codemode = { workspace = true, default-features = false }
 # FR-C R4 ruling (2026-10-14): rusqlite + spawn_blocking over sqlx. `bundled`
 # compiles SQLite into the binary, so the musl static single-file release
 # matrix needs no system library. rusqlite 0.41 (KI-29 moved it from 0.37)

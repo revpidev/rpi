@@ -57,6 +57,68 @@ pub struct FileListing {
     pub truncated: bool,
 }
 
+/// What `FileSystem::open_file_search` searches (`FileSearchOptions`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileSearchOptions {
+    /// As `ListFilesOptions.gitignore`; default true. Hidden entries are always searched.
+    pub gitignore: Option<bool>,
+    /// Names of entries to skip with everything below them.
+    pub exclude: Vec<String>,
+    /// Names of directories listed but read only once a query names them
+    /// (`node_modules/`), such as dependencies and caches; `*.ext` matches a suffix.
+    pub defer: Vec<String>,
+    /// Most entries the search holds; default 500,000.
+    pub max_entries: Option<usize>,
+}
+
+/// Options of [`FileSearch::query`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileSearchQueryOptions {
+    /// Best `limit` entries; default 20.
+    pub limit: Option<usize>,
+}
+
+/// One match of a [`FileSearch`] query (`FileSearchMatch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSearchMatch {
+    /// Relative to the searched directory, with `/` separators on every system.
+    pub path: String,
+    /// A symbolic link is not followed and counts as a file.
+    pub dir: bool,
+    /// UTF-16 offsets into `path` of the characters the query matched,
+    /// ascending, for highlighting; absent for none.
+    pub marks: Option<Vec<usize>>,
+}
+
+/// Result of one [`FileSearch`] query (`FileSearchResult`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileSearchResult {
+    /// Best first.
+    pub matches: Vec<FileSearchMatch>,
+    /// Entries the search holds so far.
+    pub scanned: u64,
+    /// The walk is over: later queries see no more entries.
+    pub complete: bool,
+    /// `maxEntries` ended the walk.
+    pub truncated: bool,
+}
+
+/// A fuzzy search below a directory (see [`FileSystem::open_file_search`]):
+/// its walk runs in the background until it completes or the search is
+/// closed; each query ranks what it found so far.
+#[async_trait]
+pub trait FileSearch: Send + Sync {
+    /// The best entries for `text`.
+    async fn query(
+        &self,
+        text: &str,
+        options: Option<FileSearchQueryOptions>,
+        context: &Context,
+    ) -> Result<FileSearchResult, FileError>;
+    /// Close the search; idempotent.
+    async fn close(&self, context: &Context);
+}
+
 /// Metadata of one file-system entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileInfo {
@@ -337,6 +399,17 @@ pub trait FileSystem: Send + Sync {
     ) -> Result<(), FileError>;
     /// Flush file contents and metadata.
     async fn flush_file(&self, path: &str, context: &Context) -> Result<(), FileError>;
+    /// Flush a directory's list of names to disk: files created, renamed or
+    /// removed in it, and directories created in it, survive a power loss or
+    /// an OS crash once this returns. This directory only, not its parents: a
+    /// directory's own name lives in its parent, so a caller that created
+    /// directories flushes each new one's parent too. `create_dir` flushes
+    /// nothing. A path that is no directory fails with `not_directory`.
+    ///
+    /// POSIX: the directory is opened read-only (with `O_DIRECTORY`) and
+    /// fsynced. Windows: it is opened with write access and flushed with
+    /// `FlushFileBuffers`.
+    async fn flush_dir(&self, path: &str, context: &Context) -> Result<(), FileError>;
     /// Rename `source_path` over `destination_path`.
     async fn rename_file(
         &self,
@@ -362,6 +435,23 @@ pub trait FileSystem: Send + Sync {
         Err(FileError::new(
             crate::errors::FileErrorCode::NotSupported,
             "listFiles is not supported by this environment",
+        ))
+    }
+
+    /// Optional: a fuzzy search for files and directories below a directory,
+    /// for completion. Fails with `not_supported` when the environment cannot
+    /// search right now (an older remote daemon). The default declines with
+    /// `not_supported`.
+    async fn open_file_search(
+        &self,
+        path: &str,
+        options: Option<FileSearchOptions>,
+        context: &Context,
+    ) -> Result<Box<dyn FileSearch>, FileError> {
+        let _ = (path, options, context);
+        Err(FileError::new(
+            crate::errors::FileErrorCode::NotSupported,
+            "openFileSearch is not supported by this environment",
         ))
     }
 

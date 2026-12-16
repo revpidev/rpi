@@ -11,6 +11,16 @@ use crate::harness::types::{
     Extension, HookHandlers, HookRegistration, PromptRender, PromptSection, TaskDefinition,
     ToolRegistration, Wrap,
 };
+use crate::ids::{Identity, check_identity};
+
+/// Define an executable task: check its kind is a valid identity, as upstream
+/// `defineTask` does before wrapping the definition.
+pub fn define_task<T: TaskDefinition>(task: T) -> T {
+    if let Err(problem) = check_identity(Identity::TaskKind, task.name()) {
+        panic!("{problem}");
+    }
+    task
+}
 
 /// Identity function that types an extension.
 pub fn define_extension(extension: Extension) -> Extension {
@@ -91,5 +101,38 @@ mod tests {
             Wrap::Section { key, .. } => assert_eq!(key, "alpha"),
             Wrap::Tool { .. } => panic!("expected a section wrap"),
         }
+    }
+}
+
+#[cfg(test)]
+mod v111_06_tests {
+    use super::*;
+    use crate::chord::json::JsonValue;
+
+    struct NamedTask(String);
+
+    #[async_trait::async_trait]
+    impl TaskDefinition for NamedTask {
+        fn name(&self) -> &str {
+            &self.0
+        }
+        fn version(&self) -> u64 {
+            1
+        }
+        fn initial(&self) -> JsonValue {
+            serde_json::json!({ "phase": "done" })
+        }
+    }
+
+    #[test]
+    fn define_task_accepts_valid_kinds_and_rejects_nul() {
+        assert_eq!(
+            define_task(NamedTask("pi.custom".to_string())).name(),
+            "pi.custom"
+        );
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            define_task(NamedTask("bad\0kind".to_string()))
+        }));
+        assert!(rejected.is_err());
     }
 }

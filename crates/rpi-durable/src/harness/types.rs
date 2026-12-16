@@ -1000,6 +1000,10 @@ pub struct NestedToolExecutionResult {
     /// wrote itself (unavailable, invalid, blocked, interrupted, aborted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<JsonValue>,
+    /// The tool ran and declares `structuredOutputSchema`: `structured_output`
+    /// is its value, not its output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<bool>,
     /// Whether the result is an error.
     pub is_error: bool,
     /// UI details.
@@ -1164,6 +1168,10 @@ pub enum ToolCaller {
 pub struct ToolRegistration {
     /// pi-ai tool declaration entering the transcript.
     pub tool: Tool,
+    /// The tool's own code-mode namespace, over its extension's: an extension
+    /// whose tools fall into several namespaces (one per MCP server) declares
+    /// each with its tools.
+    pub namespace: Option<ToolNamespace>,
     /// Whether a rerun on recovery is allowed.
     pub replay: ToolReplay,
     /// Default execution mode for this tool.
@@ -1351,6 +1359,13 @@ pub struct ToolNamespace {
     /// Longer instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Its tools may still arrive (an MCP server connecting). A script may call
+    /// `<name>__<tool>` before it is registered; the nested call waits for it,
+    /// a minute at most, and runs once it is there. Once the namespace is no
+    /// longer pending (the first declaration of its name decides), a tool still
+    /// missing fails as unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<bool>,
 }
 
 /// Named bundle of code installed in a registry and selected by name.
@@ -1362,6 +1377,9 @@ pub struct Extension {
     /// several extensions belongs to the first). The `codemode` section lists
     /// it while the extension is selected, also before it has any tools.
     pub namespace: Option<ToolNamespace>,
+    /// Namespaces it declares besides its own and its tools', such as those of
+    /// MCP servers whose tools are not there yet.
+    pub namespaces: Vec<ToolNamespace>,
     /// Offered tools.
     pub tools: Vec<ToolRegistration>,
     /// Offered prompt sections.
@@ -1464,6 +1482,16 @@ pub enum RegistryError {
         extension: String,
         /// Duplicated key.
         key: String,
+    },
+    /// A task definition's kind is not a valid identity.
+    #[error("{problem}")]
+    InvalidTaskName {
+        /// Extension declaring the task (`<builtin>` for built-ins).
+        extension: String,
+        /// Offending task name.
+        name: String,
+        /// Why it is invalid.
+        problem: String,
     },
 }
 
@@ -2750,6 +2778,11 @@ pub struct NestedCallOptions {
     /// `false`: commit no running output, details, or diagnostics to the
     /// nested call's slot, only its status.
     pub progress: Option<bool>,
+    /// The call names a tool of this namespace (`<namespace>__<tool>`) that
+    /// may still arrive, as code mode calls a pending namespace's tools. The
+    /// name resolves among the namespace's tools; the call runs, and hooks see
+    /// it, under the tool's name.
+    pub namespace: Option<String>,
 }
 
 /// A nested call started without waiting for it ([`ToolExecutionApi::start_tool`],

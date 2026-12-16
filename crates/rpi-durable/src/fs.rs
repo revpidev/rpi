@@ -57,6 +57,11 @@ pub trait FileSystem: Send + Sync {
     ) -> Result<(), FileError>;
     /// Flush the file's buffered data to the OS (fsync).
     async fn flush_file(&self, path: &str, context: &Context) -> Result<(), FileError>;
+    /// Flush a directory's list of names to disk. A path that is no directory
+    /// fails with `not_directory`; a missing path fails with `not_found`.
+    async fn flush_dir(&self, path: &str, context: &Context) -> Result<(), FileError>;
+    /// Whether `path` exists.
+    async fn exists(&self, path: &str, context: &Context) -> Result<bool, FileError>;
     /// Remove a file; `force` tolerates a missing path.
     async fn remove(&self, path: &str, force: bool, context: &Context) -> Result<(), FileError>;
     /// Create or replace a file with `content`.
@@ -109,6 +114,29 @@ fn io_error(operation: &str, path: &str, error: &std::io::Error) -> FileError {
     } else {
         FileError::other(format!("{operation} failed for {path}: {error}"))
     }
+}
+
+fn flush_dir_error(path: &str, error: &std::io::Error) -> FileError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return FileError::not_found(path);
+    }
+    let not_directory = match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(code) => code == libc::ENOTDIR,
+        _ => false,
+    };
+    if not_directory {
+        return FileError::with_path(
+            crate::errors::FileErrorCode::NotDirectory,
+            "Not a directory",
+            path,
+        );
+    }
+    FileError::with_path(
+        crate::errors::FileErrorCode::Unknown,
+        format!("flushDir failed for {path}: {error}"),
+        path,
+    )
 }
 
 #[async_trait]
@@ -173,6 +201,88 @@ impl FileSystem for StdFileSystem {
         file.sync_all()
             .await
             .map_err(|error| io_error("flushFile", &path.to_string_lossy(), &error))
+    }
+
+    async fn exists(&self, path: &str, _context: &Context) -> Result<bool, FileError> {
+        let path = self.resolve(path);
+        match tokio::fs::metadata(&path).await {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_error("exists", &path.to_string_lossy(), &error)),
+        }
+    }
+
+    async fn flush_dir(&self, path: &str, context: &Context) -> Result<(), FileError> {
+        if crate::env::context_aborted(context) {
+            return Err(FileError {
+                code: crate::errors::FileErrorCode::Aborted,
+                message: crate::env::ABORTED_MESSAGE.to_string(),
+                path: Some(self.resolve(path).to_string_lossy().into_owned()),
+                cause: None,
+            });
+        }
+        let path = self.resolve(path);
+        let display = path.to_string_lossy().into_owned();
+        #[cfg(unix)]
+        let directory = {
+            use tokio::fs::OpenOptions;
+            let mut options = OpenOptions::new();
+            options.read(true).custom_flags(libc::O_DIRECTORY);
+            options
+                .open(&path)
+                .await
+                .map_err(|error| flush_dir_error(&display, &error))?
+        };
+        #[cfg(windows)]
+        let directory = {
+            use tokio::fs::OpenOptions;
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|error| flush_dir_error(&display, &error))?;
+            if !metadata.is_dir() {
+                return Err(FileError::with_path(
+                    crate::errors::FileErrorCode::NotDirectory,
+                    "Not a directory",
+                    display.clone(),
+                ));
+            }
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            let directory = options
+                .open(&path)
+                .await
+                .map_err(|error| flush_dir_error(&display, &error))?;
+            if !directory
+                .metadata()
+                .await
+                .map_err(|error| flush_dir_error(&display, &error))?
+                .is_dir()
+            {
+                return Err(FileError::with_path(
+                    crate::errors::FileErrorCode::NotDirectory,
+                    "Not a directory",
+                    display.clone(),
+                ));
+            }
+            directory
+        };
+        directory
+            .sync_all()
+            .await
+            .map_err(|error| flush_dir_error(&display, &error))?;
+        if crate::env::context_aborted(context) {
+            return Err(FileError {
+                code: crate::errors::FileErrorCode::Aborted,
+                message: crate::env::ABORTED_MESSAGE.to_string(),
+                path: Some(display),
+                cause: None,
+            });
+        }
+        Ok(())
     }
 
     async fn remove(&self, path: &str, force: bool, _context: &Context) -> Result<(), FileError> {

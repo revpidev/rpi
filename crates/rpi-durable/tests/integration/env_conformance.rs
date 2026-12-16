@@ -1505,3 +1505,41 @@ async fn list_dir_leaves_out_an_entry_removed_between_enumeration_and_lstat() {
         "the entry removed between enumeration and lstat is left out"
     );
 }
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D01/R2-D07: flush_dir and optional open_file_search
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn flush_dir_flushes_directories_and_rejects_other_paths() {
+    let dir = TempDir::new("env-flush-dir");
+    let env = create_env(&dir);
+    std::fs::create_dir_all(dir.path().join("sub")).expect("create sub");
+    env.flush_dir("sub", &context())
+        .await
+        .expect("directory flushes");
+
+    std::fs::write(dir.path().join("plain.txt"), "x").expect("write file");
+    let error = env
+        .flush_dir("plain.txt", &context())
+        .await
+        .expect_err("a regular file is not a directory");
+    assert_eq!(error.code, FileErrorCode::NotDirectory, "{error:?}");
+
+    let error = env
+        .flush_dir("missing", &context())
+        .await
+        .expect_err("a missing path is not found");
+    assert_eq!(error.code, FileErrorCode::NotFound, "{error:?}");
+}
+
+#[tokio::test]
+async fn open_file_search_defaults_to_not_supported() {
+    let dir = TempDir::new("env-open-file-search");
+    let env = create_env(&dir);
+    let error = match env.open_file_search("", None, &context()).await {
+        Err(error) => error,
+        Ok(_) => panic!("the default implementation declines"),
+    };
+    assert_eq!(error.code, FileErrorCode::NotSupported, "{error:?}");
+}

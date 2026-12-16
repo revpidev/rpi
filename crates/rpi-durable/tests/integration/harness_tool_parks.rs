@@ -287,6 +287,7 @@ async fn parks_a_nested_call_shown_sleeping_while_its_caller_awaits_it_and_retur
                                 NestedCallOptions {
                                     key: Some("ci".to_string()),
                                     progress: None,
+                                    namespace: None,
                                 },
                             )
                             .await

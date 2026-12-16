@@ -256,6 +256,7 @@ fn noop_tool() -> rpi_durable::harness::ToolRegistration {
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
             constrained_sampling: None,
         },
+        namespace: None,
         replay: rpi_durable::harness::ToolReplay::Unsafe,
         execution_mode: None,
         prepare_arguments: None,
@@ -1200,4 +1201,111 @@ async fn recovery_settles_a_yields_inputs_done_with_its_answer_when_the_schedule
             .is_none()
     );
     opened.harness.close(&context()).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// V111-06 R2-D06: pi. hook tasks are allowed except the three built-ins
+// ---------------------------------------------------------------------------
+
+struct PiCustomTask;
+
+#[async_trait]
+impl TaskDefinition for PiCustomTask {
+    fn name(&self) -> &str {
+        "pi.custom"
+    }
+    fn version(&self) -> u64 {
+        1
+    }
+    fn initial(&self) -> JsonValue {
+        serde_json::json!({ "phase": "done" })
+    }
+    async fn run_phase(
+        &self,
+        _phase: &str,
+        _task: RunningTask,
+        runtime: &dyn TaskRuntime,
+        ctx: &Context,
+    ) -> SessionResult<()> {
+        runtime
+            .commit(
+                Arc::new(|_tx, _current| {
+                    Box::pin(async move {
+                        Ok(Some(NextTaskState::Terminal {
+                            outcome: TaskOutcome::Completed {
+                                result: JsonValue::Null,
+                            },
+                        }))
+                    })
+                }),
+                ctx,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn hook_tasks_allow_pi_prefixed_custom_tasks_but_refuse_the_three_builtins() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let opened = open_parks(
+        vec![deciders_extension(
+            "afterTools",
+            Arc::new(PiCustomTask),
+            Arc::clone(&asked),
+            None,
+        )],
+        call_then(vec!["checked"]),
+    )
+    .await;
+    let conversation = root_ready(&opened.harness).await;
+    let submission = submit_input(&conversation, "go").await;
+    assert_eq!(submission.wait(&context()).await.unwrap().status(), "done");
+    assert!(
+        !opened
+            .reports
+            .entries()
+            .iter()
+            .any(|report| report.contains("cannot start the built-in task")),
+        "pi.custom must not be treated as a built-in: {:?}",
+        opened.reports.entries()
+    );
+    assert!(texts(&conversation).await.contains(&"checked".to_string()));
+    opened.harness.close(&context()).await.unwrap();
+
+    for builtin in [
+        Arc::new(GenerationTask) as AnyTask,
+        Arc::new(rpi_durable::harness::ToolTask) as AnyTask,
+        Arc::new(rpi_durable::harness::CompactionTask) as AnyTask,
+    ] {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let extension = Extension {
+            name: "deciders".to_string(),
+            tools: vec![noop_tool()],
+            hooks: vec![hook(
+                &GenerationTask,
+                HookHandlers::Generation(Arc::new(AskOnce {
+                    hook_name: "afterTools",
+                    task: Arc::clone(&builtin),
+                    asked: Arc::clone(&asked),
+                    always: false,
+                    hold: None,
+                })),
+            )],
+            ..Extension::default()
+        };
+        let opened = open_parks(vec![extension], call_then(vec!["checked"])).await;
+        let conversation = root_ready(&opened.harness).await;
+        let submission = submit_input(&conversation, "go").await;
+        assert_eq!(submission.wait(&context()).await.unwrap().status(), "done");
+        assert!(
+            opened
+                .reports
+                .entries()
+                .iter()
+                .any(|report| report.contains("A hook cannot start the built-in task")),
+            "built-in task must be refused: {:?}",
+            opened.reports.entries()
+        );
+        opened.harness.close(&context()).await.unwrap();
+    }
 }
