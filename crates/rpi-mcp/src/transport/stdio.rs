@@ -434,6 +434,7 @@ impl StdioTransport {
         let events = self.events.clone();
         let lines = self.lines.clone();
         let pid_cell = self.pid.clone();
+        #[cfg(unix)]
         let closed = self.closed.clone();
         let pid = *lock(&self.pid);
         tokio::spawn(async move {

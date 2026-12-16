@@ -373,3 +373,58 @@ async fn kills_the_children_of_a_server_that_exited_on_its_own() {
     assert!(closed.load(Ordering::SeqCst), "transport close event");
     assert!(!still_alive, "helper {helper} outlived the exited server");
 }
+
+/// R2-M02 R1: the monitor signals a self-exited server's process group
+/// **before** waiting for its readers; a same-group helper holding the
+/// inherited pipes would otherwise keep the close event from ever firing.
+#[cfg(unix)]
+#[tokio::test]
+async fn signals_the_group_before_waiting_for_pipes_held_by_a_child() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut options = StdioTransportOptions::new(fixture_command());
+    options.args = vec!["--exiting-wrapper-holding-pipes".to_owned()];
+    let transport = StdioTransport::new(options);
+    let closed = Arc::new(AtomicBool::new(false));
+    let _subscription = {
+        let closed = closed.clone();
+        transport.events().on_close(Arc::new(move || {
+            closed.store(true, Ordering::SeqCst);
+        }))
+    };
+    transport.start().await.unwrap();
+    let mut helper: Option<i32> = None;
+    for _ in 0..200 {
+        helper = transport.stderr().lines().find_map(|line| {
+            line.strip_prefix("helper ")
+                .and_then(|value| value.trim().parse().ok())
+        });
+        if helper.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let helper = helper.expect("helper pid in stderr");
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) && !is_running(helper) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let still_alive = is_running(helper);
+    if still_alive {
+        // SAFETY: signal the fixture helper pid only.
+        unsafe {
+            libc::kill(helper, libc::SIGKILL);
+        }
+    }
+    assert!(
+        closed.load(Ordering::SeqCst),
+        "close event must fire after the group is signaled before waiting for readers"
+    );
+    assert!(
+        !still_alive,
+        "helper {helper} outlived the self-exited server"
+    );
+}

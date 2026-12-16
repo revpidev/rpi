@@ -1215,22 +1215,22 @@ impl McpClient {
         let request_params = match &progress_token {
             None => meta_params,
             Some(token) => {
-                let mut params = meta_params.unwrap_or_else(|| json!({}));
-                if !params.is_object() {
-                    params = json!({});
+                let mut params = match meta_params {
+                    Some(value) if value.is_object() => value,
+                    _ => json!({}),
+                };
+                if let Some(map) = params.as_object_mut() {
+                    let meta = map.entry("_meta").or_insert_with(|| json!({}));
+                    if !meta.is_object() {
+                        *meta = json!({});
+                    }
+                    if let Some(meta_map) = meta.as_object_mut() {
+                        meta_map.insert(
+                            "progressToken".to_owned(),
+                            serde_json::to_value(token).unwrap_or(Value::Null),
+                        );
+                    }
                 }
-                let meta = params
-                    .as_object_mut()
-                    .expect("object")
-                    .entry("_meta")
-                    .or_insert_with(|| json!({}));
-                if !meta.is_object() {
-                    *meta = json!({});
-                }
-                meta.as_object_mut().expect("object").insert(
-                    "progressToken".to_owned(),
-                    serde_json::to_value(token).unwrap_or(Value::Null),
-                );
                 Some(params)
             }
         };

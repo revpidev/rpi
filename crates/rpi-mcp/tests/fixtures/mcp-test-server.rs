@@ -11,6 +11,8 @@
 //! - `--escaping-launcher`: hands stdout/stderr to a helper in another process
 //!   group, then exits on stdin EOF (the helper keeps the pipes open).
 //! - `--exiting-wrapper`: starts a helper with its own stdio, then exits.
+//! - `--exiting-wrapper-holding-pipes`: starts a same-group helper that
+//!   inherits stdout/stderr, then exits.
 //! - `--grandchild` / `--stubborn-grandchild`: sleep forever.
 
 use std::io::{BufRead, Write};
@@ -35,7 +37,10 @@ fn main() {
     }
     let escaping_launcher = args.iter().any(|arg| arg == "--escaping-launcher");
     let exiting_wrapper = args.iter().any(|arg| arg == "--exiting-wrapper");
-    if escaping_launcher || exiting_wrapper {
+    let exiting_wrapper_holding_pipes = args
+        .iter()
+        .any(|arg| arg == "--exiting-wrapper-holding-pipes");
+    if escaping_launcher || exiting_wrapper || exiting_wrapper_holding_pipes {
         let mut command = std::process::Command::new(std::env::current_exe().expect("current exe"));
         command.arg("--grandchild");
         if escaping_launcher {
@@ -45,6 +50,8 @@ fn main() {
                 use std::os::unix::process::CommandExt;
                 command.process_group(0);
             }
+        } else if exiting_wrapper_holding_pipes {
+            command.stdin(std::process::Stdio::null());
         } else {
             command
                 .stdin(std::process::Stdio::null())
@@ -54,7 +61,7 @@ fn main() {
         #[allow(clippy::zombie_processes)]
         let child = command.spawn().expect("spawn helper");
         eprintln!("helper {}", child.id());
-        if exiting_wrapper {
+        if exiting_wrapper || exiting_wrapper_holding_pipes {
             std::thread::sleep(std::time::Duration::from_millis(50));
             return;
         }

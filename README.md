@@ -228,7 +228,7 @@ Configuration lives in `~/.rpi/agent/` (or `RPI_CODING_AGENT_DIR`); project-loca
 
 The same URLs can be set as `versionCheckUrl`, `modelCatalogUrl`, and `registryUrl` in `settings.json`; environment variables take precedence. Install telemetry (`RPI_TELEMETRY`, `RPI_TELEMETRY_URL`, `enableInstallTelemetry`, `telemetryUrl` and the `/api/report-install` ping) was removed in v0.1.10; old settings that still carry those keys load unchanged and drop them on the next save.
 
-Add `$schema` to a configuration file for editor completion and validation. The schemas are generated from the same pinned models the loader uses and served from `revpi.dev`:
+Add `$schema` to a configuration file for editor completion and validation. The schemas are generated from the same typed models the loader uses and served from `revpi.dev`:
 
 ```json
 {"$schema": "https://revpi.dev/schemas/settings.schema.json"}
