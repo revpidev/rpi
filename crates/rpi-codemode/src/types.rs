@@ -23,6 +23,13 @@ pub struct CodemodeToolContext {
 /// The future an injected tool/global returns.
 pub type CodemodeToolFuture = BoxFuture<'static, Result<Value, String>>;
 
+/// Runs a call to a pending namespace's tool (`executePending` in
+/// `CodemodeExecuteOptions`, types.ts:260-264 at Pi v1.10.0): the host waits
+/// for the namespace's tools if need be, then runs the tool the name names
+/// among them, or fails the call.
+pub type ExecutePendingFn =
+    Arc<dyn Fn(String, Value, CodemodeToolContext) -> CodemodeToolFuture + Send + Sync>;
+
 /// A function a script can call (`CodemodeTool`, types.ts:14-41). Tool and
 /// global registrations share the shape; `spread` and `signature` are global
 /// rendering concerns.
@@ -239,6 +246,14 @@ pub struct CodemodeSandboxOptions {
 #[derive(Default)]
 pub struct CodemodeExecuteOptions {
     pub signal: Option<CancellationToken>,
+    /// Namespaces whose tools may arrive while the script runs, such as those
+    /// of an MCP server that is still connecting. A member under one that the
+    /// script's tools lack calls `execute_pending` with the namespace's name
+    /// and the rest as written instead of throwing that it does not exist.
+    pub pending_namespaces: Vec<String>,
+    /// Runs a call to a pending namespace's tool. Without it, such calls fail
+    /// as unknown tools.
+    pub execute_pending: Option<ExecutePendingFn>,
     /// Overrides the sandbox default for this execution.
     pub timeout_ms: Option<CodemodeTimeout>,
     /// Values the script reads with `load(key)`. The script's own `store()`

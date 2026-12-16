@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::identifier::to_codemode_identifier;
+use crate::names::pending_namespace_of;
 use crate::runtime::protocol::{CallTarget, HostToWorker, WorkerToHost};
 use crate::runtime::worker::{WorkerInput, run_worker};
 use crate::types::{
@@ -276,6 +277,7 @@ impl CodemodeSandbox {
                 .iter()
                 .map(|global| (global.name.clone(), global.spread))
                 .collect(),
+            pending_namespaces: options.pending_namespaces.clone(),
             store: serialize_store(options.store.as_ref()),
             memory_limit_bytes: self.memory_limit_bytes,
             interrupt: interrupt.clone(),
@@ -347,6 +349,8 @@ impl CodemodeSandbox {
             }
         };
 
+        let pending_namespaces = options.pending_namespaces.clone();
+        let execute_pending = options.execute_pending.clone();
         let outcome: CodemodeResult;
         // Set when the host gives up on the execution (abort or timeout).
         let mut abandoned = false;
@@ -400,12 +404,23 @@ impl CodemodeSandbox {
                             output.push(item);
                         }
                         Some(WorkerToHost::Call { id, target, name, args }) => {
-                            let source = if target == CallTarget::Tool {
+                            let is_tool = target == CallTarget::Tool;
+                            let tool = if is_tool {
                                 lookup_tool(&tools, &name)
                             } else {
                                 lookup_tool(&globals, &name)
                             };
-                            let is_tool = target == CallTarget::Tool;
+                            // A tool the script started without, under a pending
+                            // namespace: the host waits for it (`executePending`,
+                            // execution.ts:391-397 at Pi v1.10.0).
+                            let late = if is_tool
+                                && tool.is_none()
+                                && pending_namespace_of(&name, &pending_namespaces).is_some()
+                            {
+                                execute_pending.clone()
+                            } else {
+                                None
+                            };
                             let child = abort.child_token();
                             {
                                 let mut table = lock(&calls);
@@ -425,13 +440,13 @@ impl CodemodeSandbox {
                                     started_at: Instant::now(),
                                 });
                             }
-                            let Some(tool) = source else {
+                            if tool.is_none() && late.is_none() {
                                 fail_call(&calls, &replies_tx, id, &format!(
                                     "Unknown {} \"{name}\"",
                                     if is_tool { "tool" } else { "global" }
                                 ));
                                 continue;
-                            };
+                            }
                             let parsed = match args {
                                 None => Ok(Value::Null),
                                 Some(text) => parse_deep_value(&text).map_err(|error| error.to_string()),
@@ -447,11 +462,16 @@ impl CodemodeSandbox {
                             let replies = replies_tx.clone();
                             let execution = abort.clone();
                             tokio::spawn(async move {
-                                let result = (tool.execute)(
-                                    args_value,
-                                    CodemodeToolContext { signal: child.clone() },
-                                )
-                                .await;
+                                let context = CodemodeToolContext { signal: child.clone() };
+                                let result = match tool {
+                                    Some(tool) => (tool.execute)(args_value, context).await,
+                                    None => match late {
+                                        Some(execute_pending) => {
+                                            execute_pending(name.clone(), args_value, context).await
+                                        }
+                                        None => Err(format!("Unknown tool \"{name}\"")),
+                                    },
+                                };
                                 complete_call(&calls_for_task, &replies, id, result, &execution);
                             });
                         }

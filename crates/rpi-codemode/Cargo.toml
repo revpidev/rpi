@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["sandbox"]
+# QuickJS-via-wasmtime execution runtime. Disable it to consume the pure Rust
+# discovery/naming/ranking layer (rpi-durable) without wasmtime (ADR-0054
+# decision 8, V111-03).
+sandbox = ["dep:wasmtime", "dep:sha2", "dep:chrono"]
+
 [dependencies]
 serde.workspace = true
 serde_json = { workspace = true, features = ["unbounded_depth"] }
@@ -13,12 +20,14 @@ tracing.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
-sha2.workspace = true
-chrono.workspace = true
+sha2 = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 # ADR-0034 decision 3 / ADR-0035: the single JS execution engine is a
 # vendored quickjs.wasm instance driven through wasmtime (never a second JS
 # engine, never a native QuickJS build). Same major line as rpi-ext-host.
-wasmtime = "48.0.6"
+wasmtime = { version = "48.0.6", optional = true }
 
 [dev-dependencies]
 rpi-test-env.workspace = true

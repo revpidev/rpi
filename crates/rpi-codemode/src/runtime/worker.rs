@@ -28,6 +28,9 @@ pub struct WorkerInput {
     pub tools: Vec<(String, String, String)>,
     /// `{name, spread}` tuples.
     pub globals: Vec<(String, bool)>,
+    /// Namespaces whose tools may arrive while the script runs: their
+    /// undeclared members call by name (`pendingNamespaces`).
+    pub pending_namespaces: Vec<String>,
     /// Snapshot for `load()`: key to JSON text.
     pub store: serde_json::Map<String, Value>,
     pub memory_limit_bytes: Option<u64>,
@@ -206,17 +209,26 @@ fn run_script(vm: &mut QuickJsVm<WorkerHost>, input: WorkerInput) -> Result<(), 
     )
     .map_err(|error| error.to_string())?;
     let store_json = Value::Object(input.store.clone()).to_string();
+    let pending_json =
+        serde_json::to_string(&input.pending_namespaces).map_err(|error| error.to_string())?;
 
     let tools_value = vm.new_string(&tools_json)?;
     let globals_value = vm.new_string(&globals_json)?;
     let store_value = vm.new_string(&store_json)?;
+    let pending_value = vm.new_string(&pending_json)?;
     let undefined = vm.undefined();
     let api = {
         replenish_fuel(vm);
         match vm.call(
             prelude,
             undefined,
-            &[bridge, tools_value, globals_value, store_value],
+            &[
+                bridge,
+                tools_value,
+                globals_value,
+                store_value,
+                pending_value,
+            ],
         ) {
             Ok(value) => value,
             Err(thrown) => return crash_from(vm, thrown),
@@ -227,6 +239,7 @@ fn run_script(vm: &mut QuickJsVm<WorkerHost>, input: WorkerInput) -> Result<(), 
     vm.free_value(tools_value);
     vm.free_value(globals_value);
     vm.free_value(store_value);
+    vm.free_value(pending_value);
 
     let settle = vm.get_prop(api, "settle")?;
     let run = vm.get_prop(api, "run")?;
@@ -234,7 +247,7 @@ fn run_script(vm: &mut QuickJsVm<WorkerHost>, input: WorkerInput) -> Result<(), 
 
     // The prefix shares the first line with the script so reported line
     // numbers match the script as written.
-    let source = format!("(async (tools, console) => {{{}\n}})", input.code);
+    let source = format!("(async () => {{{}\n}})", input.code);
     replenish_fuel(vm);
     let script = match vm.eval(&source, "codemode.js") {
         Ok(value) => value,

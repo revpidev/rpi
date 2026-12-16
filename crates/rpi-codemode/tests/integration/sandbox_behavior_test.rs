@@ -103,7 +103,7 @@ async fn image_helper_rejects_invalid_inputs_and_derives_mime_from_signature() {
     let errors: Vec<String> = serde_json::from_value(value).expect("errors");
     assert_eq!(
         errors[0],
-        "TypeError: image expects a non-empty image URL string, an object with image_url, or a raw MCP image block"
+        "TypeError: image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"
     );
     assert_eq!(
         errors[1],
@@ -115,12 +115,12 @@ async fn image_helper_rejects_invalid_inputs_and_derives_mime_from_signature() {
     );
     assert_eq!(
         errors[3],
-        "TypeError: image only accepts MCP image blocks, got \"text\""
+        "TypeError: image only accepts image blocks, got \"text\""
     );
-    assert_eq!(errors[4], "TypeError: image expected MCP image data");
+    assert_eq!(errors[4], "TypeError: image expected image block data");
     assert_eq!(
         errors[5],
-        "TypeError: image expects a non-empty image URL string, an object with image_url, or a raw MCP image block"
+        "TypeError: image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"
     );
     for error in &errors[6..12] {
         assert_eq!(
@@ -148,11 +148,30 @@ async fn image_helper_rejects_invalid_inputs_and_derives_mime_from_signature() {
     }
 }
 
+async fn attempt(sandbox: &CodemodeSandbox, expression: &str) -> serde_json::Value {
+    let code = format!("return {expression};");
+    match sandbox
+        .execute(&code, timeout(10_000))
+        .await
+        .expect("execution")
+    {
+        CodemodeResult::Ok {
+            value: Some(value), ..
+        } => value,
+        CodemodeResult::Ok { value: None, .. } => serde_json::Value::Null,
+        CodemodeResult::Err { error, .. } => serde_json::Value::String(error.message),
+    }
+}
+
 #[tokio::test]
 async fn guard_names_close_matches_and_in_checks_still_work() {
     let sandbox = sandbox_with(
         vec![
             echo(),
+            CodemodeTool {
+                name: "e-cho".to_owned(),
+                ..echo()
+            },
             CodemodeTool {
                 name: "web-search".to_owned(),
                 ..echo()
@@ -161,28 +180,15 @@ async fn guard_names_close_matches_and_in_checks_still_work() {
         vec![],
         10_000,
     );
-    async fn attempt(sandbox: &CodemodeSandbox, expression: &str) -> serde_json::Value {
-        let code = format!("return {expression};");
-        match sandbox
-            .execute(&code, timeout(10_000))
-            .await
-            .expect("execution")
-        {
-            CodemodeResult::Ok {
-                value: Some(value), ..
-            } => value,
-            CodemodeResult::Ok { value: None, .. } => serde_json::Value::Null,
-            CodemodeResult::Err { error, .. } => serde_json::Value::String(error.message),
-        }
-    }
+    // Two tools are spelled `echo` but for punctuation: neither is called.
     assert_eq!(
         attempt(&sandbox, "tools.Echo").await,
         serde_json::json!(
-            "tools.Echo does not exist. Did you mean tools.echo? ALL_TOOLS lists every tool; searchTools(query) finds tools by topic. Check for a member with \"Echo\" in tools."
+            "tools.Echo does not exist. Did you mean tools.echo, tools.e_cho? ALL_TOOLS lists every tool. Check for a member with \"Echo\" in tools."
         )
     );
     assert!(
-        attempt(&sandbox, "tools.websearch")
+        attempt(&sandbox, "tools.search")
             .await
             .as_str()
             .unwrap_or_default()
@@ -193,7 +199,7 @@ async fn guard_names_close_matches_and_in_checks_still_work() {
             .await
             .as_str()
             .unwrap_or_default()
-            .contains("Available: echo, web_search.")
+            .contains("Available: echo, e_cho, web_search.")
     );
     assert_eq!(
         attempt(
@@ -203,6 +209,307 @@ async fn guard_names_close_matches_and_in_checks_still_work() {
         .await,
         serde_json::json!([true, false, "undefined", "{}"])
     );
+
+    let with_api = sandbox_with(
+        vec![echo()],
+        vec![CodemodeTool {
+            name: "api".to_owned(),
+            spread: true,
+            ..echo()
+        }],
+        10_000,
+    );
+    assert!(
+        attempt(&with_api, "tools.billing")
+            .await
+            .as_str()
+            .unwrap_or_default()
+            .contains("await api(\"billing\") shows the APIs it may mean.")
+    );
+}
+
+#[tokio::test]
+async fn resolves_the_one_member_matching_by_case_and_punctuation() {
+    let fixed = |name: &str, result: &'static str| CodemodeTool {
+        name: name.to_owned(),
+        execute: Arc::new(move |_args, _ctx| {
+            Box::pin(async move { Ok(serde_json::json!(result)) })
+        }),
+        ..echo()
+    };
+    let sandbox = sandbox_with(
+        vec![echo(), fixed("web-search", "found")],
+        vec![fixed("models.classify", "classified")],
+        10_000,
+    );
+    let resolved = sandbox
+        .execute(
+            "return [tools.Echo === tools.echo, await tools.WebSearch({}), await models.Classify()];",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(
+        ok_value(resolved),
+        serde_json::json!([true, "found", "classified"])
+    );
+
+    let namespaced = sandbox_with(
+        vec![fixed("mcp__radius__members_list", "members")],
+        vec![],
+        10_000,
+    );
+    let member = namespaced
+        .execute(
+            "return await tools.mcp__radius.MembersList();",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(ok_value(member), serde_json::json!("members"));
+}
+
+#[tokio::test]
+async fn says_when_the_scripts_own_declaration_hides_a_global() {
+    let sandbox = sandbox_with(vec![], vec![], 10_000);
+    let result = sandbox
+        .execute("const text = text(\"a\"); return text;", timeout(10_000))
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = result else {
+        panic!("expected error");
+    };
+    assert_eq!(
+        error.message,
+        "text is not initialized: the script declares its own text, which hides the global text; name the variable differently"
+    );
+    let local = sandbox
+        .execute(
+            "const value = later; const later = 1; return value;",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = local else {
+        panic!("expected error");
+    };
+    assert_eq!(error.message, "later is not initialized");
+}
+
+#[tokio::test]
+async fn reads_a_dotted_namespace_as_the_flat_tool_names_below_it() {
+    let fixed = |name: &str, result: &'static str| CodemodeTool {
+        name: name.to_owned(),
+        execute: Arc::new(move |_args, _ctx| {
+            Box::pin(async move { Ok(serde_json::json!(result)) })
+        }),
+        ..echo()
+    };
+    let sandbox = sandbox_with(
+        vec![
+            fixed("mcp__radius__members_list", "members"),
+            fixed("mcp__radius__orgs_list", "orgs"),
+        ],
+        vec![],
+        10_000,
+    );
+    let result = sandbox
+        .execute(
+            r#"
+			return {
+				calls: [await tools.mcp__radius.members_list(), await tools.mcp.radius.orgs_list(), await tools.mcp.radius__orgs_list()],
+				truthy: Boolean(tools.mcp__radius),
+				same: tools.mcp__radius === tools.mcp.radius,
+				listed: ['mcp__radius' in tools, Object.keys(tools)],
+				members: Object.keys(tools.mcp__radius),
+			};
+		"#,
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(
+        ok_value(result),
+        serde_json::json!({
+            "calls": ["members", "orgs", "orgs"],
+            "truthy": true,
+            "same": true,
+            "listed": [false, ["mcp__radius__members_list", "mcp__radius__orgs_list"]],
+            "members": ["members_list", "orgs_list"]
+        })
+    );
+    let typo = sandbox
+        .execute("return tools.mcp__radius.member_list;", timeout(10_000))
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = typo else {
+        panic!("expected error");
+    };
+    assert_eq!(
+        error.message,
+        "tools.mcp__radius.member_list does not exist. Available: members_list, orgs_list. ALL_TOOLS lists every tool. Check for a member with \"member_list\" in tools.mcp__radius."
+    );
+    let called = sandbox
+        .execute(
+            "return await tools.mcp__radius({ query: \"members\" });",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = called else {
+        panic!("expected error");
+    };
+    assert_eq!(
+        error.message,
+        "tools.mcp__radius is a namespace, not a tool: call one of its tools, tools.mcp__radius.members_list(args). ALL_TOOLS lists every tool."
+    );
+    let none = attempt(&sandbox, "tools.mcp__radiu").await;
+    assert!(
+        none.as_str()
+            .unwrap_or_default()
+            .contains("tools.mcp__radiu does not exist."),
+        "{none}"
+    );
+}
+
+#[tokio::test]
+async fn calls_a_pending_namespaces_tools_by_name_however_the_script_spells_them() {
+    let fixed = |name: &str, result: &'static str| CodemodeTool {
+        name: name.to_owned(),
+        execute: Arc::new(move |_args, _ctx| {
+            Box::pin(async move { Ok(serde_json::json!(result)) })
+        }),
+        ..echo()
+    };
+    let sandbox = sandbox_with(
+        vec![
+            fixed("mcp__radius__members_list", "members"),
+            fixed("mcp__docs__list", "listed"),
+        ],
+        vec![],
+        10_000,
+    );
+    let called: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let called_for_pending = called.clone();
+    let execute_pending: rpi_codemode::ExecutePendingFn = Arc::new(move |name, args, _ctx| {
+        called_for_pending.lock().unwrap().push(name.clone());
+        Box::pin(async move { Ok(serde_json::json!({ "name": name, "args": args })) })
+    });
+    let options = || CodemodeExecuteOptions {
+        pending_namespaces: vec!["mcp__docs".to_owned(), "mcp__docs__deep".to_owned()],
+        execute_pending: Some(execute_pending.clone()),
+        ..timeout(10_000)
+    };
+    let result = sandbox
+        .execute(
+            r#"
+			return [
+				await tools.mcp__docs__search({ q: 1 }),
+				await tools.mcp__docs.search({ q: 2 }),
+				await tools.mcp.docs.search({ q: 3 }),
+				await tools.MCP.Docs.Search({ q: 4 }),
+				await tools.MCP__Docs__Search({ q: 5 }),
+				await tools.mcp.docs.List(),
+				await tools.MCP.Radius.members_list(),
+				await tools.mcp.docs.deep.x({ q: 6 }),
+				await tools.mcp.docs.a.b({ q: 7 }),
+				"mcp__docs__search" in tools,
+			];
+		"#,
+            options(),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(
+        ok_value(result),
+        serde_json::json!([
+            { "name": "mcp__docs__search", "args": { "q": 1 } },
+            { "name": "mcp__docs__search", "args": { "q": 2 } },
+            { "name": "mcp__docs__search", "args": { "q": 3 } },
+            { "name": "mcp__docs__Search", "args": { "q": 4 } },
+            { "name": "mcp__docs__Search", "args": { "q": 5 } },
+            "listed",
+            "members",
+            { "name": "mcp__docs__deep__x", "args": { "q": 6 } },
+            { "name": "mcp__docs__a__b", "args": { "q": 7 } },
+            false
+        ])
+    );
+    assert_eq!(called.lock().unwrap().len(), 7);
+
+    let namespace = sandbox
+        .execute("return await tools.mcp__docs__deep({});", options())
+        .await
+        .expect("execution");
+    assert_eq!(
+        ok_value(namespace),
+        serde_json::json!({ "name": "mcp__docs__deep", "args": {} })
+    );
+    let mcp = sandbox
+        .execute("return await tools.mcp({});", options())
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = mcp else {
+        panic!("expected error");
+    };
+    assert!(
+        error
+            .message
+            .contains("tools.mcp is a namespace, not a tool"),
+        "{}",
+        error.message
+    );
+    let other = sandbox
+        .execute("return tools.mcp__other__search;", options())
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = other else {
+        panic!("expected error");
+    };
+    assert!(
+        error
+            .message
+            .contains("tools.mcp__other__search does not exist."),
+        "{}",
+        error.message
+    );
+    let without = sandbox
+        .execute("return tools.mcp__docs__search;", timeout(10_000))
+        .await
+        .expect("execution");
+    let CodemodeResult::Err { error, .. } = without else {
+        panic!("expected error");
+    };
+    assert!(
+        error
+            .message
+            .contains("tools.mcp__docs__search does not exist."),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn matches_a_namespaces_members_in_any_spelling_once_its_tools_are_there() {
+    let sandbox = sandbox_with(
+        vec![CodemodeTool {
+            name: "mcp__docs__search".to_owned(),
+            execute: Arc::new(|_args, _ctx| {
+                Box::pin(async move { Ok(serde_json::json!("found")) })
+            }),
+            ..echo()
+        }],
+        vec![],
+        10_000,
+    );
+    let result = sandbox
+        .execute(
+            "return [await tools.MCP.Docs.Search(), await tools.mcp.DOCS.search()];",
+            timeout(10_000),
+        )
+        .await
+        .expect("execution");
+    assert_eq!(ok_value(result), serde_json::json!(["found", "found"]));
 }
 
 #[tokio::test]

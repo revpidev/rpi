@@ -145,6 +145,121 @@ pub fn render_tool_output_type(schema: Option<&Value>) -> String {
     }
 }
 
+/// What a call of tool `name` resolves to, in one line, or `None` for a string
+/// (a tool's text output, which hosts tell the model is the default): the
+/// field names of an object (`{ output, exit_code, full_output_path? }`, with
+/// object-typed fields one level deep and the values of `const` fields), the
+/// field names of each object in a union, the rendered type when it fits on
+/// one line, or a pointer to `api()` for anything longer. The full type of a
+/// large schema would otherwise be sent with every request (#11501).
+///
+/// `describeToolOutput` (declarations.ts:111-121 at Pi v1.10.0).
+pub fn describe_tool_output(name: &str, schema: Option<&Value>) -> Option<String> {
+    let rendered = render_tool_output_type(schema);
+    if rendered == "string" {
+        return None;
+    }
+    let fields = schema.and_then(|schema| {
+        describe_fields(schema, schema, 1).or_else(|| describe_union_fields(schema, schema))
+    });
+    if let Some(fields) = fields {
+        return Some(format!("`{fields}`"));
+    }
+    if !rendered.contains('\n') {
+        return Some(format!("`{rendered}`"));
+    }
+    let name = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""));
+    Some(format!("a value; `await api({name})` shows its type"))
+}
+
+/// The field names of an object schema, `{ output, exit_code,
+/// full_output_path? }`, with the fields of object-typed fields `depth` levels
+/// deep: `{ content, structuredContent?: { results } }`, and the value of
+/// `const` fields: `{ action: "start", id }`. `None` for other schemas. Local
+/// `$ref`s resolve against `root` (`describeFields`, declarations.ts:127-144).
+fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
+    let resolved = follow_ref(schema, root);
+    let object = resolved.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    let properties = object.get("properties")?.as_object()?;
+    let required: Vec<&str> = object
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let fields: Vec<String> = properties
+        .iter()
+        .map(|(name, field)| {
+            let resolved_field = follow_ref(field, root);
+            let const_value = resolved_field
+                .as_object()
+                .and_then(|field| field.get("const"));
+            let nested = match const_value {
+                Some(value) => serde_json::to_string(value)
+                    .ok()
+                    .or_else(|| Some("unknown".to_owned())),
+                None if depth > 0 => describe_fields(field, root, depth - 1),
+                None => None,
+            };
+            let optional = if required.contains(&name.as_str()) {
+                ""
+            } else {
+                "?"
+            };
+            match nested {
+                Some(nested) => format!("{name}{optional}: {nested}"),
+                None => format!("{name}{optional}"),
+            }
+        })
+        .collect();
+    Some(format!("{{ {} }}", fields.join(", ")))
+}
+
+/// The field names of each variant of an `anyOf`/`oneOf` whose variants are
+/// all objects, joined by `|` (`describeUnionFields`, declarations.ts:147-158).
+fn describe_union_fields(schema: &Value, root: &Value) -> Option<String> {
+    let resolved = follow_ref(schema, root);
+    let object = resolved.as_object()?;
+    let variants = object
+        .get("anyOf")
+        .filter(|value| !value.is_null())
+        .or_else(|| object.get("oneOf").filter(|value| !value.is_null()))?;
+    let variants = variants.as_array()?;
+    if variants.is_empty() {
+        return None;
+    }
+    let described: Vec<String> = variants
+        .iter()
+        .map(|variant| describe_fields(variant, root, 0))
+        .collect::<Option<Vec<_>>>()?;
+    Some(described.join(" | "))
+}
+
+/// The subschema the local `$ref` chain of `schema` names in `root`, so MCP
+/// output schemas that put their models in `$defs` still show field names.
+/// Remote, missing, and cyclic references stop at the schema holding them
+/// (`followRef`, declarations.ts:161-172).
+fn follow_ref(schema: &Value, root: &Value) -> Value {
+    let mut current = schema.clone();
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(object) = current.as_object() {
+        let Some(reference) = object.get("$ref").and_then(Value::as_str) else {
+            break;
+        };
+        if seen.iter().any(|entry| entry == reference) {
+            break;
+        }
+        let Some(target) = resolve_schema_ref(reference, root) else {
+            break;
+        };
+        seen.push(reference.to_owned());
+        current = target;
+    }
+    current
+}
+
 fn render_global(head: &str, global: &CodemodeToolInfo, indent: &str) -> String {
     if let Some(signature) = &global.signature {
         return format!(
@@ -1322,5 +1437,50 @@ mod tests {
             globals: &[],
         });
         assert!(text.contains("/** a *\\/ b */"));
+    }
+
+    #[test]
+    fn describe_tool_output_names_fields_const_values_and_union_variants() {
+        assert_eq!(
+            describe_tool_output("t", Some(&json!({ "type": "string" }))),
+            None
+        );
+        let result = json!({
+            "type": "object",
+            "properties": {
+                "kind": { "const": "page" },
+                "items": { "type": "array" },
+                "meta": { "type": "object", "properties": { "next": { "type": "string" } }, "required": ["next"] }
+            },
+            "required": ["kind", "items"]
+        });
+        assert_eq!(
+            describe_tool_output("t", Some(&result)).as_deref(),
+            Some("`{ kind: \"page\", items, meta?: { next } }`")
+        );
+        let with_defs = json!({
+            "anyOf": [{ "$ref": "#/$defs/Ok" }, { "type": "object", "properties": { "error": { "type": "string" } } }],
+            "$defs": { "Ok": { "type": "object", "properties": { "value": {} }, "required": ["value"] } }
+        });
+        assert_eq!(
+            describe_tool_output("t", Some(&with_defs)).as_deref(),
+            Some("`{ value } | { error? }`")
+        );
+    }
+
+    #[test]
+    fn describe_tool_output_renders_short_types_and_points_to_api_for_long_ones() {
+        assert_eq!(
+            describe_tool_output("count", Some(&json!({ "type": "number" }))).as_deref(),
+            Some("`number`")
+        );
+        let entries = json!({
+            "type": "array",
+            "items": { "type": "object", "properties": { "id": { "type": "string", "description": "Id" } } }
+        });
+        assert_eq!(
+            describe_tool_output("entries", Some(&entries)).as_deref(),
+            Some("a value; `await api(\"entries\")` shows its type")
+        );
     }
 }
