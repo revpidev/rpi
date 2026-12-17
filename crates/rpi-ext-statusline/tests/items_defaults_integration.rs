@@ -212,8 +212,17 @@ fn fresh_install_preset_is_live_session_total_plus_rate() {
     std::fs::create_dir_all(&agent).expect("mkdir");
     rpi_test_env::set_var("RPI_CODING_AGENT_DIR", &agent);
 
-    // No explicit items: the install uses the shared default preset.
-    write_settings(json!({"statusLine": {"type": "items"}}));
+    // Fresh install: the installer seeds the manifest's `defaultSettings`
+    // into settings.json verbatim (ADR-0046); pin that exact shipped object
+    // rather than a reduced `{"type":"items"}` stub.
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/rpi-extension.json"))
+            .expect("manifest"),
+    )
+    .expect("manifest json");
+    write_settings(json!({
+        "statusLine": manifest["defaultSettings"]["statusLine"].clone()
+    }));
     install_fake_ctx();
     let receipt = rpi_ext_statusline::install_for_test(
         RpiHostCalls {

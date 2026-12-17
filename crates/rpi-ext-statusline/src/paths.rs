@@ -21,17 +21,31 @@ pub const ENV_AGENT_DIR: &str = "RPI_CODING_AGENT_DIR";
 const ENV_SESSION_DIR: &str = "RPI_CODING_AGENT_SESSION_DIR";
 const CONFIG_DIR_NAME: &str = ".rpi";
 
-/// Home directory from HOME/USERPROFILE (subagents paths.rs:75-84 form; no
-/// passwd fallback).
+/// Home directory using the host's platform convention: `HOME` on Unix,
+/// `USERPROFILE` on Windows (`rpi/src/config.rs::home_dir`). The statusline
+/// must resolve the same settings file as the host and the installer; reading
+/// `HOME` first on Windows (e.g. an MSYS/Git Bash path) made a fresh install
+/// look unconfigured until the editor saved the file under that other path.
 pub fn home_dir() -> Option<PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = std::env::var_os(key)
-            && !value.is_empty()
-        {
-            return Some(PathBuf::from(value));
-        }
+    home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = home;
+        userprofile
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let _ = userprofile;
+        home.filter(|value| !value.is_empty()).map(PathBuf::from)
+    }
 }
 
 /// Lexically absolutize: expand a leading `~`, then collapse `.`/`..`
@@ -203,6 +217,28 @@ pub fn session_id_from_path(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_dir_uses_the_host_platform_variable() {
+        use std::ffi::OsString;
+        let home = Some(OsString::from("/home/user"));
+        let profile = Some(OsString::from("C:\\Users\\user"));
+        #[cfg(windows)]
+        assert_eq!(
+            home_dir_from(home, profile),
+            Some(PathBuf::from("C:\\Users\\user"))
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            home_dir_from(home, profile),
+            Some(PathBuf::from("/home/user"))
+        );
+        // An empty value falls through to None on each platform.
+        assert_eq!(
+            home_dir_from(Some(OsString::new()), Some(OsString::new())),
+            None
+        );
+    }
 
     #[test]
     fn encode_cwd_dir_name_strips_leading_separator() {

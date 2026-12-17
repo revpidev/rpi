@@ -202,16 +202,28 @@ pub fn agent_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".rpi/agent"))
 }
 
-/// `HOME` / `USERPROFILE` (same helper shape as the sibling plugins).
+/// Home directory using the host's platform convention: `HOME` on Unix,
+/// `USERPROFILE` on Windows (`rpi/src/config.rs::home_dir`).
 fn home_dir() -> Option<PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = std::env::var_os(key)
-            && !value.is_empty()
-        {
-            return Some(PathBuf::from(value));
-        }
+    home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = home;
+        userprofile
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let _ = userprofile;
+        home.filter(|value| !value.is_empty()).map(PathBuf::from)
+    }
 }
 
 /// `readSettingsFile` (settings.ts:180-186): missing/unparsable → `{}` —
@@ -323,7 +335,12 @@ mod tests {
         }
         let _guard = Guard::new();
         let derived = agent_dir();
-        if let Some(home) = std::env::var_os("HOME") {
+        let home = if cfg!(windows) {
+            std::env::var_os("USERPROFILE")
+        } else {
+            std::env::var_os("HOME")
+        };
+        if let Some(home) = home.filter(|value| !value.is_empty()) {
             assert_eq!(
                 derived,
                 PathBuf::from(home).join(".rpi").join("agent"),

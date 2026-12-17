@@ -69,18 +69,30 @@ pub fn get_project_config_dir(project_root: &Path) -> PathBuf {
     project_root.join(CONFIG_DIR_NAME)
 }
 
-/// Home directory from HOME/USERPROFILE (upstream `os.homedir()` on unix uses
-/// HOME; the plugin keeps the two-variable form TE-D03 established, no
-/// passwd fallback).
+/// Home directory using the host's platform convention: `HOME` on Unix,
+/// `USERPROFILE` on Windows (`rpi/src/config.rs::home_dir`). The plugin reads
+/// the same settings file as the host; checking `HOME` first on Windows
+/// diverged from the host/installer path (e.g. MSYS/Git Bash `HOME`).
 pub fn home_dir() -> Option<PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = std::env::var_os(key)
-            && !value.is_empty()
-        {
-            return Some(PathBuf::from(value));
-        }
+    home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = home;
+        userprofile
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let _ = userprofile;
+        home.filter(|value| !value.is_empty()).map(PathBuf::from)
+    }
 }
 
 /// `normalizePath` (utils/paths.ts): `~/…` expansion plus lexical cleanup.
