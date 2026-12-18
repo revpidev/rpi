@@ -223,9 +223,9 @@ fn test_catalog_field_by_field_roundtrip() {
             total += 1;
         }
     }
-    // v1.10.0 generator @ 23b38e60, snapshot 2026-12-15T09:26:10.866Z:
-    // 1694 chat + 89 image + 107 classifier entries.
-    assert_eq!(total, 1890);
+    // v1.10.0 generator @ 23b38e60, snapshot 2026-12-18T01:01:09.025Z:
+    // 1707 chat + 90 image + 119 classifier entries.
+    assert_eq!(total, 1916);
 }
 
 /// FR-E R2 (V14-09): every `compat` key present in the vendored JSON must
@@ -279,10 +279,10 @@ fn test_catalog_accessors_and_generated_at() {
         }
     }
     // Pinned to the vendored .manifest.json generatedAt
-    // (2026-12-15T09:26:10.866Z); update on catalog refresh.
+    // (2026-12-18T01:01:09.025Z); update on catalog refresh.
     assert_eq!(
         get_builtin_model_data_generated_at(),
-        Some(1_797_326_770_866)
+        Some(1_797_555_669_025)
     );
 }
 
@@ -341,7 +341,7 @@ fn test_v18_required_catalog_walk() {
 }
 
 /// V111-01 R2-A01: required v1.10.0 catalog walk, generated from the pinned
-/// generator (2026-12-15T09:26:10.866Z snapshot) rather than hand-edited JSON.
+/// generator (2026-12-18T01:01:09.025Z snapshot) rather than hand-edited JSON.
 #[test]
 fn test_v111_required_catalog_walk() {
     use rpi_ai::types::{ModelThinkingLevel, ThinkingFormat, ThinkingTokenBudgetField};
@@ -729,12 +729,13 @@ fn test_baseten_env_key_resolution() {
 #[test]
 fn test_baseten_deprecated_models_filtered() {
     let models = get_builtin_models("baseten");
-    // 14 models remain after deprecated filtering in the 2026-12-08
-    // snapshot (openai/gpt-oss-120b and zai-org/GLM-5.4 joined).
+    // 16 models remain after deprecated filtering in the 2026-12-18
+    // snapshot (deepseek-ai/DeepSeek-V4.1-Flash-1214 and its Fast variant
+    // joined).
     assert_eq!(
         models.len(),
-        14,
-        "Baseten should have 14 non-deprecated models"
+        16,
+        "Baseten should have 16 non-deprecated models"
     );
     // No model name or id contains "deprecated".
     for model in models.iter() {

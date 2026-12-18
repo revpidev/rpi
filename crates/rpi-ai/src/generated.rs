@@ -348,8 +348,8 @@ mod tests {
             .map(|provider| catalog.models(provider).len())
             .sum();
         // Schema v6 regen with the v1.10.0 generator @ 23b38e60; public
-        // catalog snapshot 2026-12-15T09:26:10.866Z.
-        assert_eq!(total, 1694);
+        // catalog snapshot 2026-12-18T01:01:09.025Z.
+        assert_eq!(total, 1707);
         let images: usize = catalog
             .providers()
             .iter()
@@ -360,8 +360,8 @@ mod tests {
             .iter()
             .map(|provider| catalog.classifier_models(provider).len())
             .sum();
-        assert_eq!(images, 89);
-        assert_eq!(classifiers, 107);
+        assert_eq!(images, 90);
+        assert_eq!(classifiers, 119);
         // Radius ships its static public catalog since 4d38031fb; the
         // gateway overlay lives in `providers::radius`.
         assert!(catalog.providers().contains(&"radius"));

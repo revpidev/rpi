@@ -93,7 +93,7 @@ mod tests {
             .into_iter()
             .filter(|model| model.model_type() == crate::types::ModelType::Classifier)
             .collect();
-        assert_eq!(classifiers.len(), 3);
+        assert_eq!(classifiers.len(), 4);
         for model in classifiers {
             assert_eq!(model.api().as_str(), TYPESAFE_SYSTEM_ONE_API);
         }

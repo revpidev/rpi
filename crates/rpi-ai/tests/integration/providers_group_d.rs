@@ -75,7 +75,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.cerebras.ai/v1",
         "Cerebras API key",
         "CEREBRAS_API_KEY",
-        2,
+        3, // 2026-12-18 snapshot: inkling-2-small joined
     ),
     spec(
         deepseek_provider,
@@ -93,7 +93,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.fireworks.ai/inference",
         "Fireworks API key",
         "FIREWORKS_API_KEY",
-        65, // 2026-12-15 snapshot: DeepSeek V4.1 Flash routers joined
+        69, // 2026-12-18 snapshot: MiniMax-M4 and DeepSeek V4.1 Flash 1214 routers joined
     ),
     spec(
         groq_provider,
@@ -111,7 +111,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://router.huggingface.co/v1",
         "Hugging Face token",
         "HF_TOKEN",
-        92, // 2026-12-15 snapshot: current Hugging Face tool-capable catalog
+        93, // 2026-12-18 snapshot: Command R joined the Hugging Face catalog
     ),
     spec(
         nvidia_provider,
@@ -120,7 +120,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://integrate.api.nvidia.com/v1",
         "NVIDIA API key",
         "NVIDIA_API_KEY",
-        12, // 2026-12-08 snapshot: current NVIDIA NIM ids after filtering
+        13, // 2026-12-18 snapshot: Qwen4 35B-A3B joined
     ),
     spec(
         together_provider,
@@ -129,7 +129,7 @@ const FACTORIES: [FactorySpec; 12] = [
         "https://api.together.ai/v1",
         "Together API key",
         "TOGETHER_API_KEY",
-        19, // 2026-12-15 snapshot: 19 non-deprecated tool-capable models
+        20, // 2026-12-18 snapshot: DeepSeek V4.1 Flash 1214 joined
     ),
     spec(
         xai_provider,
