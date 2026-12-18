@@ -126,16 +126,26 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # Keep the arm64 glibc artifacts on the Ubuntu 22.04 toolchain. Use the
-      # kernel.org mirror directly when the runner's default mirrors fail DNS.
+      # Keep the arm64 glibc artifacts on the Ubuntu 22.04 toolchain. The
+      # runner's default mirror file can fail DNS and individual public
+      # mirrors can go unreachable (mirrors.edge.kernel.org timed out during
+      # the v0.1.11 stable build), so try the Azure runner mirror first and
+      # fall back to archive.ubuntu.com and kernel.org.
       - name: Install aarch64 gcc (arm64 glibc)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         # g++ is required alongside gcc: btls-sys (BoringSSL, via wreq in
         # rpi-ext-smart-fetch) compiles C++ through the cmake crate.
         run: |
-          sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|https://mirrors.edge.kernel.org/ubuntu|g' /etc/apt/sources.list
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          sudo cp /etc/apt/sources.list /tmp/sources.list.orig
+          for MIRROR in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu https://mirrors.edge.kernel.org/ubuntu; do
+            echo "trying apt mirror $MIRROR"
+            sudo sed "s|mirror+file:/etc/apt/apt-mirrors.txt|$MIRROR|g" /tmp/sources.list.orig | sudo tee /etc/apt/sources.list >/dev/null
+            if sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu; then
+              exit 0
+            fi
+          done
+          echo "::error::failed to install aarch64 gcc from all apt mirrors"
+          exit 1
 
       # Both musl targets build in cross-rs containers. The cross binary and
       # images come from GitHub's CDN, so runner apt mirrors are not needed.
