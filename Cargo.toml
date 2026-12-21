@@ -155,7 +155,7 @@ unicode-segmentation = "1"      # grapheme clusters
 # T12-S3 markdown component: comrak replaces upstream's `marked` (see
 # crates/rpi-tui/src/components/markdown.rs header for the deviation record).
 # default-features = false: only the parser/AST are used, no HTML rendering.
-comrak = { version = "0.54", default-features = false }
+comrak = { version = "1.4", default-features = false }
 
 # Dev/test slimming (2026-08-15): line-tables-only keeps line numbers in
 # backtraces but drops variable-level DWARF. `cargo test` inherits this
