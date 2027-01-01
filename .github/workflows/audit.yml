@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-22.04
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5.1.0
+      - uses: actions/checkout@v7.0.1
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
